@@ -310,20 +310,15 @@ function nonNegativeInteger(value, fallback, name) {
   return Number(value);
 }
 
-function locateParameters(value, ordinal) {
-  try {
-    const decoded = JSON.parse(value);
-    const [entries, x] = ordinal ? decoded : [decoded, null];
-    if (
-      !Array.isArray(entries) ||
-      !entries.every((entry) => Array.isArray(entry) && entry.length === 2 &&
-        typeof entry[0] === 'string') ||
-      (ordinal && !Number.isFinite(x))
-    ) throw new Error();
-    return [JSON.stringify(Object.fromEntries(entries)), x];
-  } catch {
-    throw new HttpError(400, 'Invalid chart');
-  }
+// JSONB equality ignores numeric scale. Emit the same text for equivalent
+// charts even if a different launch supplies their first visible row.
+function chartKeyText(params, ordinal) {
+  const exact = `coalesce((
+    SELECT jsonb_object_agg(key, CASE WHEN jsonb_typeof(value) = 'number'
+      THEN to_jsonb(trim_scale(value::numeric)) ELSE value END)
+    FROM jsonb_each(${params})
+  ), '{}'::jsonb)`;
+  return ordinal ? `jsonb_build_array(${exact}, x)::text` : `${exact}::text`;
 }
 
 async function plotPage(pool, key, query) {
@@ -375,19 +370,27 @@ async function plotPage(pool, key, query) {
                   min(id) OVER (PARTITION BY ${chartKey}) AS chart
            FROM cr.plots WHERE group_id = $1 AND benchmark_id = $2 AND visible`;
       if (ordinal) scope.push(drawnStates);
+      const params = ordinal ? "params - 'launch'" : chartKey;
       if (query.has('locate')) {
-        const params = ordinal ? "params - 'launch'" : chartKey;
-        const [chart] = await rows(
-          client,
-          `WITH visible AS (${visible}), ranked AS (
-             SELECT chart, (row_number() OVER (ORDER BY chart) - 1)::int AS index
-             FROM visible GROUP BY chart)
-           SELECT index FROM ranked WHERE chart = (
-             SELECT chart FROM visible
-             WHERE (${params}) = $${scope.length + 1}::jsonb
-               AND x IS NOT DISTINCT FROM $${scope.length + 2}::float8 LIMIT 1)`,
-          [...scope, ...locateParameters(query.get('locate'), ordinal)],
-        );
+        const match = ordinal
+          ? `(${params}) = (token -> 0) AND x = (token ->> 1)::float8`
+          : `(${params}) = token`;
+        let chart;
+        try {
+          [chart] = await rows(
+            client,
+            `WITH visible AS (${visible}), ranked AS (
+               SELECT chart, (row_number() OVER (ORDER BY chart) - 1)::int AS index
+               FROM visible GROUP BY chart),
+             wanted AS (SELECT $${scope.length + 1}::jsonb AS token)
+             SELECT index FROM ranked WHERE chart = (
+               SELECT chart FROM visible CROSS JOIN wanted WHERE ${match} LIMIT 1)`,
+            [...scope, query.get('locate')],
+          );
+        } catch (error) {
+          if (error.code?.startsWith('22')) throw new HttpError(400, 'Invalid chart');
+          throw error;
+        }
         if (!chart) throw new HttpError(404, 'Unknown chart');
         return json(chart);
       }
@@ -396,12 +399,18 @@ async function plotPage(pool, key, query) {
         `SELECT count(DISTINCT chart)::int AS total FROM (${visible}) v`,
         scope,
       );
+      const links = query.get('links') === '1';
+      const pageColumns = links ? 'DISTINCT ON (chart) chart, params, x' : 'DISTINCT chart';
+      const tokens = links ? `, tokens AS MATERIALIZED (
+        SELECT chart, ${chartKeyText(params, ordinal)} AS chart_key FROM page
+      )` : '';
       const plots = await rows(
         client,
         `WITH v AS (${visible}),
-              page AS (SELECT DISTINCT chart FROM v ORDER BY chart
-                       OFFSET $${scope.length + 1} LIMIT $${scope.length + 2})
-         SELECT v.id, v.params, v.x, v.chart FROM v JOIN page USING (chart)
+              page AS (SELECT ${pageColumns} FROM v ORDER BY chart
+                       OFFSET $${scope.length + 1} LIMIT $${scope.length + 2})${tokens}
+         SELECT v.id, v.params, v.x, v.chart${links ? ', chart_key' : ''}
+         FROM v JOIN ${links ? 'tokens' : 'page'} USING (chart)
          ORDER BY v.id, v.x`,
         [...scope, offset, limit],
       );
@@ -423,6 +432,7 @@ async function plotPage(pool, key, query) {
       const plotEntry = (plot, pagePoints) => ({
         id: Number(plot.id),
         chart: Number(plot.chart),
+        ...(links && {chart_key: plot.chart_key}),
         non_scaling_params: plot.params,
         rows: pagePoints,
       });

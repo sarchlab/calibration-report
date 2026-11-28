@@ -5,7 +5,7 @@ import {HostedReport, RunList} from '../site/Hosted.jsx';
 import {PointDescription} from '../site/PointDetails.jsx';
 import {RunProgress, SiteHeader} from '../site/Layout.jsx';
 import {chartAnchor, summaryAnchor} from '../site/ReportLinks.jsx';
-import {buildPairs, buildSummary, chartIdentity, isVisibleRow, summaryLimits} from '../site/model.js';
+import {buildPairs, buildSummary, chartParams, isVisibleRow, summaryLimits} from '../site/model.js';
 import {pairPages} from '../netlify/lib/api.js';
 
 const benchmarks = {
@@ -114,6 +114,7 @@ function plotPage(group, bump = 0, launchGroup = false) {
     return {
       id: 100 + launch,
       chart: launchGroup ? 100 : 100 + launch,
+      chart_key: JSON.stringify(chartParams(params)),
       non_scaling_params: params,
       rows: plotRows.map((row) => ({...row, non_scaling_params: params})),
     };
@@ -129,6 +130,7 @@ function ordinalPage(group) {
     labels.slice(0, chart + 1).map((launch, i) => ({
       id: 100 + i,
       chart: 200 + chart,
+      chart_key: JSON.stringify([{}, x]),
       non_scaling_params: {launch},
       rows: [{
         group, benchmark: 'gemm', x, non_scaling_params: {launch},
@@ -297,15 +299,15 @@ test('the persistent settings menu contains the theme choice', async () => {
 });
 
 test('a hosted chart link selects the device and locates the server-side series page', async () => {
-  const row = plotPage('b').plots[1].rows[0];
-  const id = chartAnchor('b', 'gemm', chartIdentity(row, false), 'ns');
+  const chart = plotPage('b').plots[1];
+  const id = chartAnchor('b', 'gemm', chart.chart_key, 'ns');
   window.history.replaceState(null, '', '#' + id);
   const calls = stubApi({revision: 1, deepLink: true, computedAt: new Date().toISOString()});
   mount(<HostedReport runKey="demo" />);
   expect(await screen.findByText('Device B accuracy summary')).toBeTruthy();
   await waitFor(() => expect(document.getElementById(id)?.hasAttribute('data-current-permalink')).toBe(true));
   expect(calls.some((url) => url.includes('group=b') && url.includes('locate='))).toBe(true);
-  expect(calls.some((url) => url.includes('group=b') && url.includes('offset=6'))).toBe(true);
+  expect(calls.some((url) => url.includes('group=b') && url.includes('offset=6') && url.includes('links=1'))).toBe(true);
   expect(screen.getByRole('link', {name: 'MGPUSim'}).getAttribute('href')).toBe('?project=mgpusim');
   expect(document.querySelector('[href="#' + summaryAnchor('b', 'scurve') + '"]')).toBeTruthy();
 });

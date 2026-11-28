@@ -18,7 +18,6 @@ import {
   sradPoints,
 } from './launch-fixture.js';
 import {
-  chartIdentity,
   chartParams,
   comparisonPairs,
   errorPercentiles,
@@ -471,11 +470,19 @@ describe.skipIf(!dsn)('hosted backend', () => {
         group: first.group,
         benchmark: first.benchmark,
         format: 3,
-        locate: chartIdentity(first, false),
+        limit: 1,
       });
+      const {body: oldPage} = await api('/synthetic/plots?' + query);
+      expect(oldPage.plots[0]).not.toHaveProperty('chart_key');
+      query.set('links', '1');
+      const {body} = await api('/synthetic/plots?' + query);
+      expect(body.plots[0].chart_key).toEqual(expect.any(String));
+      query.set('locate', body.plots[0].chart_key);
       expect(await api('/synthetic/plots?' + query)).toMatchObject({status: 200, body: {index: 0}});
-      query.set('locate', JSON.stringify([['launch', 'missing']]));
+      query.set('locate', JSON.stringify({launch: 'missing'}));
       expect(await api('/synthetic/plots?' + query)).toMatchObject({status: 404});
+      query.set('locate', 'invalid JSON');
+      expect(await api('/synthetic/plots?' + query)).toMatchObject({status: 400});
     });
 
     it('returns a data.json-shaped manifest with ordered arrays', () => {
@@ -854,6 +861,52 @@ describe.skipIf(!dsn)('hosted backend', () => {
       data,
     });
 
+    it('keeps exact hosted chart keys stable when an older launch becomes visible', async () => {
+      const key = 'exact-chart-keys';
+      const benchmark = 'b';
+      const dataPoint = (value, launch) => ({
+        group: 'g',
+        benchmark,
+        x: 1,
+        non_scaling_params: {value: JSON.rawJSON(value), launch, launch_group: 'kernel'},
+        values: {hw: 1, sim: 2},
+      });
+      const older = dataPoint('9007199254740992.0', 1);
+      const report = runReport(
+        {g: {name: 'G'}},
+        {b: {
+          scaling_param: 'x',
+          params: {x: {unit: ''}, value: {unit: ''}, launch: {unit: ''}, launch_group: {unit: ''}},
+          values: timing,
+        }},
+        [
+          {...older, values: {sim: null}, statuses: {sim: {state: 'queued'}}},
+          dataPoint('9007199254740992', 2),
+          dataPoint('9007199254740993', 3),
+        ],
+      );
+      const manifest = await seed(key, report, false);
+      const path = `/${key}/plots?format=3&rid=${manifest.id}&group=g&benchmark=${benchmark}&links=1`;
+      const before = (await api(path)).body;
+      const [first, second] = before.plots;
+      expect(before.total).toBe(2);
+      expect(first.non_scaling_params.value).toBe(second.non_scaling_params.value);
+      expect(first.chart_key).not.toBe(second.chart_key);
+      const locate = (token) => api(path + '&locate=' + encodeURIComponent(token));
+      expect(await locate(first.chart_key)).toMatchObject({status: 200, body: {index: 0}});
+      expect(await locate(second.chart_key)).toMatchObject({status: 200, body: {index: 1}});
+
+      await put(key, [older]);
+      const after = (await api(path)).body;
+      expect(after.total).toBe(2);
+      const [olderPlot, firstPlot] = after.plots;
+      expect(olderPlot.chart).toBe(firstPlot.chart);
+      expect(olderPlot.chart).not.toBe(first.chart);
+      expect(olderPlot.chart_key).toBe(first.chart_key);
+      expect(firstPlot.chart_key).toBe(first.chart_key);
+      expect(await locate(first.chart_key)).toMatchObject({status: 200, body: {index: 0}});
+    });
+
     it('shrinks the summary sample until the whole response fits', async () => {
       const data = Array.from({length: 3000}, (_, i) => ({
         group: 'g',
@@ -1087,7 +1140,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
           chunks = 0;
         do {
           const {body, bytes} = await api(
-            `/ordinal/plots?format=3&rid=${manifest.id}&group=gpu&benchmark=rodinia_nw` +
+            `/ordinal/plots?format=3&rid=${manifest.id}&group=gpu&benchmark=rodinia_nw&links=1` +
               `&offset=${offset}&limit=48` +
               (after ? '&after=' + after : ''),
           );
@@ -1134,11 +1187,14 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect('launch_ordinal' in srad).toBe(false);
       expect(srad.plots.map((p) => p.chart)).toEqual(srad.plots.map((p) => p.id));
       expect(srad.plots.map((p) => p.rows.length)).toEqual([3, 3, 3, 3, 3, 3]);
-      const {body: gaussian} = await api(
-        `/ordinal/plots?format=3&rid=${manifest.id}&group=gpu&benchmark=rodinia_gaussian`,
-      );
+      const gaussianPath = `/ordinal/plots?format=3&rid=${manifest.id}&group=gpu&benchmark=rodinia_gaussian&links=1`;
+      const {body: gaussian} = await api(gaussianPath);
       expect(gaussian.launch_ordinal).toBe(true);
       expect(new Set(gaussian.plots.map((p) => p.chart)).size).toBe(2);
+      const {body: later} = await api(gaussianPath + '&offset=1&limit=1');
+      const laterKey = later.plots[0].chart_key;
+      expect(await api(gaussianPath + '&locate=' + encodeURIComponent(laterKey)))
+        .toMatchObject({status: 200, body: {index: 1}});
       // The CSV keeps one row per point, in plot and x order as before.
       const csv = await runCsv(manifest, async (query) => (await api(`/ordinal/plots?${query}`)).body);
       const visible = index.groups.get('gpu').benchmarks.flatMap((b) => b.series.flatMap((s) => s.rows));

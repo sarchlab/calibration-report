@@ -5,7 +5,7 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ReportBreadcrumb, ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
 import {Benchmark, Summary} from './Charts.jsx';
 import {PointProvider} from './PointDetails.jsx';
-import {API_VERSION, chartIdentity, PAIRS_FORMAT, PLOTS_FORMAT, SUMMARY_FORMAT} from './model.js';
+import {API_VERSION, PAIRS_FORMAT, PLOTS_FORMAT, SUMMARY_FORMAT} from './model.js';
 import {fullCharts} from './resample.js';
 import {runCsv} from './csv.js';
 import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
@@ -356,6 +356,8 @@ function usePlotPage(runKey, manifest, group, benchmark, window, onReplaced) {
     // The page size, so a growing last page keeps its query.
     limit: window.size,
     format: PLOTS_FORMAT,
+    // Completed pages are immutable. Request the cache variant with keys.
+    links: '1',
   }).toString();
   const revision = manifest.state === 'running' ? manifest.revision : 'final';
   const wanted = useRef(revision);
@@ -385,7 +387,7 @@ function usePlotPage(runKey, manifest, group, benchmark, window, onReplaced) {
             }
             for (const plot of body.plots) {
               if (!charts.has(plot.chart)) charts.set(plot.chart, {
-                parameters: chartIdentity(plot.rows[0], body.launch_ordinal),
+                parameters: plot.chart_key,
                 rows: [],
                 launchOrdinal: body.launch_ordinal,
               });
