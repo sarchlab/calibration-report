@@ -9,6 +9,11 @@ export function pageWindow(count, settings, defaultSize) {
   return {size, total, page, start, end: Math.min(count, start + size)};
 }
 
+export function pageContaining(pages, key, index, defaultSize) {
+  const size = pages.get(key)?.size ?? defaultSize;
+  return new Map(pages).set(key, {page: Math.floor(index / size) + 1, size});
+}
+
 export function PageControls({label, noun, count, window, sizes, onChange}) {
   const {page, size, total, start, end} = window;
   const [draft, setDraft] = useState(page);

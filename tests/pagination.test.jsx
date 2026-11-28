@@ -1,6 +1,7 @@
 import {MantineProvider} from '@mantine/core';
 import {fireEvent, render, screen, within} from '@testing-library/react';
 import {expect, test} from 'vitest';
+import {chartAnchor} from '../site/ReportLinks.jsx';
 import {Report} from '../site/App.jsx';
 import {pageWindow} from '../site/Pagination.jsx';
 
@@ -128,4 +129,35 @@ test('unmounting benchmark plots leaves a selected summary chart intact', () => 
   jump('Benchmark', 2);
   expect(screen.getByRole('group', {name: 'Point details'})).toBe(details);
   expect(articles()).toHaveLength(2);
+});
+
+test('a file chart permalink opens the device, benchmark page and series page', () => {
+  const id = chartAnchor('b', 'benchmark_11', JSON.stringify([['launch', 7]]), 'ns');
+  window.history.replaceState(null, '', '#' + id);
+  try {
+    mount(fixture());
+    expect(screen.getByRole('tab', {name: 'Device B'}).getAttribute('aria-selected')).toBe('true');
+    expect(within(nav('Benchmark')).getByRole('textbox').value).toBe('2');
+    expect(within(nav('Series for benchmark 11')).getByRole('textbox').value).toBe('2');
+    expect(document.getElementById(id)).toBeTruthy();
+  } finally {
+    window.history.replaceState(null, '', window.location.pathname);
+  }
+});
+
+test('manual pagination cancels an unresolved file chart link during live updates', () => {
+  const id = chartAnchor('b', 'benchmark_11', JSON.stringify([['launch', 99]]), 'ns');
+  window.history.replaceState(null, '', '#' + id);
+  try {
+    const original = fixture();
+    original.report.live = true;
+    const update = mount(original);
+    expect(within(nav('Benchmark')).getByRole('textbox').value).toBe('2');
+    jump('Benchmark', 1);
+    update({...original, data: [...original.data]}, 1);
+    expect(within(nav('Benchmark')).getByRole('textbox').value).toBe('1');
+    expect(window.location.hash).toBe('#' + id);
+  } finally {
+    window.history.replaceState(null, '', window.location.pathname);
+  }
 });

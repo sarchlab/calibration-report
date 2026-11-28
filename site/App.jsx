@@ -14,10 +14,11 @@ import {
 } from 'react';
 import {Benchmark, Summary} from './Charts.jsx';
 import {HostedReport, RunList} from './Hosted.jsx';
-import {ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
+import {ReportHeader, RunProgress, SiteHeader, useChartTheme} from './Layout.jsx';
 import {PointProvider} from './PointDetails.jsx';
 import {indexReport} from './model.js';
-import {PageControls, pageWindow} from './Pagination.jsx';
+import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
+import {useReportTarget} from './ReportLinks.jsx';
 
 const emptyView = {pairs: [], benchmarks: []};
 const benchmarkPageSizes = [5, 10, 20, 50];
@@ -92,10 +93,12 @@ export function useReport() {
 export function Report({snapshot, revision = 0, waiting = false}) {
   const {report, benchmarks, data, progress} = snapshot;
   const [chosenGroup, setGroup] = useState(undefined);
+  const [target, cancelTarget] = useReportTarget();
   const [pages, setPages] = useState(() => new Map());
   const setPage = useCallback((key, value) => {
+    cancelTarget();
     setPages((previous) => new Map(previous).set(key, value));
-  }, []);
+  }, [cancelTarget]);
   const [preferences, setPreferences] = useState(() => new Map());
   const setPreference = useCallback(
     (key, value) =>
@@ -141,6 +144,30 @@ export function Report({snapshot, revision = 0, waiting = false}) {
   useEffect(() => {
     if (chosenGroup !== group) setGroup(group);
   }, [chosenGroup, group]);
+  useEffect(() => {
+    if (!target) return;
+    const {group, kind, name, parameters} = target;
+    const view = index.groups.get(group);
+    if (kind === 'summary') {
+      if ((group === null ? pairs : view?.pairs)?.length) setGroup(group);
+      else if (report.live !== true) cancelTarget(target);
+      return;
+    }
+    const i = view?.benchmarks.findIndex((benchmark) => benchmark.id === name) ?? -1;
+    if (i === -1) {
+      if (report.live !== true) cancelTarget(target);
+      return;
+    }
+    setGroup(group);
+    const j = kind === 'chart'
+      ? view.benchmarks[i].series.findIndex((series) => series.parameters === parameters)
+      : -1;
+    if (kind === 'chart' && j < 0 && report.live !== true) cancelTarget(target);
+    setPages((current) => {
+      const next = pageContaining(current, JSON.stringify([group]), i, 10);
+      return j < 0 ? next : pageContaining(next, JSON.stringify([group, name]), j, 6);
+    });
+  }, [target, cancelTarget, index, pairs, report.live]);
   const view = index.groups.get(group) ?? emptyView;
   const groupPairs = overview ? pairs : view.pairs;
   const benchmarkPageKey = JSON.stringify([group]);
@@ -176,7 +203,10 @@ export function Report({snapshot, revision = 0, waiting = false}) {
         <RunProgress progress={progress} live={report.live === true} />
         <Tabs
           value={JSON.stringify(group) ?? 'empty'}
-          onChange={(value) => setGroup(JSON.parse(value))}
+          onChange={(value) => {
+            cancelTarget();
+            setGroup(JSON.parse(value));
+          }}
           className="report-tabs"
         >
           {views.length > 1 && (
@@ -223,6 +253,7 @@ export function Report({snapshot, revision = 0, waiting = false}) {
                         <Benchmark
                           key={pageKey}
                           id={benchmark.id}
+                          groupId={group}
                           series={benchmark.series}
                           meta={benchmarks[benchmark.id]}
                           pairs={benchmark.pairs}
@@ -254,8 +285,8 @@ function FileReport() {
     </main>
   );
 }
-// ?run=KEY reads a hosted run; the hosted build lists runs at its root; any
-// other page reads ./data.json (docs/backend-design.md §6).
+// A run and its project keep query-string routes, so copies on static hosts
+// still work under a subdirectory.
 function LoadedReport() {
   const scheme = useComputedColorScheme('light', {
     getInitialValueInEffect: false,
@@ -263,10 +294,21 @@ function LoadedReport() {
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = scheme;
   }, [scheme]);
-  const run = new URLSearchParams(window.location.search).get('run');
-  if (run) return <HostedReport runKey={run} />;
-  if (import.meta.env.VITE_HOSTED === '1') return <RunList />;
-  return <FileReport />;
+  const query = new URLSearchParams(window.location.search);
+  const run = query.get('run');
+  const project = query.get('project');
+  return (
+    <>
+      <SiteHeader />
+      {run ? (
+        <HostedReport runKey={run} />
+      ) : project || import.meta.env.VITE_HOSTED === '1' ? (
+        <RunList projectKey={project} />
+      ) : (
+        <FileReport />
+      )}
+    </>
+  );
 }
 export default function App() {
   return (

@@ -126,15 +126,32 @@ async function currentRun(client, key, rid) {
   return {...run, id: Number(run.id), revision: Number(run.revision)};
 }
 
-async function listRuns(pool) {
-  const runs = await read(pool, (client) =>
-    rows(
+async function listProjects(pool) {
+  const projects = await read(pool, (client) =>
+    rows(client, `SELECT p.key, p.name, count(r.id)::int AS runs
+      FROM cr.projects p LEFT JOIN cr.runs r ON r.project_key = p.key
+      GROUP BY p.key, p.name
+      HAVING p.key <> 'unassigned' OR count(r.id) > 0
+      ORDER BY p.key = 'unassigned', lower(p.name), p.key`),
+  );
+  return json(projects);
+}
+
+async function listRuns(pool, project) {
+  return read(pool, async (client) => {
+    const [item] = project === null ? [] : await rows(
+      client, 'SELECT key, name FROM cr.projects WHERE key = $1', [project],
+    );
+    if (project !== null && !item) throw new HttpError(404, 'Unknown project');
+    const runs = await rows(
       client,
       `SELECT key, title, state, progress, updated_at FROM cr.runs
+       WHERE ($1::text IS NULL OR project_key = $1)
        ORDER BY created_at DESC, id DESC`,
-    ),
-  );
-  return json(runs);
+      [project],
+    );
+    return json(item ? {project: item, runs} : runs);
+  });
 }
 
 async function manifest(pool, key) {
@@ -143,8 +160,9 @@ async function manifest(pool, key) {
     async (client) => {
       const [run] = await rows(
         client,
-        `SELECT id, title, description, state, progress, revision, updated_at
-         FROM cr.runs WHERE key = $1`,
+        `SELECT r.id, r.title, r.description, r.state, r.progress, r.revision, r.updated_at,
+                p.key AS project_key, p.name AS project_name
+         FROM cr.runs r JOIN cr.projects p ON p.key = r.project_key WHERE r.key = $1`,
         [key],
       );
       if (!run) throw new HttpError(404, 'Unknown run');
@@ -231,6 +249,7 @@ async function manifest(pool, key) {
         revision: Number(run.revision),
         state: run.state,
         updated_at: run.updated_at,
+        project: {key: run.project_key, name: run.project_name},
         report: {
           title: run.title,
           description: run.description,
@@ -291,6 +310,17 @@ function nonNegativeInteger(value, fallback, name) {
   return Number(value);
 }
 
+// JSONB equality ignores numeric scale. Emit the same text for equivalent
+// charts even if a different launch supplies their first visible row.
+function chartKeyText(params, ordinal) {
+  const exact = `coalesce((
+    SELECT jsonb_object_agg(key, CASE WHEN jsonb_typeof(value) = 'number'
+      THEN to_jsonb(trim_scale(value::numeric)) ELSE value END)
+    FROM jsonb_each(${params})
+  ), '{}'::jsonb)`;
+  return ordinal ? `jsonb_build_array(${exact}, x)::text` : `${exact}::text`;
+}
+
 async function plotPage(pool, key, query) {
   const rid = query.get('rid');
   const groupKey = query.get('group');
@@ -340,17 +370,47 @@ async function plotPage(pool, key, query) {
                   min(id) OVER (PARTITION BY ${chartKey}) AS chart
            FROM cr.plots WHERE group_id = $1 AND benchmark_id = $2 AND visible`;
       if (ordinal) scope.push(drawnStates);
+      const params = ordinal ? "params - 'launch'" : chartKey;
+      if (query.has('locate')) {
+        const match = ordinal
+          ? `(${params}) = (token -> 0) AND x = (token ->> 1)::float8`
+          : `(${params}) = token`;
+        let chart;
+        try {
+          [chart] = await rows(
+            client,
+            `WITH visible AS (${visible}), ranked AS (
+               SELECT chart, (row_number() OVER (ORDER BY chart) - 1)::int AS index
+               FROM visible GROUP BY chart),
+             wanted AS (SELECT $${scope.length + 1}::jsonb AS token)
+             SELECT index FROM ranked WHERE chart = (
+               SELECT chart FROM visible CROSS JOIN wanted WHERE ${match} LIMIT 1)`,
+            [...scope, query.get('locate')],
+          );
+        } catch (error) {
+          if (error.code?.startsWith('22')) throw new HttpError(400, 'Invalid chart');
+          throw error;
+        }
+        if (!chart) throw new HttpError(404, 'Unknown chart');
+        return json(chart);
+      }
       const [{total}] = await rows(
         client,
         `SELECT count(DISTINCT chart)::int AS total FROM (${visible}) v`,
         scope,
       );
+      const links = query.get('links') === '1';
+      const pageColumns = links ? 'DISTINCT ON (chart) chart, params, x' : 'DISTINCT chart';
+      const tokens = links ? `, tokens AS MATERIALIZED (
+        SELECT chart, ${chartKeyText(params, ordinal)} AS chart_key FROM page
+      )` : '';
       const plots = await rows(
         client,
         `WITH v AS (${visible}),
-              page AS (SELECT DISTINCT chart FROM v ORDER BY chart
-                       OFFSET $${scope.length + 1} LIMIT $${scope.length + 2})
-         SELECT v.id, v.params, v.x, v.chart FROM v JOIN page USING (chart)
+              page AS (SELECT ${pageColumns} FROM v ORDER BY chart
+                       OFFSET $${scope.length + 1} LIMIT $${scope.length + 2})${tokens}
+         SELECT v.id, v.params, v.x, v.chart${links ? ', chart_key' : ''}
+         FROM v JOIN ${links ? 'tokens' : 'page'} USING (chart)
          ORDER BY v.id, v.x`,
         [...scope, offset, limit],
       );
@@ -372,6 +432,7 @@ async function plotPage(pool, key, query) {
       const plotEntry = (plot, pagePoints) => ({
         id: Number(plot.id),
         chart: Number(plot.chart),
+        ...(links && {chart_key: plot.chart_key}),
         non_scaling_params: plot.params,
         rows: pagePoints,
       });
@@ -878,6 +939,7 @@ export async function handleApi(
   try {
     if (request.method !== 'GET') throw new HttpError(405, 'GET only');
     const url = new URL(request.url);
+    if (url.pathname === `/api/${API_VERSION}/projects`) return await listProjects(pool);
     const prefix = `/api/${API_VERSION}/runs`;
     if (url.pathname !== prefix && !url.pathname.startsWith(prefix + '/'))
       throw new HttpError(404, 'Not found');
@@ -893,7 +955,7 @@ export async function handleApi(
         }
       });
     const query = url.searchParams;
-    if (parts.length === 0) return await listRuns(pool);
+    if (parts.length === 0) return await listRuns(pool, query.get('project'));
     const [key, resource, ...rest] = parts;
     if (resource === undefined) return await manifest(pool, key);
     if (resource === 'summary' && rest.length === 0)

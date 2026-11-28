@@ -226,14 +226,18 @@ class ImportTest(unittest.TestCase):
         key = "python-import-test"
         with psycopg.connect(DSN, autocommit=True) as conn:
             conn.execute("DELETE FROM cr.runs WHERE key = %s", (key,))
-        writer_module.main(["import", str(ROOT / "examples" / "data.json"), "--run", key, "--dsn", DSN])
+        writer_module.main([
+            "import", str(ROOT / "examples" / "data.json"), "--run", key, "--dsn", DSN,
+            "--project", "mgpusim",
+        ])
         with psycopg.connect(DSN) as conn:
-            state, points = conn.execute(
-                "SELECT state, (SELECT count(*) FROM cr.points p JOIN cr.plots pl ON pl.id = p.plot_id"
-                " WHERE pl.run_id = r.id) FROM cr.runs r WHERE key = %s",
+            state, project, points = conn.execute(
+                "SELECT state, project_key, (SELECT count(*) FROM cr.points p"
+                " JOIN cr.plots pl ON pl.id = p.plot_id WHERE pl.run_id = r.id)"
+                " FROM cr.runs r WHERE key = %s",
                 (key,),
             ).fetchone()
-        self.assertEqual((state, points), ("completed", 2))
+        self.assertEqual((state, project, points), ("completed", "mgpusim", 2))
 
     def test_import_into_a_completed_run_fails_fast(self):
         key = "python-completed-test"

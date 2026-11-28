@@ -98,12 +98,13 @@ A hosted backend is described in [docs/backend-design.md](docs/backend-design.md
 
   ```sh
   pip install "psycopg[binary]"
-  CALIBRATION_REPORT_DSN=postgresql://... python3 clients/python/calibration_report_writer.py import data.json --run KEY [--live]
+  CALIBRATION_REPORT_DSN=postgresql://... python3 clients/python/calibration_report_writer.py import data.json --project mgpusim --run KEY [--live]
   ```
 
-  Without `--live`, the importer finishes the run as completed.
+  Without `--live`, the importer finishes the run as completed. Use `--project` (or `Writer(dsn, run_key, project="mgpusim")`) to select a registered project. Run keys still identify runs across the site. Imports without a project continue to work and enter Unassigned.
 - **Read API:** Netlify Functions under `/api/v1/runs` serve the run list, manifests, plot pages, single points and cached summaries. The Functions use the same statistics helpers in `site/model.js` as the browser; the hosted viewer decodes the server's sampled summary format rather than computing it.
-- **Hosted viewer:** `?run=KEY` opens one run from the API in any build. Without `?run`, the viewer reads `./data.json`, except in the hosted build: `netlify.toml` builds with `VITE_HOSTED=1`, which shows a run list at `/` instead. Its progress card counts the run's written points by simulator state (`point_progress` in the summary), and **Download CSV** builds one CSV of every visible point in the browser from plot pages.
+- **Projects:** `0002_projects.sql` adds the project catalog, with MGPUSim and Poros as initial projects. It assigns existing runs with recognized keys or titles to those projects and preserves other runs under Unassigned. A database owner can add projects to `cr.projects` with a URL key and display name.
+- **Hosted viewer:** The hosted homepage lists projects. `?project=KEY` lists a project's runs and `?run=KEY` opens a run. The breadcrumb links back to the project and homepage. Benchmark headings and chart controls have permalinks which select the right view and page when opened. The default non-hosted homepage still reads `./data.json`. Its progress card counts the run's written points by simulator state (`point_progress` in the summary), and **Download CSV** builds one CSV of every visible point in the browser from plot pages.
 
 Database tests need a throwaway PostgreSQL 17 and are skipped without one:
 
