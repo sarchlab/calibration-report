@@ -1,5 +1,5 @@
 import {ActionIcon} from '@mantine/core';
-import {useEffect, useState} from 'react';
+import {useCallback, useEffect, useState} from 'react';
 
 export const projectHref = (key) => '?project=' + encodeURIComponent(key);
 export const runHref = (key) => '?run=' + encodeURIComponent(key);
@@ -40,6 +40,9 @@ function readTarget() {
 // A deep link may first need to select a tab, then load a page over the API.
 export function useReportTarget() {
   const [target, setTarget] = useState(readTarget);
+  const cancelTarget = useCallback((expected) => {
+    setTarget((current) => expected && current !== expected ? current : null);
+  }, []);
   useEffect(() => {
     const changed = () => {
       document.querySelector('[data-current-permalink]')?.removeAttribute('data-current-permalink');
@@ -56,14 +59,14 @@ export function useReportTarget() {
       observer.disconnect();
       heading.setAttribute('data-current-permalink', '');
       heading.scrollIntoView?.({block: 'start'});
-      setTarget(null);
+      cancelTarget(target);
     };
     const observer = new MutationObserver(find);
     observer.observe(document.body, {childList: true, subtree: true});
     find();
     return () => observer.disconnect();
-  }, [target]);
-  return target;
+  }, [target, cancelTarget]);
+  return [target, cancelTarget];
 }
 
 export function SectionLink({id, title}) {

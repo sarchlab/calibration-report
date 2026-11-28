@@ -144,3 +144,20 @@ test('a file chart permalink opens the device, benchmark page and series page', 
     window.history.replaceState(null, '', window.location.pathname);
   }
 });
+
+test('manual pagination cancels an unresolved file chart link during live updates', () => {
+  const id = chartAnchor('b', 'benchmark_11', JSON.stringify([['launch', 99]]), 'ns');
+  window.history.replaceState(null, '', '#' + id);
+  try {
+    const original = fixture();
+    original.report.live = true;
+    const update = mount(original);
+    expect(within(nav('Benchmark')).getByRole('textbox').value).toBe('2');
+    jump('Benchmark', 1);
+    update({...original, data: [...original.data]}, 1);
+    expect(within(nav('Benchmark')).getByRole('textbox').value).toBe('1');
+    expect(window.location.hash).toBe('#' + id);
+  } finally {
+    window.history.replaceState(null, '', window.location.pathname);
+  }
+});

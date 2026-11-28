@@ -221,7 +221,11 @@ function stubApi(state) {
       if (state.pairsTooLarge)
         return {ok: false, status: 413, json: async () => ({error: 'Full data too large; the summary keeps its sample'})};
     }
-    else if (path.includes('/plots') && query.has('locate')) body = {index: 7};
+    else if (path.includes('/plots') && query.has('locate')) {
+      if (state.locateMissing)
+        return {ok: false, status: 404, json: async () => ({error: 'Unknown chart'})};
+      body = {index: 7};
+    }
     else if (path.includes('/plots') && state.deepLink && query.get('offset') === '6') {
       body = plotPage(query.get('group'));
     }
@@ -304,6 +308,20 @@ test('a hosted chart link selects the device and locates the server-side series 
   expect(calls.some((url) => url.includes('group=b') && url.includes('offset=6'))).toBe(true);
   expect(screen.getByRole('link', {name: 'MGPUSim'}).getAttribute('href')).toBe('?project=mgpusim');
   expect(document.querySelector('[href="#' + summaryAnchor('b', 'scurve') + '"]')).toBeTruthy();
+});
+
+test('an unavailable hosted chart stops resolving across live revisions', async () => {
+  vi.useFakeTimers({shouldAdvanceTime: true});
+  const id = chartAnchor('b', 'gemm', JSON.stringify([['launch', 'missing']]), 'ns');
+  window.history.replaceState(null, '', '#' + id);
+  const state = {revision: 1, locateMissing: true, computedAt: new Date().toISOString()};
+  const calls = stubApi(state);
+  mount(<HostedReport runKey="demo" />);
+  await screen.findByText('Device B accuracy summary');
+  state.revision = 2;
+  await advance(11);
+  expect(calls.filter((url) => url === 'api/v1/runs/demo').length).toBeGreaterThan(1);
+  expect(calls.filter((url) => url.includes('locate='))).toHaveLength(1);
 });
 
 test('a hosted run shows the server summary and server-paged series', async () => {

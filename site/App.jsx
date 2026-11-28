@@ -93,10 +93,12 @@ export function useReport() {
 export function Report({snapshot, revision = 0, waiting = false}) {
   const {report, benchmarks, data, progress} = snapshot;
   const [chosenGroup, setGroup] = useState(undefined);
+  const [target, cancelTarget] = useReportTarget();
   const [pages, setPages] = useState(() => new Map());
   const setPage = useCallback((key, value) => {
+    cancelTarget();
     setPages((previous) => new Map(previous).set(key, value));
-  }, []);
+  }, [cancelTarget]);
   const [preferences, setPreferences] = useState(() => new Map());
   const setPreference = useCallback(
     (key, value) =>
@@ -109,7 +111,6 @@ export function Report({snapshot, revision = 0, waiting = false}) {
     [data, benchmarks],
   );
   const {pairs} = index;
-  const target = useReportTarget();
   const groupIds = [...index.groups.keys()];
   // Clamp every remembered page on a live update, including inactive views.
   // Persist the clamp so later growth does not unexpectedly restore an old page.
@@ -146,23 +147,27 @@ export function Report({snapshot, revision = 0, waiting = false}) {
   useEffect(() => {
     if (!target) return;
     const {group, kind, name, parameters} = target;
-    if (group === null && kind === 'summary') {
-      setGroup(null);
+    const view = index.groups.get(group);
+    if (kind === 'summary') {
+      if ((group === null ? pairs : view?.pairs)?.length) setGroup(group);
+      else if (report.live !== true) cancelTarget(target);
       return;
     }
-    const view = index.groups.get(group);
-    if (!view) return;
+    const i = view?.benchmarks.findIndex((benchmark) => benchmark.id === name) ?? -1;
+    if (i === -1) {
+      if (report.live !== true) cancelTarget(target);
+      return;
+    }
     setGroup(group);
-    const i = view.benchmarks.findIndex((benchmark) => benchmark.id === name);
-    if (i === -1 || kind === 'summary') return;
     const j = kind === 'chart'
       ? view.benchmarks[i].series.findIndex((series) => series.parameters === parameters)
       : -1;
+    if (kind === 'chart' && j < 0 && report.live !== true) cancelTarget(target);
     setPages((current) => {
       const next = pageContaining(current, JSON.stringify([group]), i, 10);
       return j < 0 ? next : pageContaining(next, JSON.stringify([group, name]), j, 6);
     });
-  }, [target, index]);
+  }, [target, cancelTarget, index, pairs, report.live]);
   const view = index.groups.get(group) ?? emptyView;
   const groupPairs = overview ? pairs : view.pairs;
   const benchmarkPageKey = JSON.stringify([group]);
@@ -198,7 +203,10 @@ export function Report({snapshot, revision = 0, waiting = false}) {
         <RunProgress progress={progress} live={report.live === true} />
         <Tabs
           value={JSON.stringify(group) ?? 'empty'}
-          onChange={(value) => setGroup(JSON.parse(value))}
+          onChange={(value) => {
+            cancelTarget();
+            setGroup(JSON.parse(value));
+          }}
           className="report-tabs"
         >
           {views.length > 1 && (

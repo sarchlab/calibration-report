@@ -547,19 +547,25 @@ export function HostedReport({runKey}) {
   const {manifest, error, polls, stale, refresh} = useManifest(runKey);
   const {scheme, theme} = useChartTheme();
   const [chosen, setChosen] = useState(null);
-  const target = useReportTarget();
+  const [target, cancelTarget] = useReportTarget();
+  const [pages, setPages] = useState(() => new Map());
   const rid = manifest?.id;
   const revision = manifest?.revision;
+  const completed = manifest?.state === 'completed';
   const targetGroup = target?.group;
   const groupExists = targetGroup === null || manifest?.group_order.includes(targetGroup);
   const targetBenchmark = target && groupExists && targetGroup !== null && manifest?.plots[targetGroup]?.findIndex(
     ([index]) => manifest.benchmark_keys[index] === target.name,
   );
   useEffect(() => {
-    if (!target || !rid || !groupExists) return;
+    if (!target || !rid) return;
     const {kind, group, name, parameters} = target;
+    if (!groupExists || (kind !== 'summary' && !(targetBenchmark >= 0))) {
+      if (completed) cancelTarget(target);
+      return;
+    }
     setChosen(group);
-    if (!(targetBenchmark >= 0) || kind === 'summary') return;
+    if (kind === 'summary') return;
     setPages((current) => pageContaining(current, JSON.stringify([group]), targetBenchmark, 10));
     if (kind !== 'chart') return;
 
@@ -570,21 +576,23 @@ export function HostedReport({runKey}) {
         if (!controller.signal.aborted)
           setPages((current) => pageContaining(current, JSON.stringify([group, name]), index, 6));
       },
-      () => {},
+      (error) => {
+        if (!controller.signal.aborted && (error.status === 400 || error.status === 404))
+          cancelTarget(target);
+      },
     );
     return () => controller.abort();
-  }, [target, rid, revision, groupExists, targetBenchmark, runKey]);
-  const [pages, setPages] = useState(() => new Map());
+  }, [target, cancelTarget, rid, revision, completed, groupExists, targetBenchmark, runKey]);
   const [preferences, setPreferences] = useState(() => new Map());
   const setPreference = useCallback(
     (key, value) =>
       setPreferences((previous) => new Map(previous).set(key, value)),
     [],
   );
-  const setPage = useCallback(
-    (key, value) => setPages((previous) => new Map(previous).set(key, value)),
-    [],
-  );
+  const setPage = useCallback((key, value) => {
+    cancelTarget();
+    setPages((previous) => new Map(previous).set(key, value));
+  }, [cancelTarget]);
   const groupKeys = manifest ? Object.keys(manifest.report.groups) : [];
   // A one-group run's Overview is that group's summary (§5).
   const scopeOf = (group) =>
@@ -702,7 +710,10 @@ export function HostedReport({runKey}) {
         )}
         <Tabs
           value={JSON.stringify(group)}
-          onChange={(value) => setChosen(JSON.parse(value))}
+          onChange={(value) => {
+            cancelTarget();
+            setChosen(JSON.parse(value));
+          }}
           className="report-tabs"
         >
           {views.length > 1 && (
