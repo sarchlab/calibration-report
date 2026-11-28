@@ -1,7 +1,7 @@
 import {ActionIcon, Button, Modal, Paper, VisuallyHidden} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {cdfAxis, drawChart, zoomAxes} from './drawing.js';
+import {cdfAxis, drawChart, scatterErrorBands, scatterBandOpacity, zoomAxes} from './drawing.js';
 import {panView, pinchView, wheelFactor, zoomView} from './zoom.js';
 import {visibleCDF, visibleRanked, visibleScatter} from './resample.js';
 import {
@@ -1054,6 +1054,15 @@ function Scatter({
   );
   const count = exact?.count ?? pairs.length;
   const anchor = summaryAnchor(scope, 'scatter', unit);
+  const bandLegend = (
+    <Legend
+      curves={scatterErrorBands.map((error, i) => ({
+        id: error,
+        name: `≤${error}% error`,
+        color: `color-mix(in srgb, ${theme.reference} ${100 * (1 - (1 - scatterBandOpacity) ** (i + 1))}%, transparent)`,
+      })).reverse()}
+    />
+  );
   return (
     <div className="plot report-anchor" id={anchor}>
       <SummaryChart
@@ -1061,7 +1070,7 @@ function Scatter({
         theme={theme}
         anchor={anchor}
         title={'Measured vs. simulated' + (unit ? ' · ' + displayUnit(unit) : '')}
-        legend={legend}
+        legend={<>{legend}{bandLegend}</>}
         fullData={fullData}
         controls={
           <Button
@@ -1079,6 +1088,7 @@ function Scatter({
       />
       <SampleNote shown={pairs.length} count={count} />
       <PlotDetails entries={stats} count={count}>
+        {bandLegend}
         <p>Dashed line indicates equal values.</p>
         <p>Pairwise accuracy uses pairs with distinct measured values.</p>
       </PlotDetails>

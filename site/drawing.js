@@ -167,6 +167,9 @@ export function factorTicks(min, max, count) {
   return errors.sort((a, b) => a - b);
 }
 
+export const scatterErrorBands = [300, 200, 100];
+export const scatterBandOpacity = 0.1;
+
 // Each axis scale maps data values to the space positions are linear in.
 const axisScales = {
   linear: {transform: (n) => n, inverse: (n) => n},
@@ -830,6 +833,47 @@ export function drawChart(
     return finish(chart);
   }
 
+  function drawScatterErrorBands({ctx, axes, x, y}) {
+    const [left, right] = axes.x.domain;
+    const [low, high] = axes.y.domain;
+    const ratios = scatterErrorBands.map((error) => 1 + error / 100);
+    // Actual error uses the smaller time as its denominator. Each band
+    // spans measured / ratio through measured * ratio on either axis scale.
+    ctx.save();
+    ctx.fillStyle = chartTheme.reference;
+    ctx.strokeStyle = chartTheme.reference;
+    ctx.globalAlpha = scatterBandOpacity;
+
+    // Include crossings of the y bounds before clamping. This keeps the
+    // fill exact at the frame and avoids projecting out-of-range values.
+    const edge = (ratio) =>
+      [left, low / ratio, high / ratio, right]
+        .filter((value) => value >= left && value <= right)
+        .map((value) => [x(value), y(Math.max(low, Math.min(high, value * ratio)))]);
+
+    for (const ratio of ratios) {
+      const points = [...edge(ratio), ...edge(1 / ratio).reverse()];
+      ctx.beginPath();
+      ctx.moveTo(...points[0]);
+      for (const point of points.slice(1)) ctx.lineTo(...point);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    ctx.globalAlpha = 0.34;
+    ctx.lineWidth = 0.8;
+    for (const ratio of [...ratios, ...ratios.map((value) => 1 / value)]) {
+      const start = Math.max(left, low / ratio);
+      const end = Math.min(right, high / ratio);
+      if (start >= end) continue;
+      ctx.beginPath();
+      ctx.moveTo(x(start), y(start * ratio));
+      ctx.lineTo(x(end), y(end * ratio));
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   function comparisonScatter(pairs, unit, colors, log, shown = pairs) {
     let minimum = Infinity,
       maximum = -Infinity;
@@ -850,7 +894,7 @@ export function drawChart(
     const chart = summaryAxes(
       'Measured versus predicted values, ' +
         (log ? 'logarithmic' : 'linear') +
-        ' X and Y axes',
+        ' X and Y axes, with 100%, 200%, and 300% error bands',
       'Measured' + suffix,
       'Simulated' + suffix,
       range,
@@ -858,6 +902,7 @@ export function drawChart(
       {log, unit},
       {log, unit},
     );
+    drawScatterErrorBands(chart);
     referenceLine(chart, range[0], range[0], range[1], range[1]);
     for (const pair of shown) {
       summaryPoint(
