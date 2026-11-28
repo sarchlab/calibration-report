@@ -14,10 +14,11 @@ import {
 } from 'react';
 import {Benchmark, Summary} from './Charts.jsx';
 import {HostedReport, RunList} from './Hosted.jsx';
-import {ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
+import {ReportHeader, RunProgress, SiteHeader, useChartTheme} from './Layout.jsx';
 import {PointProvider} from './PointDetails.jsx';
 import {indexReport} from './model.js';
-import {PageControls, pageWindow} from './Pagination.jsx';
+import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
+import {useReportTarget} from './ReportLinks.jsx';
 
 const emptyView = {pairs: [], benchmarks: []};
 const benchmarkPageSizes = [5, 10, 20, 50];
@@ -108,6 +109,7 @@ export function Report({snapshot, revision = 0, waiting = false}) {
     [data, benchmarks],
   );
   const {pairs} = index;
+  const target = useReportTarget();
   const groupIds = [...index.groups.keys()];
   // Clamp every remembered page on a live update, including inactive views.
   // Persist the clamp so later growth does not unexpectedly restore an old page.
@@ -141,6 +143,26 @@ export function Report({snapshot, revision = 0, waiting = false}) {
   useEffect(() => {
     if (chosenGroup !== group) setGroup(group);
   }, [chosenGroup, group]);
+  useEffect(() => {
+    if (!target) return;
+    const {group, kind, name, parameters} = target;
+    if (group === null && kind === 'summary') {
+      setGroup(null);
+      return;
+    }
+    const view = index.groups.get(group);
+    if (!view) return;
+    setGroup(group);
+    const i = view.benchmarks.findIndex((benchmark) => benchmark.id === name);
+    if (i === -1 || kind === 'summary') return;
+    const j = kind === 'chart'
+      ? view.benchmarks[i].series.findIndex((series) => series.parameters === parameters)
+      : -1;
+    setPages((current) => {
+      const next = pageContaining(current, JSON.stringify([group]), i, 10);
+      return j < 0 ? next : pageContaining(next, JSON.stringify([group, name]), j, 6);
+    });
+  }, [target, index]);
   const view = index.groups.get(group) ?? emptyView;
   const groupPairs = overview ? pairs : view.pairs;
   const benchmarkPageKey = JSON.stringify([group]);
@@ -223,6 +245,7 @@ export function Report({snapshot, revision = 0, waiting = false}) {
                         <Benchmark
                           key={pageKey}
                           id={benchmark.id}
+                          groupId={group}
                           series={benchmark.series}
                           meta={benchmarks[benchmark.id]}
                           pairs={benchmark.pairs}
@@ -254,8 +277,8 @@ function FileReport() {
     </main>
   );
 }
-// ?run=KEY reads a hosted run; the hosted build lists runs at its root; any
-// other page reads ./data.json (docs/backend-design.md §6).
+// A run and its project keep query-string routes, so copies on static hosts
+// still work under a subdirectory.
 function LoadedReport() {
   const scheme = useComputedColorScheme('light', {
     getInitialValueInEffect: false,
@@ -263,10 +286,21 @@ function LoadedReport() {
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = scheme;
   }, [scheme]);
-  const run = new URLSearchParams(window.location.search).get('run');
-  if (run) return <HostedReport runKey={run} />;
-  if (import.meta.env.VITE_HOSTED === '1') return <RunList />;
-  return <FileReport />;
+  const query = new URLSearchParams(window.location.search);
+  const run = query.get('run');
+  const project = query.get('project');
+  return (
+    <>
+      <SiteHeader />
+      {run ? (
+        <HostedReport runKey={run} />
+      ) : project || import.meta.env.VITE_HOSTED === '1' ? (
+        <RunList projectKey={project} />
+      ) : (
+        <FileReport />
+      )}
+    </>
+  );
 }
 export default function App() {
   return (

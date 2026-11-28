@@ -1,13 +1,15 @@
 import {
   Anchor,
   Badge,
-  NativeSelect,
+  Button,
+  Menu,
   Paper,
   Progress,
   useComputedColorScheme,
   useMantineColorScheme,
 } from '@mantine/core';
 import {useMemo} from 'react';
+import {projectHref} from './ReportLinks.jsx';
 
 const chartColors = {
   light: {
@@ -44,8 +46,51 @@ export function useChartTheme() {
   }, [scheme]);
   return {scheme, theme};
 }
-export function ReportHeader({report, status, dataLink, actions, children}) {
+export function SiteHeader() {
   const {colorScheme, setColorScheme} = useMantineColorScheme();
+  const themes = [['auto', 'System'], ['light', 'Light'], ['dark', 'Dark']];
+  return (
+    <header className="site-header">
+      <div className="site-header-content">
+        <a className="site-home" href="./">Calibration Report</a>
+        <Menu position="bottom-end" withinPortal>
+          <Menu.Target>
+            <Button size="compact-sm" variant="default" rightSection={<span aria-hidden="true">▾</span>}>
+              Settings
+            </Button>
+          </Menu.Target>
+          <Menu.Dropdown>
+            <Menu.Label>Theme</Menu.Label>
+            <Menu.RadioGroup value={colorScheme} onChange={setColorScheme}>
+              {themes.map(([value, label]) => (
+                <Menu.RadioItem key={value} value={value}>{label}</Menu.RadioItem>
+              ))}
+            </Menu.RadioGroup>
+          </Menu.Dropdown>
+        </Menu>
+      </div>
+    </header>
+  );
+}
+
+export function ReportBreadcrumb({project, title}) {
+  if (!project && !title) return null;
+  return (
+    <nav className="report-breadcrumb" aria-label="Breadcrumb">
+      <ol>
+        <li><a href="./">Projects</a></li>
+        {project && (
+          <li>{title
+            ? <a href={projectHref(project.key)}>{project.name}</a>
+            : <span aria-current="page">{project.name}</span>}</li>
+        )}
+        {title && <li><span aria-current="page">{title}</span></li>}
+      </ol>
+    </nav>
+  );
+}
+
+export function ReportHeader({report, status, dataLink, actions, children}) {
   return (
     <header className="report-header">
       <h1 id="title">{report.title || 'Calibration report'}</h1>
@@ -70,17 +115,6 @@ export function ReportHeader({report, status, dataLink, actions, children}) {
           {children}
         </div>
         <div className="report-actions">
-          <NativeSelect
-            aria-label="Theme"
-            size="xs"
-            value={colorScheme}
-            onChange={(event) => setColorScheme(event.currentTarget.value)}
-            data={[
-              {value: 'auto', label: 'System'},
-              {value: 'light', label: 'Light'},
-              {value: 'dark', label: 'Dark'},
-            ]}
-          />
           {dataLink && (
             <Anchor className="report-data-link" href={dataLink} size="xs">
               Results JSON

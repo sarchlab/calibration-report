@@ -4,7 +4,7 @@ Status: partially implemented. A vertical slice is built:
 - the migration (`netlify/database/migrations/0001_calibration_reports.sql`) with the `cr` schema, the four ingest functions, and the `cr_ingest` role;
 - the Python writer and importer (`clients/python/calibration_report_writer.py`);
 - the read Functions (`netlify/functions/api.mjs`, `netlify/lib/api.js`) with the Blobs summary cache;
-- the hosted viewer (`site/Hosted.jsx`): a run list at `/` when built with `VITE_HOSTED=1`, and `?run=KEY`.
+- the hosted viewer (`site/Hosted.jsx`): a project list at `/` when built with `VITE_HOSTED=1`, `?project=KEY` for its runs, and `?run=KEY` for a run.
 - live point progress in the summary (`point_progress`) and a browser-built CSV download in the hosted viewer (`site/csv.js`).
 - `/pairs` (§5 Pairs): every comparison of a scope, paged and cached like the summary, which expanded hosted summary charts load on their first zoom or pan to draw zoomed views at full density (§6).
 
@@ -284,12 +284,15 @@ Every endpoint is a Netlify Function under `/api/v1/` that returns JSON. `v1` is
 
 | Endpoint (under `/api/v1/runs`) | Returns | Used for |
 |---|---|---|
-| `/` | `[{key, title, state, progress, updated_at}]`, newest first | run list on the hosted root |
+| `/` | `[{key, title, state, progress, updated_at}]`, newest first | legacy unfiltered run list |
+| `/?project=KEY` | `{project: {key, name}, runs: [...]}` | project run list |
 | `/{key}` | manifest (below) | header, progress, tabs, benchmark pagination, live polling |
 | `/{key}/summary?rid=&scope=&format=` | summary of one scope: `group:<id>` or `overview` (below) | summary section, benchmark-wide error |
 | `/{key}/pairs?format=1&rid=&scope=[&offset=&revision=]` | `{rid, key, scope, revision, state, computed_at, min_interval, count, relabeled, groups, series, pairs, benchmarks, plots, samples, offset, next}`: one page of every comparison of the scope | zoomed summary charts in the expanded view |
 | `/{key}/plots?format=3&rid=&group=&benchmark=&offset=&limit=[&after=PLOT:X][&all=1]` | `{revision, total, [launch_ordinal: true,] plots: [{id, chart, non_scaling_params, rows: [point]}], next}` | series pages inside one benchmark card; export |
 | `/{key}/points/{plot}/{x}?rid=` | `{revision, point}`: one full `data.json` point and the revision it was read at | point details opened from a summary chart |
+
+`/api/v1/projects` returns `[{key, name, runs}]` for the homepage. The plot endpoint also accepts `locate` instead of an offset, returning `{index}` for the current position of a chart. The chart identity is its sorted parameter entries, with the scaling value appended for launch-ordinal charts.
 
 HTTP caching: only data responses whose URL carries `rid` (`summary`, `pairs`, `plots`, `points`) may be `Cache-Control: public, max-age=31536000, immutable`, and only once the run is `completed`; such a URL names a historical run, so it stays valid after the key is reused. Data responses about `running` and `failed` runs are `no-cache`. `/runs` and the key-only manifest are **always** `no-cache` with an ETag and `304`, also for completed runs, so a deleted and reimported key is picked up. The manifest's ETag is `"<run id>-<revision>-<updated_at>"` (data writes increment `revision`, a heartbeat changes only `updated_at`); `/runs` uses a hash of its body. The viewer derives staleness from `updated_at` (§6).
 
@@ -298,6 +301,7 @@ HTTP caching: only data responses whose URL carries `rid` (`summary`, `pairs`, `
 ```json
 {
   "id": 7, "revision": 418, "state": "running", "updated_at": "2026-11-25T16:20:00Z",
+  "project": {"key": "mgpusim", "name": "MGPUSim"},
   "report": {"title": "MGPUSim calibration", "description": "", "live": true,
              "groups": {"mi300x": {"name": "AMD MI300X"}}},
   "group_ids": {"mi300x": 3}, "group_order": ["mi300x"], "benchmark_keys": ["polybench_fdtd2d"],
@@ -407,7 +411,7 @@ The viewer gains a data source interface with two implementations:
 - **API source**, when the URL has `?run=KEY`. A query string keeps the relative-asset build working without rewrites.
 - **File source**: today's behavior, in memory with `indexReport` and the shared statistics helpers, so `npm run dev`, `serve.py`, and static hosting keep working.
 
-A build setting, `VITE_HOSTED=1`, is set only in the Netlify build (`netlify.toml`). In the hosted build the root without `run` renders the run list. In the default build the root renders the file viewer from `./data.json`, as today.
+A build setting, `VITE_HOSTED=1`, is set only in the Netlify build (`netlify.toml`). The hosted root lists projects. The project and run URLs use query strings, and a run's breadcrumb takes its project from the manifest. Benchmark and chart fragments identify a device and the target within it; the viewer resolves pagination before scrolling. In the default build the root renders the file viewer from `./data.json`.
 
 `Report` consumes the interface:
 

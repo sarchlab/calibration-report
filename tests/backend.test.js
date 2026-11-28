@@ -18,6 +18,7 @@ import {
   sradPoints,
 } from './launch-fixture.js';
 import {
+  chartIdentity,
   chartParams,
   comparisonPairs,
   errorPercentiles,
@@ -36,6 +37,10 @@ const migration = readFileSync(
     '../netlify/database/migrations/0001_calibration_reports.sql',
     import.meta.url,
   ),
+  'utf8',
+);
+const projectMigration = readFileSync(
+  new URL('../netlify/database/migrations/0002_projects.sql', import.meta.url),
   'utf8',
 );
 const example = JSON.parse(
@@ -187,8 +192,34 @@ describe.skipIf(!dsn)('hosted backend', () => {
     pool = new pg.Pool({connectionString: dsn});
     await sql('DROP SCHEMA IF EXISTS cr CASCADE');
     await sql(migration);
+    await open('mgpusim.pre-migration');
+    await sql(projectMigration);
   });
   afterAll(() => pool?.end());
+
+  describe('project catalog', () => {
+    it('backfills known runs, keeps four-argument clients working and enforces project ownership', async () => {
+      expect((await runOf('mgpusim.pre-migration')).project_key).toBe('mgpusim');
+      await open('old-project-client');
+      expect((await runOf('old-project-client')).project_key).toBe('unassigned');
+      const openProject = (project) =>
+        call('open_run', 'explicit-project', example.report, example.benchmarks, example.progress, project);
+      await openProject('poros');
+      await openProject('poros');
+      await expect(openProject('mgpusim')).rejects.toThrow(/belongs to another project/);
+      await expect(openProject('unknown')).rejects.toThrow(/unknown project/);
+
+      const get = async (path) => {
+        const result = await handleApi(new Request('http://localhost/api/v1/' + path), {pool});
+        return result.json();
+      };
+      expect(await get('projects')).toContainEqual({key: 'poros', name: 'Poros', runs: 1});
+      expect(await get('runs?project=poros')).toMatchObject({
+        project: {key: 'poros', name: 'Poros'}, runs: [{key: 'explicit-project'}],
+      });
+      expect(await get('runs/explicit-project')).toMatchObject({project: {key: 'poros', name: 'Poros'}});
+    });
+  });
 
   describe('ingest functions', () => {
     it('stores a valid report and derives plot visibility', async () => {
@@ -431,6 +462,20 @@ describe.skipIf(!dsn)('hosted backend', () => {
       const {body, headers} = await api('');
       expect(body.map((run) => run.key)).toContain('synthetic');
       expect(headers.get('cache-control')).toBe('no-cache');
+    });
+
+    it('locates a chart by its stable parameter identity', async () => {
+      const first = report.data.find((point) => point.benchmark === 'gemm');
+      const query = new URLSearchParams({
+        rid: manifest.id,
+        group: first.group,
+        benchmark: first.benchmark,
+        format: 3,
+        locate: chartIdentity(first, false),
+      });
+      expect(await api('/synthetic/plots?' + query)).toMatchObject({status: 200, body: {index: 0}});
+      query.set('locate', JSON.stringify([['launch', 'missing']]));
+      expect(await api('/synthetic/plots?' + query)).toMatchObject({status: 404});
     });
 
     it('returns a data.json-shaped manifest with ordered arrays', () => {

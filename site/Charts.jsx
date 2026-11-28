@@ -26,6 +26,7 @@ import {
 } from './model.js';
 import {PointDescription, usePoints} from './PointDetails.jsx';
 import {PageControls, pageWindow} from './Pagination.jsx';
+import {benchmarkAnchor, chartAnchor, SectionLink, summaryAnchor} from './ReportLinks.jsx';
 
 const seriesPageSizes = [6, 12, 24, 48];
 
@@ -119,6 +120,7 @@ function ChartFrame({
   spec,
   theme,
   title,
+  anchor,
   controls = null,
   legend = null,
   summary = false,
@@ -130,6 +132,7 @@ function ChartFrame({
     <>
       <div className="scale-controls" role="group" aria-label="Chart controls">
         {controls}
+        {anchor && <SectionLink id={anchor} title={title} />}
         <ActionIcon
           size={22}
           variant="default"
@@ -747,6 +750,7 @@ function CurvePlot({
   xLabel,
   unit,
   title,
+  anchor,
   theme,
   preferences,
   setPreference,
@@ -827,6 +831,7 @@ function CurvePlot({
         spec={spec}
         theme={theme}
         title={title}
+        anchor={anchor}
         controls={controls}
         legend={<Legend curves={curves} />}
       />
@@ -850,6 +855,7 @@ function ordinalLabel(row, meta, order = Object.keys(row.non_scaling_params)) {
 // order of the parameters.
 export function Benchmark({
   id,
+  groupId,
   series: sourceSeries,
   count = sourceSeries.length,
   meta,
@@ -939,18 +945,23 @@ export function Benchmark({
       },
     );
   }, [sourceSeries, paged, window.start, window.end, meta, theme, id, parameterOrder]);
+  const anchor = benchmarkAnchor(groupId, id);
   const axisUnit = meta.params[meta.scaling_param].unit;
   const xLabel =
     displayName(meta.scaling_param) + (axisUnit ? ' (' + axisUnit + ')' : '');
   return (
     <Paper
       component="article"
-      className="chart card"
+      className="chart card report-anchor"
+      id={anchor}
       withBorder
       radius="md"
       p="md"
     >
-      <h2>{displayName(id)}</h2>
+      <h2 className="linked-heading">
+        {displayName(id)}
+        <SectionLink id={anchor} title={displayName(id)} />
+      </h2>
       {benchmarkWide.count > 0 && (
         <div className="benchmark-error">
           <p>Benchmark-wide error</p>
@@ -974,35 +985,36 @@ export function Benchmark({
             key={group.parameters}
           >
             <h3>{group.label}</h3>
-            {group.plots.map((plot) => (
-              <div className="series-plot" key={plot.unit}>
-                <CurvePlot
-                  plotKey={plot.key}
-                  rows={plot.rows}
-                  dispatches={plot.dispatches}
-                  launchOrdinal={group.launchOrdinal}
-                  curves={plot.active}
-                  series={plot.comparable}
-                  xLabel={group.launchOrdinal ? 'launch' : xLabel}
-                  unit={plot.unit}
-                  title={
-                    displayName(id) +
-                    ' · ' +
-                    group.label +
-                    (group.plots.length > 1 ? ' · ' + displayUnit(plot.unit) : '')
-                  }
-                  theme={theme}
-                  preferences={preferences.get(plot.key)}
-                  setPreference={setPreference}
-                />
-                <PlotDetails
-                  entries={errorStats(plot.pairs)}
-                  count={plot.pairs.length}
-                >
-                  <Legend curves={plot.active} />
-                </PlotDetails>
-              </div>
-            ))}
+            {group.plots.map((plot) => {
+              const anchor = chartAnchor(groupId, id, group.parameters, plot.unit);
+              const title = displayName(id) + ' · ' + group.label +
+                (group.plots.length > 1 ? ' · ' + displayUnit(plot.unit) : '');
+              return (
+                <div className="series-plot report-anchor" id={anchor} key={plot.unit}>
+                  <CurvePlot
+                    plotKey={plot.key}
+                    rows={plot.rows}
+                    dispatches={plot.dispatches}
+                    launchOrdinal={group.launchOrdinal}
+                    curves={plot.active}
+                    series={plot.comparable}
+                    xLabel={group.launchOrdinal ? 'launch' : xLabel}
+                    unit={plot.unit}
+                    title={title}
+                    anchor={anchor}
+                    theme={theme}
+                    preferences={preferences.get(plot.key)}
+                    setPreference={setPreference}
+                  />
+                  <PlotDetails
+                    entries={errorStats(plot.pairs)}
+                    count={plot.pairs.length}
+                  >
+                    <Legend curves={plot.active} />
+                  </PlotDetails>
+                </div>
+              );
+            })}
           </Paper>
         ))}
       </div>
@@ -1041,11 +1053,13 @@ function Scatter({
     [pairs, exact],
   );
   const count = exact?.count ?? pairs.length;
+  const anchor = summaryAnchor(scope, 'scatter', unit);
   return (
-    <div className="plot">
+    <div className="plot report-anchor" id={anchor}>
       <SummaryChart
         spec={spec}
         theme={theme}
+        anchor={anchor}
         title={'Measured vs. simulated' + (unit ? ' · ' + displayUnit(unit) : '')}
         legend={legend}
         fullData={fullData}
@@ -1192,6 +1206,8 @@ export function Summary({
   const {close} = usePoints();
   if (!count) return null;
   const legend = <Legend curves={[...colors.values()]} />;
+  const rankedAnchor = summaryAnchor(scope, 'scurve');
+  const cdfAnchor = summaryAnchor(scope, 'cdf');
   return (
     <section id="summary" aria-label="Accuracy summary">
       <h2>
@@ -1208,12 +1224,13 @@ export function Summary({
       <div className="charts summary-charts">
         <Paper
           component="figure"
-          className="card"
+          className="card report-anchor"
+          id={rankedAnchor}
           withBorder
           radius="md"
           p="md"
         >
-          <figcaption>S-curve</figcaption>
+          <figcaption className="linked-heading">S-curve <SectionLink id={rankedAnchor} title="S-curve" /></figcaption>
           <SummaryChart
             spec={rankedSpec}
             theme={theme}
@@ -1246,12 +1263,13 @@ export function Summary({
         </Paper>
         <Paper
           component="figure"
-          className="card"
+          className="card report-anchor"
+          id={cdfAnchor}
           withBorder
           radius="md"
           p="md"
         >
-          <figcaption>Absolute error distribution (CDF)</figcaption>
+          <figcaption className="linked-heading">Absolute error distribution (CDF) <SectionLink id={cdfAnchor} title="Absolute error distribution (CDF)" /></figcaption>
           <SummaryChart
             spec={cdfSpec}
             theme={theme}

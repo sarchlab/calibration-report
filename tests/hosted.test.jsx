@@ -3,8 +3,9 @@ import {fireEvent, render, screen, waitFor, within} from '@testing-library/react
 import {afterEach, describe, expect, test, vi} from 'vitest';
 import {HostedReport, RunList} from '../site/Hosted.jsx';
 import {PointDescription} from '../site/PointDetails.jsx';
-import {RunProgress} from '../site/Layout.jsx';
-import {buildPairs, buildSummary, isVisibleRow, summaryLimits} from '../site/model.js';
+import {RunProgress, SiteHeader} from '../site/Layout.jsx';
+import {chartAnchor, summaryAnchor} from '../site/ReportLinks.jsx';
+import {buildPairs, buildSummary, chartIdentity, isVisibleRow, summaryLimits} from '../site/model.js';
 import {pairPages} from '../netlify/lib/api.js';
 
 const benchmarks = {
@@ -166,9 +167,15 @@ function stubApi(state) {
   function respond(path, state) {
     const query = new URLSearchParams(path.split('?')[1]);
     let body;
-    if (path === 'api/v1/runs') body = [{key: 'demo', title: 'Hosted fixture', state: 'running', updated_at: new Date().toISOString()}];
+    if (path === 'api/v1/projects') body = [{key: 'mgpusim', name: 'MGPUSim', runs: 1}];
+    else if (path === 'api/v1/runs?project=mgpusim') body = {
+      project: {key: 'mgpusim', name: 'MGPUSim'},
+      runs: [{key: 'demo', title: 'Hosted fixture', state: 'running', updated_at: new Date().toISOString()}],
+    };
     else if (path === 'api/v1/runs/demo') {
       body = manifest(state.revision, state.state, state.completed, state.updatedAt);
+      body.project = {key: 'mgpusim', name: 'MGPUSim'};
+      if (state.deepLink) body.plots.b = [[0, 8]];
       if (state.launchGroup) {
         const gemm = body.benchmarks.gemm;
         body.benchmarks = {gemm: {...gemm, params: {...gemm.params, launch_group: {unit: ''}}}};
@@ -214,6 +221,10 @@ function stubApi(state) {
       if (state.pairsTooLarge)
         return {ok: false, status: 413, json: async () => ({error: 'Full data too large; the summary keeps its sample'})};
     }
+    else if (path.includes('/plots') && query.has('locate')) body = {index: 7};
+    else if (path.includes('/plots') && state.deepLink && query.get('offset') === '6') {
+      body = plotPage(query.get('group'));
+    }
     else if (path.includes('/plots') && state.launchOrdinal) body = ordinalPage(query.get('group'));
     else if (path.includes('/plots')) {
       body = plotPage(query.get('group'), state.bump, state.launchGroup);
@@ -254,15 +265,45 @@ async function advance(seconds) {
 afterEach(() => {
   vi.useRealTimers();
   visibility = 'visible';
+  window.history.replaceState(null, '', window.location.pathname);
 });
 
 const mount = (element) => render(<MantineProvider>{element}</MantineProvider>);
 
-test('the run list links each run by key', async () => {
+test('projects link to their own run list', async () => {
   stubApi({revision: 1});
   mount(<RunList />);
+  expect((await screen.findByRole('link', {name: 'MGPUSim'})).getAttribute('href'))
+    .toBe('?project=mgpusim');
+});
+
+test('the project links each run by key and its breadcrumb links home', async () => {
+  stubApi({revision: 1});
+  mount(<RunList projectKey="mgpusim" />);
   const link = await screen.findByRole('link', {name: 'Hosted fixture'});
   expect(link.getAttribute('href')).toBe('?run=demo');
+  expect(screen.getByRole('link', {name: 'Projects'}).getAttribute('href')).toBe('./');
+});
+
+test('the persistent settings menu contains the theme choice', async () => {
+  mount(<SiteHeader />);
+  expect(screen.getByRole('link', {name: 'Calibration Report'}).getAttribute('href')).toBe('./');
+  fireEvent.click(screen.getByRole('button', {name: 'Settings'}));
+  expect(await screen.findByRole('menuitemradio', {name: 'Dark'})).toBeTruthy();
+});
+
+test('a hosted chart link selects the device and locates the server-side series page', async () => {
+  const row = plotPage('b').plots[1].rows[0];
+  const id = chartAnchor('b', 'gemm', chartIdentity(row, false), 'ns');
+  window.history.replaceState(null, '', '#' + id);
+  const calls = stubApi({revision: 1, deepLink: true, computedAt: new Date().toISOString()});
+  mount(<HostedReport runKey="demo" />);
+  expect(await screen.findByText('Device B accuracy summary')).toBeTruthy();
+  await waitFor(() => expect(document.getElementById(id)?.hasAttribute('data-current-permalink')).toBe(true));
+  expect(calls.some((url) => url.includes('group=b') && url.includes('locate='))).toBe(true);
+  expect(calls.some((url) => url.includes('group=b') && url.includes('offset=6'))).toBe(true);
+  expect(screen.getByRole('link', {name: 'MGPUSim'}).getAttribute('href')).toBe('?project=mgpusim');
+  expect(document.querySelector('[href="#' + summaryAnchor('b', 'scurve') + '"]')).toBeTruthy();
 });
 
 test('a hosted run shows the server summary and server-paged series', async () => {

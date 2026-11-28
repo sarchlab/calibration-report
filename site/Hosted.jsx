@@ -2,13 +2,14 @@
 // from /api/v1 page by page, with server-computed summaries.
 import {Anchor, Badge, Button, Paper, Tabs} from '@mantine/core';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
+import {ReportBreadcrumb, ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
 import {Benchmark, Summary} from './Charts.jsx';
 import {PointProvider} from './PointDetails.jsx';
-import {API_VERSION, PAIRS_FORMAT, PLOTS_FORMAT, SUMMARY_FORMAT} from './model.js';
+import {API_VERSION, chartIdentity, PAIRS_FORMAT, PLOTS_FORMAT, SUMMARY_FORMAT} from './model.js';
 import {fullCharts} from './resample.js';
 import {runCsv} from './csv.js';
-import {PageControls, pageWindow} from './Pagination.jsx';
+import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
+import {projectHref, runHref, useReportTarget} from './ReportLinks.jsx';
 
 const POLL_MS = 10_000;
 const STALE_MS = 30 * 60_000;
@@ -19,8 +20,8 @@ const PAGE_ATTEMPTS = 3;
 
 class ReplacedRun extends Error {}
 
-async function fetchJson(path, signal) {
-  const response = await fetch(`api/${API_VERSION}/runs${path}`, {
+async function fetchJson(path, signal, resource = 'runs') {
+  const response = await fetch(`api/${API_VERSION}/${resource}${path}`, {
     cache: 'no-cache',
     signal,
   });
@@ -93,49 +94,51 @@ const runPath = (key) => '/' + encodeURIComponent(key);
 const isStale = (manifest) =>
   Date.now() - Date.parse(manifest.updated_at) > STALE_MS;
 
-export function RunList() {
-  const [runs, setRuns] = useState(null);
+export function RunList({projectKey}) {
+  const [page, setPage] = useState(null);
   const [error, setError] = useState(null);
   useEffect(() => {
     const controller = new AbortController();
-    fetchJson('', controller.signal).then(setRuns, (e) => {
-      if (e.name !== 'AbortError') setError(e.message);
-    });
+    const query = projectKey ? '?' + new URLSearchParams({project: projectKey}) : '';
+    fetchJson(query, controller.signal, projectKey ? 'runs' : 'projects').then(
+      setPage,
+      (e) => {
+        if (e.name !== 'AbortError') setError(e.message);
+      },
+    );
     return () => controller.abort();
-  }, []);
+  }, [projectKey]);
+  const project = page?.project;
+  const title = project?.name ?? (projectKey ? 'Project' : 'Projects');
   useEffect(() => {
-    document.title = 'Calibration reports';
-  }, []);
+    document.title = title + ' · Calibration Report';
+  }, [title]);
   return (
     <main>
-      <header className="report-header">
-        <h1>Calibration reports</h1>
-      </header>
+      <ReportBreadcrumb project={project ?? (projectKey ? {key: projectKey, name: title} : null)} />
+      <header className="report-header"><h1>{title}</h1></header>
       {error && <p role="alert">{error}</p>}
-      {!runs && !error && <p role="status">Loading runs</p>}
-      {runs?.length === 0 && <p>No runs yet.</p>}
+      {!page && !error && <p role="status">Loading {projectKey ? 'runs' : 'projects'}</p>}
+      {project && page.runs.length === 0 && <p>No runs yet.</p>}
+      {Array.isArray(page) && page.length === 0 && <p>No projects yet.</p>}
       <ul className="run-list">
-        {runs?.map((run) => (
+        {project ? page.runs.map((run) => (
           <li key={run.key}>
             <Paper withBorder radius="md" p="md" className="run-item">
-              <Anchor href={'?run=' + encodeURIComponent(run.key)}>
-                {run.title}
-              </Anchor>
-              <Badge
-                variant="light"
-                color={
-                  run.state === 'running'
-                    ? 'teal'
-                    : run.state === 'failed'
-                      ? 'red'
-                      : 'gray'
-                }
-              >
+              <Anchor href={runHref(run.key)}>{run.title}</Anchor>
+              <Badge variant="light" color={run.state === 'running' ? 'teal' : run.state === 'failed' ? 'red' : 'gray'}>
                 {run.state}
               </Badge>
               <span className="muted">
                 {run.key} · updated {new Date(run.updated_at).toLocaleString()}
               </span>
+            </Paper>
+          </li>
+        )) : Array.isArray(page) && page.map((item) => (
+          <li key={item.key}>
+            <Paper withBorder radius="md" p="md" className="run-item project-item">
+              <Anchor href={projectHref(item.key)}>{item.name}</Anchor>
+              <span className="muted">{item.runs.toLocaleString()} {item.runs === 1 ? 'run' : 'runs'}</span>
             </Paper>
           </li>
         ))}
@@ -381,13 +384,11 @@ function usePlotPage(runKey, manifest, group, benchmark, window, onReplaced) {
               break;
             }
             for (const plot of body.plots) {
-              if (!charts.has(plot.chart))
-                charts.set(
-                  plot.chart,
-                  body.launch_ordinal
-                    ? {parameters: String(plot.chart), rows: [], launchOrdinal: true}
-                    : {parameters: String(plot.chart), rows: []},
-                );
+              if (!charts.has(plot.chart)) charts.set(plot.chart, {
+                parameters: chartIdentity(plot.rows[0], body.launch_ordinal),
+                rows: [],
+                launchOrdinal: body.launch_ordinal,
+              });
               charts.get(plot.chart).rows.push(...plot.rows);
             }
             after = body.next;
@@ -460,6 +461,7 @@ function HostedBenchmark({runKey, manifest, group, benchmark, count, wide, onRep
       {failed && <RequestError what={benchmark} error={error} retry={retry} stale />}
       <Benchmark
         id={benchmark}
+        groupId={group}
         series={series}
         count={count}
         meta={manifest.benchmarks[benchmark]}
@@ -545,6 +547,33 @@ export function HostedReport({runKey}) {
   const {manifest, error, polls, stale, refresh} = useManifest(runKey);
   const {scheme, theme} = useChartTheme();
   const [chosen, setChosen] = useState(null);
+  const target = useReportTarget();
+  const rid = manifest?.id;
+  const revision = manifest?.revision;
+  const targetGroup = target?.group;
+  const groupExists = targetGroup === null || manifest?.group_order.includes(targetGroup);
+  const targetBenchmark = target && groupExists && targetGroup !== null && manifest?.plots[targetGroup]?.findIndex(
+    ([index]) => manifest.benchmark_keys[index] === target.name,
+  );
+  useEffect(() => {
+    if (!target || !rid || !groupExists) return;
+    const {kind, group, name, parameters} = target;
+    setChosen(group);
+    if (!(targetBenchmark >= 0) || kind === 'summary') return;
+    setPages((current) => pageContaining(current, JSON.stringify([group]), targetBenchmark, 10));
+    if (kind !== 'chart') return;
+
+    const controller = new AbortController();
+    const query = new URLSearchParams({rid, group, benchmark: name, format: PLOTS_FORMAT, locate: parameters});
+    fetchJson(`${runPath(runKey)}/plots?${query}`, controller.signal).then(
+      ({index}) => {
+        if (!controller.signal.aborted)
+          setPages((current) => pageContaining(current, JSON.stringify([group, name]), index, 6));
+      },
+      () => {},
+    );
+    return () => controller.abort();
+  }, [target, rid, revision, groupExists, targetBenchmark, runKey]);
   const [pages, setPages] = useState(() => new Map());
   const [preferences, setPreferences] = useState(() => new Map());
   const setPreference = useCallback(
@@ -594,6 +623,7 @@ export function HostedReport({runKey}) {
   if (!manifest)
     return (
       <main>
+        <ReportBreadcrumb title={runKey} />
         <h1>Calibration report</h1>
         <p role={error ? 'alert' : 'status'}>
           {error ?? 'Waiting for report data'}{' '}
@@ -631,6 +661,7 @@ export function HostedReport({runKey}) {
       resetKey={JSON.stringify([summary?.revision, group, scheme])}
     >
       <main>
+        {manifest.project && <ReportBreadcrumb project={manifest.project} title={report.title} />}
         <ReportHeader
           report={report}
           actions={<DownloadCsv key={manifest.id} runKey={runKey} manifest={manifest} />}

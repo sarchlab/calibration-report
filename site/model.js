@@ -390,6 +390,14 @@ export function launchGroupRows(rows, curves, pairs) {
   });
 }
 
+// The same chart identity is used for hosted and file-backed permalinks.
+export function chartIdentity(point, ordinal) {
+  const {non_scaling_params: params, x} = point;
+  if (!ordinal) return JSON.stringify(Object.entries(chartParams(params)).sort());
+  const {launch: _launch, ...rest} = params;
+  return JSON.stringify([Object.entries(rest).sort(), x]);
+}
+
 // Build once per data revision. Off-page series keep only row/pair references;
 // their sorting, plot specifications and canvases are created when visited.
 export function indexReport(data, benchmarks) {
@@ -398,13 +406,7 @@ export function indexReport(data, benchmarks) {
   const groups = new Map();
   const ordinal = launchOrdinalBenchmarks(rows);
   const isOrdinal = (point) => ordinal.has(JSON.stringify([point.group, point.benchmark]));
-  // A launch-ordinal chart is one (parameters without `launch`, x).
-  const parameterKey = (point) => {
-    if (!isOrdinal(point))
-      return JSON.stringify(Object.entries(chartParams(point.non_scaling_params)).sort());
-    const {launch: _launch, ...rest} = point.non_scaling_params;
-    return JSON.stringify([Object.entries(rest).sort(), point.x]);
-  };
+  const parameterKey = (point) => chartIdentity(point, isOrdinal(point));
   for (const point of rows) {
     if (!groups.has(point.group))
       groups.set(point.group, {pairs: [], benchmarks: new Map()});
