@@ -1,7 +1,7 @@
-import {ActionIcon, Button, Modal, Paper, VisuallyHidden} from '@mantine/core';
+import {ActionIcon, Button, Modal, Paper, SegmentedControl, VisuallyHidden} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {cdfAxis, drawChart, scatterErrorBands, scatterBandOpacity, summaryClip, zoomAxes} from './drawing.js';
+import {cdfAxis, drawChart, scatterErrorBands, scatterBandOpacity, percentileView, zoomAxes} from './drawing.js';
 import {panView, pinchView, wheelFactor, zoomView} from './zoom.js';
 import {visibleCDF, visibleRanked, visibleScatter} from './resample.js';
 import {
@@ -1204,13 +1204,15 @@ export function Summary({
   // The S-curve's log-factor Y axis, remembered per scope like scatter scales.
   const factorKey = JSON.stringify(['scurve-factor', scope]);
   const factor = preferences.get(factorKey) ?? false;
-  // Both charts clip their default axis to the bulk of the cases (pinning
-  // outliers to the edge) unless "Full range" is on, per scope.
-  const fullRangeKey = JSON.stringify(['summary-full-range', scope]);
-  const fullRange = preferences.get(fullRangeKey) ?? false;
+  // Each chart shows either its full range or a percentile range (S-curve
+  // P1–P99, CDF to P98); the default is the percentile range when outliers
+  // stretch the full one. Remembered per scope.
+  const rankedRangeKey = JSON.stringify(['scurve-range', scope]);
+  const rankedView = percentileView({...ranked, factor});
+  const rankedClip = rankedView.available && (preferences.get(rankedRangeKey) ?? rankedView.preferred);
   const rankedSpec = useMemo(
-    () => ({...ranked, factor, clip: !fullRange}),
-    [ranked, factor, fullRange],
+    () => ({...ranked, factor, clip: rankedClip}),
+    [ranked, factor, rankedClip],
   );
   // The CDF's log X axis: the automatic choice unless toggled, per scope.
   const cdfKey = JSON.stringify(['cdf-log', scope]);
@@ -1218,25 +1220,27 @@ export function Summary({
     preferences.get(cdfKey) ??
     cdf.log ??
     preferErrorLog(cdf.pairs.map((pair) => Math.abs(pair.signedError)));
+  const cdfRangeKey = JSON.stringify(['cdf-range', scope]);
+  const cdfView = percentileView({...cdf, log: cdfLog});
+  const cdfClip = cdfView.available && (preferences.get(cdfRangeKey) ?? cdfView.preferred);
   const cdfSpec = useMemo(
-    () => ({...cdf, log: cdfLog, clip: !fullRange}),
-    [cdf, cdfLog, fullRange],
+    () => ({...cdf, log: cdfLog, clip: cdfClip}),
+    [cdf, cdfLog, cdfClip],
   );
-  const rankedClips = summaryClip({...rankedSpec, clip: true});
-  const cdfClips = summaryClip({...cdfSpec, clip: true});
-  const fullRangeButton = (
-    <Button
-      size="compact-xs"
-      variant={fullRange ? 'filled' : 'default'}
-      aria-pressed={fullRange}
-      title="Stretch the axis to the most extreme errors instead of pinning them to the edge"
-      onClick={() => {
+  const rangeControl = (key, clip, label) => (
+    <SegmentedControl
+      size="xs"
+      aria-label="Axis range"
+      value={clip ? 'percentile' : 'full'}
+      data={[
+        {value: 'full', label: '100%'},
+        {value: 'percentile', label},
+      ]}
+      onChange={(value) => {
         close();
-        setPreference(fullRangeKey, !fullRange);
+        setPreference(key, value === 'percentile');
       }}
-    >
-      Full range
-    </Button>
+    />
   );
   const rankedFull = useFullData(loadPairs, summary?.revision, rankedSpec, rankedShown);
   const cdfFull = useFullData(loadPairs, summary?.revision, cdfSpec, cdfShown);
@@ -1276,7 +1280,7 @@ export function Summary({
             fullData={rankedFull}
             controls={
               <>
-              {rankedClips && fullRangeButton}
+              {rankedView.available && rangeControl(rankedRangeKey, rankedClip, 'P99')}
               <Button
                 size="compact-xs"
                 variant={factor ? 'filled' : 'default'}
@@ -1317,7 +1321,7 @@ export function Summary({
             fullData={cdfFull}
             controls={
               <>
-              {cdfClips && fullRangeButton}
+              {cdfView.available && rangeControl(cdfRangeKey, cdfClip, 'P98')}
               <Button
                 size="compact-xs"
                 variant={cdfLog ? 'filled' : 'default'}

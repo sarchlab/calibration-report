@@ -326,44 +326,51 @@ export function rankQuantile(sorted, value, q, total = sorted.length) {
 }
 
 // A few extreme errors would stretch a summary axis until the bulk of the
-// cases fills a sliver of it. The default axis therefore spans only the
-// central `CLIP_SHARE` of cases when the full range is more than
-// `CLIP_STRETCH` times as wide (in the axis's own scale); points beyond it
-// are pinned to the plot edge. Returns the clipped [low, high], or null when
-// the full range reads well enough.
-const CLIP_SHARE = 0.98;
+// cases fills a sliver of it, so the S-curve and CDF can instead show a
+// percentile range: the S-curve its 1st to 99th percentile signed error
+// (always keeping 0, 1×), the CDF its errors up to the 98th percentile.
+// Points beyond are clipped off, with a note of the share beyond.
+export const SCURVE_TAIL = 0.01;
+export const CDF_SHARE = 0.98;
+// The percentile range is the default only when the full range is more than
+// this many times as wide, in the axis's own scale.
 const CLIP_STRETCH = 1.5;
-function clipRange(full, core, transform) {
-  const width = ([low, high]) => transform(high) - transform(low);
-  return width(full) > CLIP_STRETCH * width(core) ? core : null;
-}
-// The S-curve's clipped signed-error range: the central CLIP_SHARE of cases,
-// always keeping 0 (1×) in view.
-export function scurveClip(pairs, total = pairs.length, factor = false) {
+const wider = (full, core, transform) =>
+  transform(full[1]) - transform(full[0]) > CLIP_STRETCH * (transform(core[1]) - transform(core[0]));
+
+// The S-curve's P1–P99 signed-error range, or null for under 3 cases.
+export function scurveCore(pairs, total = pairs.length) {
   if (pairs.length < 3) return null;
   const sorted = [...pairs].sort((a, b) => a.signedError - b.signedError);
-  const tail = (1 - CLIP_SHARE) / 2;
   const at = (q) => rankQuantile(sorted, (pair) => pair.signedError, q, total);
-  const full = [Math.min(0, sorted[0].signedError), Math.max(0, sorted.at(-1).signedError)];
-  const core = [Math.min(0, at(tail)), Math.max(0, at(1 - tail))];
-  return clipRange(full, core, axisScales[factor ? 'factor' : 'linear'].transform);
+  return [Math.min(0, at(SCURVE_TAIL)), Math.max(0, at(1 - SCURVE_TAIL))];
 }
-// The CDF's clipped error axis: from its usual left edge to the error below
-// which CLIP_SHARE of cases fall.
-export function cdfClip(pairs, total = pairs.length, preferLog) {
+// The CDF's P98 absolute error, or null for under 3 cases or when it does
+// not pass the axis's left edge.
+export function cdfCore(pairs, total = pairs.length, preferLog) {
   if (pairs.length < 3) return null;
-  const {sorted, errors, log, left} = cdfAxis(pairs, preferLog);
-  const cap = rankQuantile(sorted, (pair) => Math.abs(pair.signedError), CLIP_SHARE, total);
-  if (!(cap > left)) return null;
-  const range = clipRange([left, errors.at(-1)], [left, cap], axisScales[log ? 'log' : 'linear'].transform);
-  return range && range[1];
+  const {sorted, left} = cdfAxis(pairs, preferLog);
+  const cap = rankQuantile(sorted, (pair) => Math.abs(pair.signedError), CDF_SHARE, total);
+  return cap > left ? cap : null;
 }
 
-// Whether each summary chart kind's default axis is clipped by default.
-export function summaryClip(spec) {
-  if (spec.kind === 'ranked') return scurveClip(spec.pairs, spec.total, spec.factor) !== null;
-  if (spec.kind === 'cdf') return cdfClip(spec.pairs, spec.total, spec.log) !== null;
-  return false;
+// Whether a summary chart offers the percentile range, and whether it is
+// its default view: {available, preferred}.
+export function percentileView(spec) {
+  if (spec.kind === 'ranked') {
+    const core = scurveCore(spec.pairs, spec.total);
+    if (!core) return {available: false, preferred: false};
+    const errors = spec.pairs.map((pair) => pair.signedError);
+    const full = [Math.min(0, ...errors), Math.max(0, ...errors)];
+    return {available: true, preferred: wider(full, core, axisScales[spec.factor ? 'factor' : 'linear'].transform)};
+  }
+  if (spec.kind === 'cdf') {
+    const cap = cdfCore(spec.pairs, spec.total, spec.log);
+    if (cap === null) return {available: false, preferred: false};
+    const {errors, log, left} = cdfAxis(spec.pairs, spec.log);
+    return {available: true, preferred: wider([left, errors.at(-1)], [left, cap], axisScales[log ? 'log' : 'linear'].transform)};
+  }
+  return {available: false, preferred: false};
 }
 
 // Drawing is imperative only inside the supplied canvas; React owns every DOM element.
@@ -777,14 +784,14 @@ export function drawChart(
   // With `factor`, the error axis is the signed log factor (sim / hw).
   // `shown` (default `pairs`) are the points drawn; axes and bands always
   // come from `pairs`, so a denser zoomed sample magnifies the same chart.
-  // With `clip`, the default Y axis spans the bulk of the cases (scurveClip)
-  // and points beyond it are pinned to the plot edge.
+  // With `clip`, the Y axis spans the P1–P99 range (scurveCore); points
+  // beyond it are clipped off.
   function rankedErrors(pairs, colors, total = pairs.length, bandSource = pairs, factor = false, shown = pairs, clip = false) {
     const ranked = [...pairs].sort((a, b) => a.signedError - b.signedError);
     const end = Math.max(2, total);
     // Margins are a share of the axis in its own (transformed) space.
     const {transform, inverse} = axisScales[factor ? 'factor' : 'linear'];
-    const clipped = clip ? scurveClip(pairs, total, factor) : null;
+    const clipped = clip ? scurveCore(pairs, total) : null;
     const minimum = transform(clipped?.[0] ?? Math.min(0, ranked[0].signedError));
     const maximum = transform(clipped?.[1] ?? Math.max(0, ranked[ranked.length - 1].signedError));
     const margin = Math.max(factor ? 0.001 : 0.2, (maximum - minimum) * 0.06);
@@ -819,39 +826,41 @@ export function drawChart(
             ]),
           ),
       );
-    // Pinning applies to the clipped default view, not to a zoomed one.
+    // Notes apply to the percentile view, not to a zoomed one.
     const [low, high] = chart.axes.y.domain;
-    const pin = clipped && !view?.y;
+    const note = clipped && !view?.y;
     const format = factor
       ? (error) => factorLabel(error)
       : (error) => (error > 0 ? '+' : '') + formatTick(error) + '%';
     (shown === pairs ? ranked : [...shown].sort((a, b) => a.signedError - b.signedError)).forEach((pair, i) => {
       const rank = pair.rank ?? i + 1;
-      const color = colors.get(pair.id)?.color ?? chartTheme.palette[0];
-      const description = pairDescription(pair, {'Case rank': rank.toLocaleString('en-US')});
-      const beyond = pin && (pair.signedError > high ? 1 : pair.signedError < low ? -1 : 0);
-      if (beyond) pinnedPoint(chart, chart.x(rank), beyond > 0 ? 'top' : 'bottom', color, description);
-      else summaryPoint(chart, rank, pair.signedError, color, description);
+      summaryPoint(
+        chart,
+        rank,
+        pair.signedError,
+        colors.get(pair.id)?.color ?? chartTheme.palette[0],
+        pairDescription(pair, {'Case rank': rank.toLocaleString('en-US')}),
+      );
     });
-    if (pin) {
+    if (note) {
       // Shares beyond each edge, from the ranks of the cases just inside it.
       const below = ranked.filter((pair) => pair.signedError < low);
       const above = ranked.filter((pair) => pair.signedError > high);
       const rankOf = (pair) => pair.rank ?? ranked.indexOf(pair) + 1;
       if (above.length)
-        pinnedNote(chart, 'top', 'left', (total - rankOf(above[0]) + 1) / total, format(ranked.at(-1).signedError));
+        beyondNote(chart, 'top', 'left', 'above', (total - rankOf(above[0]) + 1) / total, format(ranked.at(-1).signedError));
       if (below.length)
-        pinnedNote(chart, 'bottom', 'right', rankOf(below.at(-1)) / total, format(ranked[0].signedError));
+        beyondNote(chart, 'bottom', 'right', 'below', rankOf(below.at(-1)) / total, format(ranked[0].signedError));
     }
     return finish(chart);
   }
 
-  // With `clip`, the default X axis ends where the bulk of the cases does
-  // (cdfClip); the curve leaves the plot at the right edge.
+  // With `clip`, the X axis ends at the P98 error (cdfCore); the curve
+  // leaves the plot at the right edge.
   function absoluteErrorCDF(pairs, total = pairs.length, preferLog, bandSource = pairs, shown = pairs, clip = false) {
     const axis = cdfAxis(pairs, preferLog);
     const {sorted, log, left} = axis;
-    const cap = clip ? cdfClip(pairs, total, preferLog) : null;
+    const cap = clip ? cdfCore(pairs, total, preferLog) : null;
     const right = cap === null ? axis.right : log ? cap * 10 ** 0.04 : cap * 1.04;
     const bands = timeBands(pairs, bandSource);
     const chart = summaryAxes(
@@ -909,32 +918,16 @@ export function drawChart(
       const last = within.at(-1);
       const share = last ? (last.rank ?? within.length) / total : 0;
       if (share < 1)
-        pinnedNote(chart, 'bottom', 'right', 1 - share, formatTick(Math.abs(sorted.at(-1).signedError)) + '%', '→');
+        beyondNote(chart, 'bottom', 'right', 'beyond', 1 - share, formatTick(Math.abs(sorted.at(-1).signedError)) + '%');
     }
     return finish(chart);
   }
 
-  // A point beyond the clipped Y axis: a triangle at the plot's `edge`
-  // ('top' or 'bottom') pointing the way it lies, still hit-testable.
-  function pinnedPoint(chart, px, edge, color, description) {
-    const {ctx, frame} = chart;
-    const py = edge === 'top' ? frame.top + 4 : frame.bottom - 4;
-    const tip = edge === 'top' ? -3.2 : 3.2;
-    ctx.fillStyle = color;
-    ctx.beginPath();
-    ctx.moveTo(px, py + tip);
-    ctx.lineTo(px - 2.8, py - tip * 0.6);
-    ctx.lineTo(px + 2.8, py - tip * 0.6);
-    ctx.closePath();
-    ctx.fill();
-    if (inside(frame, px, py)) chart.points.push({x: px, y: py, description});
-  }
-
   // How many cases a clipped axis leaves out, in the plot's `vertical` /
-  // `horizontal` corner: "▲ 1.0% beyond · max +786%".
-  function pinnedNote(chart, vertical, horizontal, share, extreme, arrow = vertical === 'top' ? '▲' : '▼') {
+  // `horizontal` corner: "0.8% above · max +786%".
+  function beyondNote(chart, vertical, horizontal, where, share, extreme) {
     const {ctx, frame} = chart;
-    const text = arrow + ' ' + percentNumber.format(share * 100) + '% beyond · max ' + extreme;
+    const text = percentNumber.format(share * 100) + '% ' + where + ' · max ' + extreme;
     ctx.save();
     ctx.font = '9.5px system-ui';
     ctx.textBaseline = vertical === 'top' ? 'top' : 'bottom';

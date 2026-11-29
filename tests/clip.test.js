@@ -1,5 +1,5 @@
 import {expect, test} from 'vitest';
-import {cdfClip, rankQuantile, scurveClip, summaryClip} from '../site/drawing.js';
+import {cdfCore, percentileView, rankQuantile, scurveCore} from '../site/drawing.js';
 import {preferErrorLog, preferLogScale} from '../site/model.js';
 
 const pairsOf = (errors) => errors.map((signedError, i) => ({id: 'a', signedError, i}));
@@ -14,26 +14,27 @@ test('rankQuantile reads sampled ranks among all comparisons', () => {
     (pair) => pair.signedError, 0.01)).toBe(1);
 });
 
-test('the S-curve clips to the central cases only when outliers stretch the axis', () => {
+test('the S-curve percentile view spans P1–P99 and is the default only with outliers', () => {
   const pairs = pairsOf([...core, 800, -400]);
-  const [low, high] = scurveClip(pairs);
+  const [low, high] = scurveCore(pairs);
   expect(low).toBeLessThan(-25);
   expect(low).toBeGreaterThan(-31);
   expect(high).toBeGreaterThan(25);
   expect(high).toBeLessThan(31);
-  expect(scurveClip(pairsOf(core))).toBeNull();
-  // The axis keeps 0 (1×) in view.
-  expect(scurveClip(pairsOf([...core.map((e) => e + 100), 900]))[0]).toBe(0);
-  expect(summaryClip({kind: 'ranked', pairs, factor: false})).toBe(true);
-  expect(summaryClip({kind: 'scatter', pairs})).toBe(false);
+  expect(percentileView({kind: 'ranked', pairs})).toEqual({available: true, preferred: true});
+  expect(percentileView({kind: 'ranked', pairs: pairsOf(core)})).toEqual({available: true, preferred: false});
+  // The range keeps 0 (1×) in view.
+  expect(scurveCore(pairsOf(core.map((e) => e + 100)))[0]).toBe(0);
+  expect(percentileView({kind: 'scatter', pairs}).available).toBe(false);
 });
 
-test('the CDF clips its error axis at the 98th percentile', () => {
+test('the CDF percentile view ends at the 98th percentile', () => {
   const pairs = pairsOf([...core, 800, 600]);
-  const cap = cdfClip(pairs, pairs.length, false);
+  const cap = cdfCore(pairs, pairs.length, false);
   expect(cap).toBeGreaterThan(25);
   expect(cap).toBeLessThan(31);
-  expect(cdfClip(pairsOf(core), core.length, false)).toBeNull();
+  expect(percentileView({kind: 'cdf', pairs, log: false}).preferred).toBe(true);
+  expect(percentileView({kind: 'cdf', pairs: pairsOf(core), log: false}).preferred).toBe(false);
 });
 
 test('exact matches do not rule out a log CDF axis', () => {
