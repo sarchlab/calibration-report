@@ -129,7 +129,7 @@ export function RunCard({run, stats}) {
               </section>
               <section className="run-group">
                 <h3>Ranking</h3>
-                <dl className="run-stats">
+                <dl className="run-stats ranking">
                   {stats.units.flatMap(({unit, spearman, pairwise}) => {
                     const suffix = stats.units.length > 1 ? ' · ' + unit : '';
                     return [
@@ -223,6 +223,7 @@ export function RunTrend({runs}) {
       total: (run) => run.points?.total ?? null,
       format: (n) => n.toLocaleString(),
       tick: compact,
+      integer: true,
     },
   ];
   return (
@@ -254,6 +255,10 @@ const W = 400,
   TOP = 10,
   BOTTOM = 26;
 
+// The tick step for an axis from 0 to `max`: a whole number for counts.
+export const axisStep = (max, integer = false) =>
+  integer ? Math.max(1, Math.ceil(niceStep(max / 4))) : niceStep(max / 4);
+
 function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
   // Every panel marks the hovered run; only the panel under the pointer
   // shows its tooltip.
@@ -268,7 +273,7 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
       );
   const max = values.length ? Math.max(...values) : 0;
   const fixed = panel.domain?.(values);
-  const step = fixed ? 0.25 : niceStep(max / 4);
+  const step = fixed ? 0.25 : axisStep(max, panel.integer);
   const [low, high] = fixed ?? [0, step * Math.max(1, Math.ceil(max / step))];
   const band = (W - LEFT - RIGHT) / runs.length;
   const x = (i) => LEFT + band * (i + 0.5);

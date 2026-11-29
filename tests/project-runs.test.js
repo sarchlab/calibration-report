@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest';
-import {niceStep, rankingDomain, runStats, shortLabels} from '../site/ProjectRuns.jsx';
+import {axisStep, niceStep, rankingDomain, runStats, shortLabels} from '../site/ProjectRuns.jsx';
 
 const summary = {
   count: 3,
@@ -74,5 +74,14 @@ describe('rankingDomain', () => {
     expect(rankingDomain([0.94, 0.915])).toEqual([0, 1]);
     expect(rankingDomain([0, 1])).toEqual([0, 1]);
     expect(rankingDomain([-0.2, 0.6])).toEqual([-1, 1]);
+  });
+});
+
+describe('axisStep', () => {
+  it('keeps count axes at whole steps', () => {
+    expect(axisStep(1, true)).toBe(1);
+    expect(axisStep(10, true)).toBe(3);
+    expect(axisStep(456280, true)).toBe(200000);
+    expect(axisStep(1)).toBe(0.25);
   });
 });
