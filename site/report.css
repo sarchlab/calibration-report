@@ -160,6 +160,61 @@ a { color: var(--link); text-underline-offset: 3px; }
 .run-list { list-style: none; padding: 0; margin: 18px 0 0; display: grid; gap: 10px; }
 .run-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
 .run-item .muted { font-size: 12px; }
+.run-card-head { display: grid; gap: 4px; }
+.run-title { font-size: 16px; font-weight: 650; }
+.run-meta { font-size: 12px; }
+.run-groups {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.8fr) minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 12px;
+}
+.run-group { min-width: 0; padding: 10px 12px; border-radius: 7px; background: var(--stat-surface); }
+.run-group h3 { margin: 0 0 6px; color: var(--heading); font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
+.run-stats { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px 12px; margin: 0; }
+.run-stats.ranking { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.run-stat { min-width: 0; }
+.run-stat dt { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.run-stat dd { margin: 0; font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.run-points { display: flex; align-items: baseline; gap: 4px; margin: 0 0 8px; font-variant-numeric: tabular-nums; }
+.run-points strong { font-size: 17px; }
+.run-points .muted { font-size: 12px; }
+.run-points-share { margin-left: auto; color: var(--secondary); font-size: 12px; font-weight: 600; }
+.run-points-track { height: 6px; }
+.run-points-legend { display: flex; flex-wrap: wrap; gap: 2px 10px; margin: 6px 0 0; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.run-points-legend > span { display: inline-flex; align-items: center; gap: 4px; }
+.run-points-legend .progress-key.completed { background: var(--completed); }
+.run-points-legend .progress-key.running { background: var(--running); }
+.run-points-legend .progress-key.failed { background: var(--failed); }
+.run-points-legend .progress-key.pending { background: var(--pending); }
+.run-stats-note { margin: 10px 0 0; font-size: 12px; }
+.run-trend { margin: 18px 0 0; }
+figure.run-trend { margin: 18px 0 0; }
+.run-trend figcaption { margin-bottom: 10px; font-weight: 650; }
+.run-trend figcaption .muted { font-size: 12px; font-weight: 400; }
+.run-trend-panels { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px 24px; }
+@media (max-width: 900px) { .run-trend-panels { grid-template-columns: 1fr; } }
+.run-trend-panel { min-width: 0; }
+.run-trend-head { min-height: 40px; align-content: flex-start; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 10px; margin-bottom: 2px; }
+.run-trend-title { color: var(--heading); font-size: 12px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
+.run-trend-legend { display: flex; flex-wrap: wrap; gap: 2px 10px; padding: 0; margin: 0; list-style: none; color: var(--secondary); font-size: 11px; }
+.run-trend .key { display: inline-block; width: 10px; height: 3px; margin-right: 4px; border-radius: 2px; vertical-align: middle; }
+.run-trend .key.bar { width: 8px; height: 8px; }
+.run-trend-plot { position: relative; }
+.run-trend-plot svg { display: block; width: 100%; height: auto; }
+.run-trend-tick { font-size: 11px; font-variant-numeric: tabular-nums; }
+.run-trend-tick.active { font-weight: 700; }
+.run-trend-hover { fill: var(--track); }
+.run-trend-tooltip {
+  position: absolute; top: 8px; z-index: 2; display: grid; gap: 3px; min-width: min(140px, calc(50% - 14px)); max-width: min(190px, calc(50% - 14px)); padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 7px; background: var(--surface); box-shadow: 0 4px 14px rgb(0 0 0 / 12%);
+  font-size: 12px; pointer-events: none; transform: translateX(14px);
+}
+.run-trend-tooltip.left { transform: translateX(calc(-100% - 14px)); }
+.run-trend-tooltip strong { font-size: 12px; overflow-wrap: anywhere; }
+.run-trend-tooltip b { margin-left: auto; padding-left: 12px; font-variant-numeric: tabular-nums; }
+.run-trend-tooltip > span { display: flex; flex-wrap: wrap; align-items: center; color: var(--secondary); }
+@media (max-width: 900px) { .run-groups { grid-template-columns: 1fr; } }
 
 .plot-details { margin-top: 8px; }
 .plot-details .description { color: var(--muted); font-size: 12px; line-height: 1.45; }
@@ -266,7 +321,10 @@ a { color: var(--link); text-underline-offset: 3px; }
   /* The site header spans the full width (see below), so the fixed side
      panels start under it. The full-screen chart overlay covers the header,
      so there a pinned panel keeps the page edge offset. */
-  body { --site-header-height: 53px; padding-right: calc(var(--point-panel-width) + 32px); }
+  /* --side-column: the space kept for the side panels, which the header
+     also spans. Project and project-list pages have no side panel. */
+  body { --site-header-height: 53px; --side-column: calc(var(--point-panel-width) + 32px); padding-right: var(--side-column); }
+  body:has(.run-list) { --side-column: 0px; }
   .point-detail-pinned { top: calc(var(--site-header-height) + 16px); max-height: calc(100vh - var(--site-header-height) - 32px); max-height: calc(100dvh - var(--site-header-height) - 32px); }
   html:has(.chart-overlay-content) .point-detail-pinned { top: 16px; max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); }
   body:not(.overview-view) #summary, body.overview-view #progress {
@@ -322,7 +380,7 @@ body.point-details-open .chart-overlay-content { box-sizing: border-box; padding
 /* On desktop the header also spans the side-panel column (the body's right
    padding) and its content runs edge to edge. */
 @media (min-width: 821px) and (hover: hover) and (pointer: fine) {
-  .site-header { box-sizing: border-box; height: var(--site-header-height); margin-right: calc(-1 * (var(--point-panel-width) + 32px)); }
+  .site-header { box-sizing: border-box; height: var(--site-header-height); margin-right: calc(-1 * var(--side-column)); }
   .site-header-content { box-sizing: border-box; max-width: none; height: 100%; min-height: 0; padding: 0 24px; }
 }
 .site-home { color: var(--text); font-weight: 750; letter-spacing: -.02em; text-decoration: none; }

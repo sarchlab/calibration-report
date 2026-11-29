@@ -10,6 +10,7 @@ import {fullCharts} from './resample.js';
 import {runCsv} from './csv.js';
 import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
 import {projectHref, runHref, useReportTarget} from './ReportLinks.jsx';
+import {RunCard, RunTrend, runStats, trendRuns} from './ProjectRuns.jsx';
 
 const POLL_MS = 10_000;
 const STALE_MS = 30 * 60_000;
@@ -94,6 +95,40 @@ const runPath = (key) => '/' + encodeURIComponent(key);
 const isStale = (manifest) =>
   Date.now() - Date.parse(manifest.updated_at) > STALE_MS;
 
+// Each run's card statistics (runStats), by run key: its manifest gives the
+// run id, then its cached overview summary the numbers. A few at a time, so a
+// long project does not open every request at once.
+const STATS_CONCURRENCY = 4;
+function useRunStats(runs) {
+  const [stats, setStats] = useState(() => new Map());
+  useEffect(() => {
+    if (!runs) return;
+    const controller = new AbortController();
+    const {signal} = controller;
+    const queue = [...runs];
+    const set = (key, value) => {
+      if (!signal.aborted) setStats((previous) => new Map(previous).set(key, value));
+    };
+    const worker = async () => {
+      for (let run; (run = queue.shift()); ) {
+        try {
+          const {id} = await fetchJson(runPath(run.key), signal);
+          const summary = await fetchJson(
+            `${runPath(run.key)}/summary?rid=${id}&scope=overview&format=${SUMMARY_FORMAT}`,
+            signal,
+          );
+          set(run.key, runStats(summary));
+        } catch (e) {
+          if (e.name !== 'AbortError') set(run.key, {error: e.message || 'request failed'});
+        }
+      }
+    };
+    for (let i = 0; i < STATS_CONCURRENCY; i++) worker();
+    return () => controller.abort();
+  }, [runs]);
+  return stats;
+}
+
 export function RunList({projectKey}) {
   const [page, setPage] = useState(null);
   const [error, setError] = useState(null);
@@ -109,6 +144,8 @@ export function RunList({projectKey}) {
     return () => controller.abort();
   }, [projectKey]);
   const project = page?.project;
+  const stats = useRunStats(project ? page.runs : null);
+  const trend = useMemo(() => trendRuns(project ? page.runs : [], stats), [project, page, stats]);
   const title = project?.name ?? (projectKey ? 'Project' : 'Projects');
   useEffect(() => {
     document.title = title + ' · Calibration Report';
@@ -121,18 +158,11 @@ export function RunList({projectKey}) {
       {!page && !error && <p role="status">Loading {projectKey ? 'runs' : 'projects'}</p>}
       {project && page.runs.length === 0 && <p>No runs yet.</p>}
       {Array.isArray(page) && page.length === 0 && <p>No projects yet.</p>}
+      {project && <RunTrend runs={trend} />}
       <ul className="run-list">
         {project ? page.runs.map((run) => (
           <li key={run.key}>
-            <Paper withBorder radius="md" p="md" className="run-item">
-              <Anchor href={runHref(run.key)}>{run.title}</Anchor>
-              <Badge variant="light" color={run.state === 'running' ? 'teal' : run.state === 'failed' ? 'red' : 'gray'}>
-                {run.state}
-              </Badge>
-              <span className="muted">
-                {run.key} · updated {new Date(run.updated_at).toLocaleString()}
-              </span>
-            </Paper>
+            <RunCard run={run} stats={stats.get(run.key) ?? {loading: true}} />
           </li>
         )) : Array.isArray(page) && page.map((item) => (
           <li key={item.key}>
