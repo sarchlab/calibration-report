@@ -213,7 +213,7 @@ figure.run-trend { margin: 18px 0 0; }
 .run-trend-tooltip.left { transform: translateX(calc(-100% - 14px)); }
 .run-trend-tooltip strong { font-size: 12px; overflow-wrap: anywhere; }
 .run-trend-tooltip b { margin-left: auto; padding-left: 12px; font-variant-numeric: tabular-nums; }
-.run-trend-tooltip > span { display: flex; align-items: center; color: var(--secondary); }
+.run-trend-tooltip > span { display: flex; flex-wrap: wrap; align-items: center; color: var(--secondary); }
 @media (max-width: 900px) { .run-groups { grid-template-columns: 1fr; } }
 
 .plot-details { margin-top: 8px; }

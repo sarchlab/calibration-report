@@ -10,7 +10,7 @@ import {fullCharts} from './resample.js';
 import {runCsv} from './csv.js';
 import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
 import {projectHref, runHref, useReportTarget} from './ReportLinks.jsx';
-import {RunCard, RunTrend, runStats} from './ProjectRuns.jsx';
+import {RunCard, RunTrend, runStats, trendRuns} from './ProjectRuns.jsx';
 
 const POLL_MS = 10_000;
 const STALE_MS = 30 * 60_000;
@@ -145,24 +145,7 @@ export function RunList({projectKey}) {
   }, [projectKey]);
   const project = page?.project;
   const stats = useRunStats(project ? page.runs : null);
-  // Runs with comparisons, oldest first, for the trend chart.
-  const trend = useMemo(
-    () =>
-      (project ? page.runs : [])
-        .map((run) => ({
-          key: run.key,
-          title: run.title,
-          started: run.progress?.started_at ?? null,
-          count: stats.get(run.key)?.count ?? 0,
-          numbers: stats.get(run.key)?.numbers,
-          points: stats.get(run.key)?.points ?? null,
-        }))
-        .filter((run) => run.count > 0)
-        .reverse()
-        // Runs without a valid start time first, in creation order.
-        .sort((a, b) => (Date.parse(a.started) || 0) - (Date.parse(b.started) || 0)),
-    [project, page, stats],
-  );
+  const trend = useMemo(() => trendRuns(project ? page.runs : [], stats), [project, page, stats]);
   const title = project?.name ?? (projectKey ? 'Project' : 'Projects');
   useEffect(() => {
     document.title = title + ' · Calibration Report';

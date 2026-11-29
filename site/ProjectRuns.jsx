@@ -164,6 +164,27 @@ export function shortLabels(keys) {
   return keys.map((key) => key.slice(cut) || key);
 }
 
+const NO_NUMBERS = {P50: null, P90: null, P98: null, Average: null, Spearman: null, Pairwise: null};
+
+// The trend chart's runs, oldest first, from a project's runs (newest
+// first) and their statistics by key (useRunStats). Only a run whose
+// summary confirms no comparisons is left out: one still loading or whose
+// statistics failed keeps its column, empty, so its lines break there.
+export function trendRuns(runs, stats) {
+  return runs
+    .filter((run) => stats.get(run.key)?.count !== 0)
+    .map((run) => ({
+      key: run.key,
+      title: run.title,
+      started: run.progress?.started_at ?? null,
+      numbers: stats.get(run.key)?.numbers ?? NO_NUMBERS,
+      points: stats.get(run.key)?.points ?? null,
+    }))
+    .reverse()
+    // Runs without a valid start time first, in creation order.
+    .sort((a, b) => (Date.parse(a.started) || 0) - (Date.parse(b.started) || 0));
+}
+
 const ERROR_SERIES = ['P50', 'P90', 'P98', 'Average'];
 const RANKING_SERIES = ['Spearman', 'Pairwise'];
 const POINT_KEYS = {Completed: 'completed', Running: 'running', Unsuccessful: 'failed', Queued: 'queued'};
@@ -433,7 +454,10 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
               </span>
             )}
             {panel.series
-              .filter(({name}) => panel.kind !== 'bar' || panel.value(runs[hover], name))
+              .filter(
+                ({name}) =>
+                  panel.kind !== 'bar' || panel.total(runs[hover]) === null || panel.value(runs[hover], name),
+              )
               .map(({name, color, swatch}) => (
               <span key={name}>
                 <span className={panel.kind === 'bar' ? 'key bar' : 'key'} style={{background: swatch ?? color}} />

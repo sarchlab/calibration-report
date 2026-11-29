@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest';
-import {axisStep, tickLabel, niceStep, rankingDomain, runStats, shortLabels} from '../site/ProjectRuns.jsx';
+import {axisStep, tickLabel, trendRuns, niceStep, rankingDomain, runStats, shortLabels} from '../site/ProjectRuns.jsx';
 
 const summary = {
   count: 3,
@@ -93,5 +93,23 @@ describe('tickLabel', () => {
     expect(tickLabel(0.15000000000000002, 0.05)).toBe('0.15');
     expect(tickLabel(7.5, 2.5)).toBe('7.5');
     expect(tickLabel(100, 50)).toBe('100');
+  });
+});
+
+describe('trendRuns', () => {
+  const run = (key, started) => ({key, title: key, progress: {started_at: started}});
+  it('keeps loading and failed runs as empty columns, drops confirmed no-comparison runs', () => {
+    const runs = [run('c', '2026-11-03T00:00:00Z'), run('b', '2026-11-02T00:00:00+05:00'), run('a', '2026-11-01T00:00:00Z'), run('z', null)];
+    const stats = new Map([
+      ['a', runStats(summary)],
+      ['b', {error: 'HTTP 500'}],
+      ['z', runStats({...summary, count: 0, stats: [], percentiles: [], scatter: {}})],
+    ]);
+    const trend = trendRuns(runs, stats);
+    expect(trend.map((r) => r.key)).toEqual(['a', 'b', 'c']);
+    expect(trend[0].numbers.P50).toBe(32.6);
+    expect(trend[1].numbers.P50).toBeNull();
+    expect(trend[1].points).toBeNull();
+    expect(trend[2].numbers.Spearman).toBeNull();
   });
 });
