@@ -569,7 +569,7 @@ async function runPointProgress(client, run, groups) {
     "SELECT progress -> 'points' AS points FROM cr.runs WHERE id = $1",
     [run.id],
   );
-  if (Number.isInteger(points) && points > progress.total) {
+  if (Number.isSafeInteger(points) && points > progress.total) {
     progress.queued += points - progress.total;
     progress.total = points;
   }
