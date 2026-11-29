@@ -195,7 +195,10 @@ function sameRow(a, b) {
     JSON.stringify(a.point.non_scaling_params) === JSON.stringify(b.point.non_scaling_params)
   );
 }
-const scaleKey = (spec) => JSON.stringify([spec.scales, spec.log, spec.factor, spec.clip]);
+// `rangeChoice` is the stored Full | Trimmed choice (undefined until the user
+// picks one), not `clip`: live data that first becomes trimmable turns `clip`
+// on without discarding the zoom.
+const scaleKey = (spec) => JSON.stringify([spec.scales, spec.log, spec.factor, spec.rangeChoice]);
 const fullStatus = {
   loading: 'Loading full data…',
   failed: 'Full data unavailable; showing the sample',
@@ -1208,10 +1211,11 @@ export function Summary({
   // (drawing.js scurveTrim / cdfTrim). The choice is remembered per scope.
   const rankedRangeKey = JSON.stringify(['scurve-range', scope]);
   const rankedTrims = trimmable(ranked);
-  const rankedClip = rankedTrims && (preferences.get(rankedRangeKey) ?? true);
+  const rankedChoice = preferences.get(rankedRangeKey);
+  const rankedClip = rankedTrims && (rankedChoice ?? true);
   const rankedSpec = useMemo(
-    () => ({...ranked, factor, clip: rankedClip}),
-    [ranked, factor, rankedClip],
+    () => ({...ranked, factor, clip: rankedClip, rangeChoice: rankedChoice}),
+    [ranked, factor, rankedClip, rankedChoice],
   );
   // The CDF's log X axis: the automatic choice unless toggled, per scope.
   const cdfKey = JSON.stringify(['cdf-log', scope]);
@@ -1221,10 +1225,11 @@ export function Summary({
     preferErrorLog(cdf.pairs.map((pair) => Math.abs(pair.signedError)));
   const cdfRangeKey = JSON.stringify(['cdf-range', scope]);
   const cdfTrims = trimmable({...cdf, log: cdfLog});
-  const cdfClip = cdfTrims && (preferences.get(cdfRangeKey) ?? true);
+  const cdfChoice = preferences.get(cdfRangeKey);
+  const cdfClip = cdfTrims && (cdfChoice ?? true);
   const cdfSpec = useMemo(
-    () => ({...cdf, log: cdfLog, clip: cdfClip}),
-    [cdf, cdfLog, cdfClip],
+    () => ({...cdf, log: cdfLog, clip: cdfClip, rangeChoice: cdfChoice}),
+    [cdf, cdfLog, cdfClip, cdfChoice],
   );
   const rangeControl = (key, clip) => (
     <SegmentedControl

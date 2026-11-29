@@ -544,6 +544,27 @@ describe('overlay', () => {
     expect(within(dialog()).getByRole('button', {name: 'Reset zoom'}).disabled).toBe(true);
   });
 
+  test('data that becomes trimmable keeps the zoom; choosing a range discards it', () => {
+    const withErrors = (errors) =>
+      rows.map((row, i) => ({
+        ...row,
+        values: {hw: row.values.hw, sim: row.values.hw * (1 + errors[i] / 100)},
+      }));
+    const errors = rows.map((_, i) => 10 * i - 50);
+    const view = render(report(withErrors(errors)));
+    fireEvent.click(screen.getByRole('button', {name: 'Expand S-curve'}));
+    const reset = () => within(dialog()).getByRole('button', {name: 'Reset zoom'});
+    expect(within(dialog()).queryByRole('radiogroup', {name: 'Axis range'})).toBeNull();
+    fireEvent.wheel(within(dialog()).getByRole('img'), {deltaY: -200, clientX: 150, clientY: 80});
+    expect(reset().disabled).toBe(false);
+    // An outlier makes the S-curve trimmable: it turns Trimmed on, keeping the zoom.
+    view.rerender(report(withErrors([...errors.slice(0, -1), 800]), 1));
+    expect(within(dialog()).getByRole('radio', {name: 'Trimmed'}).checked).toBe(true);
+    expect(reset().disabled).toBe(false);
+    fireEvent.click(within(dialog()).getByRole('radio', {name: 'Full'}));
+    expect(reset().disabled).toBe(true);
+  });
+
   test('a revision that clears overlay details keeps focus in the dialog', () => {
     const view = mount();
     fireEvent.click(screen.getByRole('button', {name: 'Expand Measured vs. simulated · ms'}));

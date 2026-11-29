@@ -316,13 +316,13 @@ export function cdfAxis(pairs, preferLog) {
   return {sorted, errors, log, left, right};
 }
 
-// Quantiles and shares from `sorted` comparisons (ascending by `value`): a
+// Quantiles and counts from `sorted` comparisons (ascending by `value`): a
 // sampled pair carries its `rank` among all `total` comparisons (the count
-// of comparisons up to it), an unsampled one is ranked by position. Both
-// interpolate linearly between neighbouring pairs, so a sample of a large
-// run gives a percentile edge whose share beyond is the percentile's.
+// of comparisons up to it), an unsampled one is ranked by position. A
+// sample keeps the smallest and largest comparison (ranks 1 and total).
 const rankAt = (sorted, i) => sorted[i].rank ?? i + 1;
-// The value at quantile `q`: the value where the rank reaches q·total.
+// The value at quantile `q`: the value where the rank reaches q·total,
+// interpolated linearly between neighbouring pairs.
 export function rankQuantile(sorted, value, q, total = sorted.length) {
   const target = q * total;
   const i = sorted.findIndex((pair, j) => rankAt(sorted, j) >= target);
@@ -332,15 +332,20 @@ export function rankQuantile(sorted, value, q, total = sorted.length) {
   const [v0, v1] = [value(sorted[i - 1]), value(sorted[i])];
   return v0 + ((target - r0) / (r1 - r0)) * (v1 - v0);
 }
-// The share of comparisons whose value is at most `edge`.
-export function shareUpTo(sorted, value, edge, total = sorted.length) {
-  const i = sorted.findIndex((pair) => value(pair) > edge);
-  if (i < 0) return 1;
+// How many comparisons have a value below `edge` (`strict`) or at most
+// `edge`. Pairs give exact counts; only the unsampled ranks between the last
+// pair inside and the first pair outside are estimated, by where `edge`
+// falls between their values. Complete data has no such ranks.
+export function countUpTo(sorted, value, edge, strict = false, total = sorted.length) {
+  const inside = (v) => (strict ? v < edge : v <= edge);
+  const i = sorted.findIndex((pair) => !inside(value(pair)));
+  if (i < 0) return total;
   if (i === 0) return 0;
   const [r0, r1] = [rankAt(sorted, i - 1), rankAt(sorted, i)];
+  // v1 > v0 here: v0 is inside and v1 is not.
   const [v0, v1] = [value(sorted[i - 1]), value(sorted[i])];
-  const rank = v1 > v0 ? r0 + ((edge - v0) / (v1 - v0)) * (r1 - r0) : r0;
-  return Math.min(1, rank / total);
+  const between = Math.max(0, r1 - r0 - 1);
+  return r0 + between * Math.min(1, Math.max(0, (edge - v0) / (v1 - v0)));
 }
 
 // A few extreme errors would stretch a summary axis until the bulk of the
@@ -363,12 +368,17 @@ export function scurveTrim(pairs, total = pairs.length) {
   ];
 }
 // The CDF's trimmed right edge (an absolute error), or null for under 3
-// cases.
+// cases or when it would not lie right of the axis's left edge.
 export function cdfTrim(pairs, total = pairs.length, preferLog) {
   if (pairs.length < 3) return null;
-  const {sorted, errors} = cdfAxis(pairs, preferLog);
-  const cap = rankQuantile(sorted, (pair) => Math.abs(pair.signedError), CDF_SHARE, total);
-  return Math.min(errors.at(-1), Math.max(TRIM_FLOOR, cap));
+  const {sorted, errors, left} = cdfAxis(pairs, preferLog);
+  const cap = Math.min(
+    errors.at(-1),
+    Math.max(TRIM_FLOOR, rankQuantile(sorted, (pair) => Math.abs(pair.signedError), CDF_SHARE, total)),
+  );
+  // A log axis starts at its smallest nonzero error's decade, which may lie
+  // past 100% when most errors are exact matches: then nothing is trimmed.
+  return cap > left ? cap : null;
 }
 
 // Whether a summary chart's trimmed range leaves any case out, so that
@@ -863,9 +873,11 @@ export function drawChart(
     if (note) {
       const value = (pair) => pair.signedError;
       if (ranked.at(-1).signedError > high)
-        beyondNote(chart, 'top', 'left', 'above', 1 - shareUpTo(ranked, value, high, total), format(ranked.at(-1).signedError));
+        beyondNote(chart, 'top', 'left', 'above', 1 - countUpTo(ranked, value, high, false, total) / total,
+          'max', format(ranked.at(-1).signedError));
       if (ranked[0].signedError < low)
-        beyondNote(chart, 'bottom', 'right', 'below', shareUpTo(ranked, value, low, total), format(ranked[0].signedError));
+        beyondNote(chart, 'bottom', 'right', 'below', countUpTo(ranked, value, low, true, total) / total,
+          'min', format(ranked[0].signedError));
     }
     return finish(chart);
   }
@@ -902,7 +914,7 @@ export function drawChart(
           steps.push([x(error), y(j / sorted.length)]);
           steps.push([x(error), y((j + 1) / sorted.length)]);
         });
-        steps.push([x(right), y(1)]);
+        steps.push([x(axis.right), y(1)]);
         return steps;
       });
     ctx.strokeStyle = chartTheme.palette[0];
@@ -931,18 +943,19 @@ export function drawChart(
     ctx.stroke();
     if (cap !== null && !view?.x) {
       const edge = chart.axes.x.domain[1];
-      const share = shareUpTo(sorted, (pair) => Math.abs(pair.signedError), edge, total);
-      if (share < 1)
-        beyondNote(chart, 'bottom', 'right', 'beyond', 1 - share, formatTick(Math.abs(sorted.at(-1).signedError)) + '%');
+      const beyond = total - countUpTo(sorted, (pair) => Math.abs(pair.signedError), edge, false, total);
+      if (beyond > 0)
+        beyondNote(chart, 'bottom', 'right', 'beyond', beyond / total, 'max',
+          formatTick(Math.abs(sorted.at(-1).signedError)) + '%');
     }
     return finish(chart);
   }
 
   // How many cases a clipped axis leaves out, in the plot's `vertical` /
-  // `horizontal` corner: "0.8% above · max +786%".
-  function beyondNote(chart, vertical, horizontal, where, share, extreme) {
+  // `horizontal` corner: "0.8% above · max +786%", "1% below · min -242%".
+  function beyondNote(chart, vertical, horizontal, where, share, label, extreme) {
     const {ctx, frame} = chart;
-    const text = percentNumber.format(share * 100) + '% ' + where + ' · max ' + extreme;
+    const text = percentNumber.format(share * 100) + '% ' + where + ' · ' + label + ' ' + extreme;
     ctx.save();
     ctx.font = '9.5px system-ui';
     ctx.textBaseline = vertical === 'top' ? 'top' : 'bottom';

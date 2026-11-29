@@ -43,11 +43,13 @@ The S-curve's X axis is the percentile of cases: rank `r` of `N` comparisons sit
 
 The CDF's **X log** button switches its error axis between linear and logarithmic scale. Its default is the automatic choice (below, or the hosted summary's), and like the other scale buttons the choice is kept per summary scope while the page is open. On a log axis, exact matches sit at the left edge.
 
+The S-curve and CDF have a **Full | Trimmed** switch, Trimmed by default and kept per summary scope like the scale buttons. A trimmed edge sits at the farther of a percentile and 100% error, but never past the data: the S-curve spans from the farther of P1 and −100% to the farther of P99 and +100% (0 stays in view), and the CDF ends at the farther of P98 and 100%. Cases beyond a trimmed edge are clipped, and a corner note gives the share of cases strictly beyond it with the extreme value, such as "0.8% above · max +786%" or "1% below · min -242%"; on a hosted sample, cases between two sampled ranks are estimated by interpolation. The switch is hidden when the trimmed range would leave no case out.
+
 The S-curve's **Y log factor** button switches its error axis to a signed log factor: an error `e` is the factor `1 + |e|/100` between simulated and measured values, plotted as `sign(e)·log10(factor)` (that is, `log10(simulated / measured)`). The axis is continuous through 1×; ticks above it read `N× slower` (simulator overestimates) and below it `N× faster`, with as many digits as distinct ticks need near parity; bare `1×` marks parity only. The default stays linear, and the choice is kept per summary scope while the page is open.
 
 The scatter plot can switch both axes to logarithmic scale. It reports Kendall’s tau-b, pairwise ordering accuracy among pairs with distinct measured values, and Spearman’s rho using average ranks for ties.
 
-For a positive axis with at least three distinct values, the default scale minimizes the variance of adjacent gaps after normalizing the axis to the same span. Ties and axes with nonpositive values use a linear scale. Manual scale selections are kept during live refreshes. The scatter plot applies the same scale to both axes.
+For a positive axis with at least three distinct values, the default scale minimizes the variance of adjacent gaps after normalizing the axis to the same span. Ties and axes with nonpositive values use a linear scale. The CDF's choice ignores exact matches (zero error), which sit at the left edge of a log axis. Manual scale selections are kept during live refreshes. The scatter plot applies the same scale to both axes.
 
 ## Expanded charts
 
