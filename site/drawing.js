@@ -316,13 +316,31 @@ export function cdfAxis(pairs, preferLog) {
   return {sorted, errors, log, left, right};
 }
 
-// The `value` of the comparison at quantile `q` of `total` comparisons,
-// from `sorted` (ascending by `value`; a sampled pair carries its `rank`
-// among all comparisons, an unsampled one is ranked by position).
+// Quantiles and shares from `sorted` comparisons (ascending by `value`): a
+// sampled pair carries its `rank` among all `total` comparisons (the count
+// of comparisons up to it), an unsampled one is ranked by position. Both
+// interpolate linearly between neighbouring pairs, so a sample of a large
+// run gives a percentile edge whose share beyond is the percentile's.
+const rankAt = (sorted, i) => sorted[i].rank ?? i + 1;
+// The value at quantile `q`: the value where the rank reaches q·total.
 export function rankQuantile(sorted, value, q, total = sorted.length) {
-  const target = Math.max(1, Math.ceil(q * total));
-  const at = sorted.find((pair, i) => (pair.rank ?? i + 1) >= target) ?? sorted.at(-1);
-  return value(at);
+  const target = q * total;
+  const i = sorted.findIndex((pair, j) => rankAt(sorted, j) >= target);
+  if (i < 0) return value(sorted.at(-1));
+  if (i === 0) return value(sorted[0]);
+  const [r0, r1] = [rankAt(sorted, i - 1), rankAt(sorted, i)];
+  const [v0, v1] = [value(sorted[i - 1]), value(sorted[i])];
+  return v0 + ((target - r0) / (r1 - r0)) * (v1 - v0);
+}
+// The share of comparisons whose value is at most `edge`.
+export function shareUpTo(sorted, value, edge, total = sorted.length) {
+  const i = sorted.findIndex((pair) => value(pair) > edge);
+  if (i < 0) return 1;
+  if (i === 0) return 0;
+  const [r0, r1] = [rankAt(sorted, i - 1), rankAt(sorted, i)];
+  const [v0, v1] = [value(sorted[i - 1]), value(sorted[i])];
+  const rank = v1 > v0 ? r0 + ((edge - v0) / (v1 - v0)) * (r1 - r0) : r0;
+  return Math.min(1, rank / total);
 }
 
 // A few extreme errors would stretch a summary axis until the bulk of the
@@ -791,6 +809,10 @@ export function drawChart(
     const minimum = transform(clipped?.[0] ?? Math.min(0, ranked[0].signedError));
     const maximum = transform(clipped?.[1] ?? Math.max(0, ranked[ranked.length - 1].signedError));
     const margin = Math.max(factor ? 0.001 : 0.2, (maximum - minimum) * 0.06);
+    // A trimmed edge that cuts cases off is exact, so the note's share beyond
+    // it is the percentile's; other edges keep their margin.
+    const cutLow = clipped !== null && ranked[0].signedError < clipped[0];
+    const cutHigh = clipped !== null && ranked.at(-1).signedError > clipped[1];
     const bands = timeBands(pairs, bandSource);
     const chart = summaryAxes(
       'S-curve of signed relative error' + (factor ? ', log-factor Y axis' : ''),
@@ -798,7 +820,7 @@ export function drawChart(
       factor ? 'Sim / hardware (log)' : 'Signed error (%)',
       [1, end],
       // An extreme log factor's padded end may overflow: keep it unpadded.
-      [inverse(minimum - margin), inverse(maximum + margin)].map((end, i) =>
+      [inverse(minimum - (cutLow ? 0 : margin)), inverse(maximum + (cutHigh ? 0 : margin))].map((end, i) =>
         Number.isFinite(end) ? end : inverse(i ? maximum : minimum),
       ),
       // Ticks count real cases; `end` only pads a single case's axis.
@@ -839,14 +861,11 @@ export function drawChart(
       );
     });
     if (note) {
-      // Shares beyond each edge, from the ranks of the cases just inside it.
-      const below = ranked.filter((pair) => pair.signedError < low);
-      const above = ranked.filter((pair) => pair.signedError > high);
-      const rankOf = (pair) => pair.rank ?? ranked.indexOf(pair) + 1;
-      if (above.length)
-        beyondNote(chart, 'top', 'left', 'above', (total - rankOf(above[0]) + 1) / total, format(ranked.at(-1).signedError));
-      if (below.length)
-        beyondNote(chart, 'bottom', 'right', 'below', rankOf(below.at(-1)) / total, format(ranked[0].signedError));
+      const value = (pair) => pair.signedError;
+      if (ranked.at(-1).signedError > high)
+        beyondNote(chart, 'top', 'left', 'above', 1 - shareUpTo(ranked, value, high, total), format(ranked.at(-1).signedError));
+      if (ranked[0].signedError < low)
+        beyondNote(chart, 'bottom', 'right', 'below', shareUpTo(ranked, value, low, total), format(ranked[0].signedError));
     }
     return finish(chart);
   }
@@ -857,7 +876,9 @@ export function drawChart(
     const axis = cdfAxis(pairs, preferLog);
     const {sorted, log, left} = axis;
     const cap = clip ? cdfTrim(pairs, total, preferLog) : null;
-    const right = cap === null ? axis.right : log ? cap * 10 ** 0.04 : cap * 1.04;
+    // A trimmed edge that cuts cases off is exact (no padding), so the note's
+    // share beyond it is the percentile's.
+    const right = cap === null ? axis.right : cap < axis.errors.at(-1) ? cap : log ? cap * 10 ** 0.04 : cap * 1.04;
     const bands = timeBands(pairs, bandSource);
     const chart = summaryAxes(
       'Absolute error cumulative distribution',
@@ -910,9 +931,7 @@ export function drawChart(
     ctx.stroke();
     if (cap !== null && !view?.x) {
       const edge = chart.axes.x.domain[1];
-      const within = sorted.filter((pair) => Math.abs(pair.signedError) <= edge);
-      const last = within.at(-1);
-      const share = last ? (last.rank ?? within.length) / total : 0;
+      const share = shareUpTo(sorted, (pair) => Math.abs(pair.signedError), edge, total);
       if (share < 1)
         beyondNote(chart, 'bottom', 'right', 'beyond', 1 - share, formatTick(Math.abs(sorted.at(-1).signedError)) + '%');
     }

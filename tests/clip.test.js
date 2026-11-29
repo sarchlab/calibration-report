@@ -1,14 +1,18 @@
 import {expect, test} from 'vitest';
-import {cdfTrim, rankQuantile, scurveTrim, trimmable} from '../site/drawing.js';
+import {cdfTrim, rankQuantile, scurveTrim, shareUpTo, trimmable} from '../site/drawing.js';
 import {preferErrorLog, preferLogScale} from '../site/model.js';
 
 const pairsOf = (errors) => errors.map((signedError, i) => ({id: 'a', signedError, i}));
 // 200 errors spread over ±30%, plus two extreme outliers.
 const core = Array.from({length: 200}, (_, i) => -30 + (60 * i) / 199);
 
-test('rankQuantile reads sampled ranks among all comparisons', () => {
+test('rankQuantile and shareUpTo interpolate sampled ranks among all comparisons', () => {
   const sorted = [1, 2, 3, 4].map((value, i) => ({value, rank: 1 + i * 100}));
-  expect(rankQuantile(sorted, (pair) => pair.value, 0.5, 400)).toBe(3);
+  // Rank 200 lies 99% of the way from rank 101 (value 2) to rank 201 (3).
+  expect(rankQuantile(sorted, (pair) => pair.value, 0.5, 400)).toBeCloseTo(2.99);
+  expect(shareUpTo(sorted, (pair) => pair.value, 2.99, 400)).toBeCloseTo(0.5);
+  expect(shareUpTo(sorted, (pair) => pair.value, 0, 400)).toBe(0);
+  expect(shareUpTo(sorted, (pair) => pair.value, 9, 400)).toBe(1);
   expect(rankQuantile(sorted, (pair) => pair.value, 1, 400)).toBe(4);
   expect(rankQuantile(pairsOf([5, 1]).sort((a, b) => a.signedError - b.signedError),
     (pair) => pair.signedError, 0.01)).toBe(1);
