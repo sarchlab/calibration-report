@@ -1210,7 +1210,8 @@ export function Summary({
   // Each chart shows its full range or, by default, its trimmed range
   // (drawing.js scurveTrim / cdfTrim). The choice is remembered per scope.
   const rankedRangeKey = JSON.stringify(['scurve-range', scope]);
-  const rankedTrims = trimmable(ranked);
+  // Memoized: hovering re-renders the summary, and trimming sorts every pair.
+  const rankedTrims = useMemo(() => trimmable(ranked), [ranked]);
   const rankedChoice = preferences.get(rankedRangeKey);
   const rankedClip = rankedTrims && (rankedChoice ?? true);
   const rankedSpec = useMemo(
@@ -1219,12 +1220,13 @@ export function Summary({
   );
   // The CDF's log X axis: the automatic choice unless toggled, per scope.
   const cdfKey = JSON.stringify(['cdf-log', scope]);
-  const cdfLog =
-    preferences.get(cdfKey) ??
-    cdf.log ??
-    preferErrorLog(cdf.pairs.map((pair) => Math.abs(pair.signedError)));
+  const autoLog = useMemo(
+    () => cdf.log ?? preferErrorLog(cdf.pairs.map((pair) => Math.abs(pair.signedError))),
+    [cdf],
+  );
+  const cdfLog = preferences.get(cdfKey) ?? autoLog;
   const cdfRangeKey = JSON.stringify(['cdf-range', scope]);
-  const cdfTrims = trimmable({...cdf, log: cdfLog});
+  const cdfTrims = useMemo(() => trimmable({...cdf, log: cdfLog}), [cdf, cdfLog]);
   const cdfChoice = preferences.get(cdfRangeKey);
   const cdfClip = cdfTrims && (cdfChoice ?? true);
   const cdfSpec = useMemo(

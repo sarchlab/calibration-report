@@ -91,14 +91,45 @@ test('exact matches do not rule out a log CDF axis', () => {
   expect(preferErrorLog(errors)).toBe(true);
 });
 
-// The corner notes a trimmed chart draws.
-function notes(spec) {
+// Draws a trimmed chart on a recording context: its corner notes, its result,
+// and the visible extent of every mark drawn inside the plot's clip (each
+// path point, widened by an arc's radius, cut by the current clip).
+function draw(spec) {
   const texts = [];
+  const marks = [];
+  const clips = [];
+  let saved = [];
+  let pending = null;
   const target = {};
+  const record = (x, y, r = 0) => {
+    const clip = clips.at(-1);
+    if (!clip) return;
+    marks.push({
+      left: Math.max(x - r, clip.left),
+      right: Math.min(x + r, clip.right),
+      top: Math.max(y - r, clip.top),
+      bottom: Math.min(y + r, clip.bottom),
+    });
+  };
   const context = new Proxy(target, {
     get(_, name) {
       if (name === 'measureText') return (text) => ({width: String(text).length * 5});
       if (name === 'fillText') return (text) => texts.push(String(text));
+      if (name === 'save') return () => saved.push(clips.length);
+      if (name === 'restore') return () => (clips.length = saved.pop() ?? 0);
+      if (name === 'rect') return (x, y, w, h) => (pending = {left: x, right: x + w, top: y, bottom: y + h});
+      if (name === 'clip')
+        return () => {
+          const outer = clips.at(-1) ?? {left: -Infinity, right: Infinity, top: -Infinity, bottom: Infinity};
+          clips.push({
+            left: Math.max(outer.left, pending.left),
+            right: Math.min(outer.right, pending.right),
+            top: Math.max(outer.top, pending.top),
+            bottom: Math.min(outer.bottom, pending.bottom),
+          });
+        };
+      if (name === 'moveTo' || name === 'lineTo') return (x, y) => record(x, y);
+      if (name === 'arc') return (x, y, r) => record(x, y, r);
       if (name in target) return target[name];
       return () => {};
     },
@@ -110,13 +141,41 @@ function notes(spec) {
   const canvas = document.createElement('canvas');
   canvas.getContext = () => context;
   const theme = {grid: '#ddd', label: '#333', palette: ['#078'], roles: new Map()};
-  drawChart(canvas, {colors: new Map(), clip: true, ...spec}, theme, {});
-  return texts.filter((text) => text.includes(' · '));
+  const result = drawChart(canvas, {colors: new Map(), clip: true, ...spec}, theme, {});
+  return {notes: texts.filter((text) => text.includes(' · ')), marks, result};
 }
+const notes = (spec) => draw(spec).notes;
 
 test('trimmed charts note the exact share beyond each edge, with min below and max above', () => {
   const ties = pairsOf([-400, ...Array(30).fill(-100), ...Array(168).fill(0), 786]);
   expect(notes({kind: 'ranked', pairs: ties})).toEqual(['0.5% above · max +786%', '0.5% below · min -400%']);
   const cdf = pairsOf([...core, 800, 600]);
   expect(notes({kind: 'cdf', pairs: cdf, log: false})).toEqual(['1% beyond · max 800%']);
+});
+
+test('the log-factor S-curve keeps ties at its trimmed edge inside', () => {
+  const pairs = pairsOf([...Array(197).fill(0), 130, 130, 800]);
+  expect(scurveTrim(pairs)[1]).toBe(130);
+  expect(notes({kind: 'ranked', pairs, factor: true})).toEqual(['0.5% above · max 9× slower']);
+});
+
+test('a share beyond too small for one decimal reads <0.1%', () => {
+  const pairs = pairsOf([...Array.from({length: 9999}, (_, i) => (i % 100) - 50), 5000]);
+  expect(notes({kind: 'cdf', pairs, log: false})).toEqual(['<0.1% beyond · max 5k%']);
+});
+
+test('nothing beyond a trimmed edge is painted', () => {
+  // CDF: the step at 101% lies past the edge at 100%.
+  const cdf = draw({kind: 'cdf', pairs: pairsOf([0, 0, 101]), log: false});
+  expect(cdf.result.axes.x.domain[1]).toBe(100);
+  const right = cdf.result.axes.x.range[1];
+  expect(Math.max(...cdf.marks.map((mark) => mark.right))).toBeLessThanOrEqual(right);
+  // S-curve: the dot at +101% lies past the top edge at +100%.
+  const ranked = draw({kind: 'ranked', pairs: pairsOf([...Array(198).fill(0), 50, 101])});
+  expect(ranked.result.axes.y.domain[1]).toBe(100);
+  const top = Math.min(...ranked.result.axes.y.range);
+  expect(Math.min(...ranked.marks.map((mark) => mark.top))).toBeGreaterThanOrEqual(top);
+  // An untrimmed chart keeps its padding: the largest error is drawn.
+  const full = draw({kind: 'cdf', pairs: pairsOf([0, 0, 101]), log: false, clip: false});
+  expect(full.result.axes.x.domain[1]).toBeGreaterThan(101);
 });

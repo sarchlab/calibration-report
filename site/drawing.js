@@ -767,6 +767,21 @@ export function drawChart(
     if (inside(chart.frame, px, py)) chart.points.push({x: px, y: py, description});
   }
 
+  // Clips further, exactly at the frame on the given sides (marks otherwise
+  // reach CLIP past it); the caller restores the context. Returns true.
+  function exactClip(chart, sides) {
+    const {ctx, frame} = chart;
+    const left = frame.left - (sides.left ? 0 : CLIP);
+    const right = frame.right + (sides.right ? 0 : CLIP);
+    const top = frame.top - (sides.top ? 0 : CLIP);
+    const bottom = frame.bottom + (sides.bottom ? 0 : CLIP);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, right - left, bottom - top);
+    ctx.clip();
+    return true;
+  }
+
   // Ends the clipped plot drawing and gives the chart's result.
   function finish(chart) {
     chart.ctx.restore();
@@ -829,10 +844,13 @@ export function drawChart(
       'Percentile of cases (case count below)',
       factor ? 'Sim / hardware (log)' : 'Signed error (%)',
       [1, end],
-      // An extreme log factor's padded end may overflow: keep it unpadded.
-      [inverse(minimum - (cutLow ? 0 : margin)), inverse(maximum + (cutHigh ? 0 : margin))].map((end, i) =>
-        Number.isFinite(end) ? end : inverse(i ? maximum : minimum),
-      ),
+      // A trimmed edge that cuts cases is the cutoff itself, untransformed,
+      // so ties at it stay inside. An extreme log factor's padded end may
+      // overflow: keep it unpadded.
+      [
+        cutLow ? clipped[0] : inverse(minimum - margin),
+        cutHigh ? clipped[1] : inverse(maximum + margin),
+      ].map((end, i) => (Number.isFinite(end) ? end : inverse(i ? maximum : minimum))),
       // Ticks count real cases; `end` only pads a single case's axis.
       percentileAxis(total),
       factor
@@ -841,6 +859,10 @@ export function drawChart(
       bands,
     );
     referenceLine(chart, 1, 0, end, 0);
+    // Notes apply to the trimmed view, not to a zoomed one, and there marks
+    // beyond a cutting edge are left out exactly.
+    const note = clipped && !view?.y;
+    const exact = note && exactClip(chart, {top: cutHigh, bottom: cutLow});
     // Each band spans the whole rank axis: its own rank, scaled to the run's.
     if (bands)
       drawBandCurves(chart, bands, (band) =>
@@ -854,14 +876,13 @@ export function drawChart(
             ]),
           ),
       );
-    // Notes apply to the trimmed view, not to a zoomed one.
-    const [low, high] = chart.axes.y.domain;
-    const note = clipped && !view?.y;
+    if (exact) chart.ctx.restore();
     const format = factor
       ? (error) => factorLabel(error)
       : (error) => (error > 0 ? '+' : '') + formatTick(error) + '%';
     (shown === pairs ? ranked : [...shown].sort((a, b) => a.signedError - b.signedError)).forEach((pair, i) => {
       const rank = pair.rank ?? i + 1;
+      if (note && (pair.signedError < clipped[0] || pair.signedError > clipped[1])) return;
       summaryPoint(
         chart,
         rank,
@@ -872,11 +893,11 @@ export function drawChart(
     });
     if (note) {
       const value = (pair) => pair.signedError;
-      if (ranked.at(-1).signedError > high)
-        beyondNote(chart, 'top', 'left', 'above', 1 - countUpTo(ranked, value, high, false, total) / total,
+      if (cutHigh)
+        beyondNote(chart, 'top', 'left', 'above', 1 - countUpTo(ranked, value, clipped[1], false, total) / total,
           'max', format(ranked.at(-1).signedError));
-      if (ranked[0].signedError < low)
-        beyondNote(chart, 'bottom', 'right', 'below', countUpTo(ranked, value, low, true, total) / total,
+      if (cutLow)
+        beyondNote(chart, 'bottom', 'right', 'below', countUpTo(ranked, value, clipped[0], true, total) / total,
           'min', format(ranked[0].signedError));
     }
     return finish(chart);
@@ -903,6 +924,9 @@ export function drawChart(
       bands,
     );
     const {ctx, x, y} = chart;
+    // Unzoomed, nothing past a right edge that cuts cases is drawn.
+    const cut = cap !== null && cap < axis.errors.at(-1) && !view?.x;
+    if (cut) exactClip(chart, {right: true});
     // Each band's own empirical CDF, as a step line.
     if (bands)
       drawBandCurves(chart, bands, (band) => {
@@ -941,9 +965,9 @@ export function drawChart(
     }
     ctx.lineTo(x(axis.right), y(1));
     ctx.stroke();
-    if (cap !== null && !view?.x) {
-      const edge = chart.axes.x.domain[1];
-      const beyond = total - countUpTo(sorted, (pair) => Math.abs(pair.signedError), edge, false, total);
+    if (cut) ctx.restore();
+    if (cut) {
+      const beyond = total - countUpTo(sorted, (pair) => Math.abs(pair.signedError), cap, false, total);
       if (beyond > 0)
         beyondNote(chart, 'bottom', 'right', 'beyond', beyond / total, 'max',
           formatTick(Math.abs(sorted.at(-1).signedError)) + '%');
@@ -955,7 +979,9 @@ export function drawChart(
   // `horizontal` corner: "0.8% above · max +786%", "1% below · min -242%".
   function beyondNote(chart, vertical, horizontal, where, share, label, extreme) {
     const {ctx, frame} = chart;
-    const text = percentNumber.format(share * 100) + '% ' + where + ' · ' + label + ' ' + extreme;
+    // A share too small for one decimal still shows that cases are beyond.
+    const percent = percentNumber.format(share * 100);
+    const text = (percent === '0' && share > 0 ? '<0.1' : percent) + '% ' + where + ' · ' + label + ' ' + extreme;
     ctx.save();
     ctx.font = '9.5px system-ui';
     ctx.textBaseline = vertical === 'top' ? 'top' : 'bottom';
