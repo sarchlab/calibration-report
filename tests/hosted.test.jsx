@@ -340,7 +340,7 @@ test('a hosted run shows the server summary and server-paged series', async () =
   // Parameters follow declaration order, not the API's key order.
   for (const heading of card.querySelectorAll('.series h3'))
     expect(heading.textContent).toMatch(/^launch=\d · {3}proto {2}=a · constructor=b · 10=c · 2=d$/);
-  expect(calls).toContain('api/v1/runs/demo/summary?rid=7&scope=group%3A3&format=2');
+  expect(calls).toContain('api/v1/runs/demo/summary?rid=7&scope=group%3A3&format=3');
   expect(calls.some((c) => c.includes('/plots?rid=7&group=a&benchmark=gemm&offset=0&limit=6&format=3'))).toBe(true);
 });
 

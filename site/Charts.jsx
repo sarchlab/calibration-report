@@ -1,7 +1,7 @@
-import {ActionIcon, Button, Modal, Paper, VisuallyHidden} from '@mantine/core';
+import {ActionIcon, Button, Modal, Paper, SegmentedControl, VisuallyHidden} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {cdfAxis, drawChart, scatterErrorBands, scatterBandOpacity, zoomAxes} from './drawing.js';
+import {cdfAxis, drawChart, scatterErrorBands, scatterBandOpacity, trimmable, zoomAxes} from './drawing.js';
 import {panView, pinchView, wheelFactor, zoomView} from './zoom.js';
 import {visibleCDF, visibleRanked, visibleScatter} from './resample.js';
 import {
@@ -16,6 +16,7 @@ import {
   launchGroupRows,
   parameterLabel,
   parseLaunch,
+  preferErrorLog,
   preferLogScale,
   rankingStats,
   relabelPairs,
@@ -194,7 +195,10 @@ function sameRow(a, b) {
     JSON.stringify(a.point.non_scaling_params) === JSON.stringify(b.point.non_scaling_params)
   );
 }
-const scaleKey = (spec) => JSON.stringify([spec.scales, spec.log, spec.factor]);
+// `rangeChoice` is the stored Full | Trimmed choice (undefined until the user
+// picks one), not `clip`: live data that first becomes trimmable turns `clip`
+// on without discarding the zoom.
+const scaleKey = (spec) => JSON.stringify([spec.scales, spec.log, spec.factor, spec.rangeChoice]);
 const fullStatus = {
   loading: 'Loading full data…',
   failed: 'Full data unavailable; showing the sample',
@@ -1191,7 +1195,7 @@ export function Summary({
         kind: 'cdf',
         pairs,
         bands: pairs,
-        log: preferLogScale(pairs.map((pair) => Math.abs(pair.signedError))),
+        log: preferErrorLog(pairs.map((pair) => Math.abs(pair.signedError))),
       },
       scatter: Array.from(
         Map.groupBy(pairs, (pair) => pair.unit),
@@ -1203,14 +1207,47 @@ export function Summary({
   // The S-curve's log-factor Y axis, remembered per scope like scatter scales.
   const factorKey = JSON.stringify(['scurve-factor', scope]);
   const factor = preferences.get(factorKey) ?? false;
-  const rankedSpec = useMemo(() => ({...ranked, factor}), [ranked, factor]);
+  // Each chart shows its full range or, by default, its trimmed range
+  // (drawing.js scurveTrim / cdfTrim). The choice is remembered per scope.
+  const rankedRangeKey = JSON.stringify(['scurve-range', scope]);
+  // Memoized: hovering re-renders the summary, and trimming sorts every pair.
+  const rankedTrims = useMemo(() => trimmable(ranked), [ranked]);
+  const rankedChoice = preferences.get(rankedRangeKey);
+  const rankedClip = rankedTrims && (rankedChoice ?? true);
+  const rankedSpec = useMemo(
+    () => ({...ranked, factor, clip: rankedClip, rangeChoice: rankedChoice}),
+    [ranked, factor, rankedClip, rankedChoice],
+  );
   // The CDF's log X axis: the automatic choice unless toggled, per scope.
   const cdfKey = JSON.stringify(['cdf-log', scope]);
-  const cdfLog =
-    preferences.get(cdfKey) ??
-    cdf.log ??
-    preferLogScale(cdf.pairs.map((pair) => Math.abs(pair.signedError)));
-  const cdfSpec = useMemo(() => ({...cdf, log: cdfLog}), [cdf, cdfLog]);
+  const autoLog = useMemo(
+    () => cdf.log ?? preferErrorLog(cdf.pairs.map((pair) => Math.abs(pair.signedError))),
+    [cdf],
+  );
+  const cdfLog = preferences.get(cdfKey) ?? autoLog;
+  const cdfRangeKey = JSON.stringify(['cdf-range', scope]);
+  const cdfTrims = useMemo(() => trimmable({...cdf, log: cdfLog}), [cdf, cdfLog]);
+  const cdfChoice = preferences.get(cdfRangeKey);
+  const cdfClip = cdfTrims && (cdfChoice ?? true);
+  const cdfSpec = useMemo(
+    () => ({...cdf, log: cdfLog, clip: cdfClip, rangeChoice: cdfChoice}),
+    [cdf, cdfLog, cdfClip, cdfChoice],
+  );
+  const rangeControl = (key, clip) => (
+    <SegmentedControl
+      size="xs"
+      aria-label="Axis range"
+      value={clip ? 'trimmed' : 'full'}
+      data={[
+        {value: 'full', label: 'Full'},
+        {value: 'trimmed', label: 'Trimmed'},
+      ]}
+      onChange={(value) => {
+        close();
+        setPreference(key, value === 'trimmed');
+      }}
+    />
+  );
   const rankedFull = useFullData(loadPairs, summary?.revision, rankedSpec, rankedShown);
   const cdfFull = useFullData(loadPairs, summary?.revision, cdfSpec, cdfShown);
   const {close} = usePoints();
@@ -1248,6 +1285,8 @@ export function Summary({
             legend={legend}
             fullData={rankedFull}
             controls={
+              <>
+              {rankedTrims && rangeControl(rankedRangeKey, rankedClip)}
               <Button
                 size="compact-xs"
                 variant={factor ? 'filled' : 'default'}
@@ -1260,6 +1299,7 @@ export function Summary({
               >
                 Y log factor
               </Button>
+              </>
             }
           />
           <SampleNote shown={ranked.pairs.length} count={count} />
@@ -1286,6 +1326,8 @@ export function Summary({
             title="Absolute error distribution (CDF)"
             fullData={cdfFull}
             controls={
+              <>
+              {cdfTrims && rangeControl(cdfRangeKey, cdfClip)}
               <Button
                 size="compact-xs"
                 variant={cdfLog ? 'filled' : 'default'}
@@ -1297,6 +1339,7 @@ export function Summary({
               >
                 X log
               </Button>
+              </>
             }
           />
           <SampleNote shown={cdf.pairs.length} count={count} />

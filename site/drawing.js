@@ -2,6 +2,7 @@ import {
   comparisonPairs,
   displayUnit,
   launchBands,
+  preferErrorLog,
   preferLogScale,
   pointDescription,
   pairDescription,
@@ -303,7 +304,7 @@ const byAbsolute = (list) =>
 export function cdfAxis(pairs, preferLog) {
   const sorted = byAbsolute(pairs);
   const errors = sorted.map((pair) => Math.abs(pair.signedError));
-  const log = preferLog ?? preferLogScale(errors);
+  const log = preferLog ?? preferErrorLog(errors);
   const smallest = errors.find((error) => error > 0) ?? 1;
   const left = log ? 10 ** Math.floor(Math.log10(smallest)) : 0;
   const maximum = errors.at(-1);
@@ -314,6 +315,88 @@ export function cdfAxis(pairs, preferLog) {
   const right = Number.isFinite(padded) ? padded : maximum;
   return {sorted, errors, log, left, right};
 }
+
+// Quantiles and counts from `sorted` comparisons (ascending by `value`): a
+// sampled pair carries its `rank` among all `total` comparisons (the count
+// of comparisons up to it), an unsampled one is ranked by position. A
+// sample keeps the smallest and largest comparison (ranks 1 and total).
+const rankAt = (sorted, i) => sorted[i].rank ?? i + 1;
+// The value at quantile `q`: the value where the rank reaches q·total,
+// interpolated linearly between neighbouring pairs.
+export function rankQuantile(sorted, value, q, total = sorted.length) {
+  const target = q * total;
+  const i = sorted.findIndex((pair, j) => rankAt(sorted, j) >= target);
+  if (i < 0) return value(sorted.at(-1));
+  // A known rank gives its own value: interpolation could round it off.
+  if (i === 0 || rankAt(sorted, i) === target) return value(sorted[i]);
+  const [r0, r1] = [rankAt(sorted, i - 1), rankAt(sorted, i)];
+  const [v0, v1] = [value(sorted[i - 1]), value(sorted[i])];
+  return v0 + ((target - r0) / (r1 - r0)) * (v1 - v0);
+}
+// How many comparisons have a value below `edge` (`strict`) or at most
+// `edge`. Pairs give exact counts; only the unsampled ranks between the last
+// pair inside and the first pair outside are estimated, by where `edge`
+// falls between their values. Complete data has no such ranks.
+export function countUpTo(sorted, value, edge, strict = false, total = sorted.length) {
+  const inside = (v) => (strict ? v < edge : v <= edge);
+  const i = sorted.findIndex((pair) => !inside(value(pair)));
+  if (i < 0) return total;
+  if (i === 0) return 0;
+  const [r0, r1] = [rankAt(sorted, i - 1), rankAt(sorted, i)];
+  // v1 > v0 here: v0 is inside and v1 is not.
+  const [v0, v1] = [value(sorted[i - 1]), value(sorted[i])];
+  const between = Math.max(0, r1 - r0 - 1);
+  return r0 + between * Math.min(1, Math.max(0, (edge - v0) / (v1 - v0)));
+}
+
+// A few extreme errors would stretch a summary axis until the bulk of the
+// cases fills a sliver of it, so the S-curve and CDF have a trimmed range:
+// each edge at the farther of a percentile (the S-curve's 1st and 99th, the
+// CDF's 98th) and 100% error, but never past the data. Points beyond are
+// clipped off, with a note of the share beyond.
+export const SCURVE_TAIL = 0.01;
+export const CDF_SHARE = 0.98;
+export const TRIM_FLOOR = 100;
+
+// The S-curve's trimmed signed-error range, or null for under 3 cases.
+export function scurveTrim(pairs, total = pairs.length) {
+  if (pairs.length < 3) return null;
+  const sorted = [...pairs].sort((a, b) => a.signedError - b.signedError);
+  const at = (q) => rankQuantile(sorted, (pair) => pair.signedError, q, total);
+  return [
+    Math.max(Math.min(0, sorted[0].signedError), Math.min(-TRIM_FLOOR, at(SCURVE_TAIL))),
+    Math.min(Math.max(0, sorted.at(-1).signedError), Math.max(TRIM_FLOOR, at(1 - SCURVE_TAIL))),
+  ];
+}
+// The CDF's trimmed right edge (an absolute error), or null for under 3
+// cases or when it would not lie right of the axis's left edge.
+export function cdfTrim(pairs, total = pairs.length, preferLog) {
+  if (pairs.length < 3) return null;
+  const {sorted, errors, left} = cdfAxis(pairs, preferLog);
+  const cap = Math.min(
+    errors.at(-1),
+    Math.max(TRIM_FLOOR, rankQuantile(sorted, (pair) => Math.abs(pair.signedError), CDF_SHARE, total)),
+  );
+  // A log axis starts at its smallest nonzero error's decade, which may lie
+  // past 100% when most errors are exact matches: then nothing is trimmed.
+  return cap > left ? cap : null;
+}
+
+// Whether a summary chart's trimmed range leaves any case out, so that
+// choosing between full and trimmed matters.
+export function trimmable(spec) {
+  if (spec.kind === 'ranked') {
+    const range = scurveTrim(spec.pairs, spec.total);
+    if (!range) return false;
+    return spec.pairs.some((pair) => pair.signedError < range[0] || pair.signedError > range[1]);
+  }
+  if (spec.kind === 'cdf') {
+    const cap = cdfTrim(spec.pairs, spec.total, spec.log);
+    return cap !== null && spec.pairs.some((pair) => Math.abs(pair.signedError) > cap);
+  }
+  return false;
+}
+
 
 // Drawing is imperative only inside the supplied canvas; React owns every DOM element.
 // `view` overrides each axis's data domain ({x: [min, max], y: [min, max]},
@@ -685,6 +768,21 @@ export function drawChart(
     if (inside(chart.frame, px, py)) chart.points.push({x: px, y: py, description});
   }
 
+  // Clips further, exactly at the frame on the given sides (marks otherwise
+  // reach CLIP past it); the caller restores the context. Returns true.
+  function exactClip(chart, sides) {
+    const {ctx, frame} = chart;
+    const left = frame.left - (sides.left ? 0 : CLIP);
+    const right = frame.right + (sides.right ? 0 : CLIP);
+    const top = frame.top - (sides.top ? 0 : CLIP);
+    const bottom = frame.bottom + (sides.bottom ? 0 : CLIP);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, right - left, bottom - top);
+    ctx.clip();
+    return true;
+  }
+
   // Ends the clipped plot drawing and gives the chart's result.
   function finish(chart) {
     chart.ctx.restore();
@@ -726,24 +824,34 @@ export function drawChart(
   // With `factor`, the error axis is the signed log factor (sim / hw).
   // `shown` (default `pairs`) are the points drawn; axes and bands always
   // come from `pairs`, so a denser zoomed sample magnifies the same chart.
-  function rankedErrors(pairs, colors, total = pairs.length, bandSource = pairs, factor = false, shown = pairs) {
+  // With `clip`, the Y axis spans the trimmed range (scurveTrim); points
+  // beyond it are clipped off.
+  function rankedErrors(pairs, colors, total = pairs.length, bandSource = pairs, factor = false, shown = pairs, clip = false) {
     const ranked = [...pairs].sort((a, b) => a.signedError - b.signedError);
     const end = Math.max(2, total);
     // Margins are a share of the axis in its own (transformed) space.
     const {transform, inverse} = axisScales[factor ? 'factor' : 'linear'];
-    const minimum = transform(Math.min(0, ranked[0].signedError));
-    const maximum = transform(Math.max(0, ranked[ranked.length - 1].signedError));
+    const clipped = clip ? scurveTrim(pairs, total) : null;
+    const minimum = transform(clipped?.[0] ?? Math.min(0, ranked[0].signedError));
+    const maximum = transform(clipped?.[1] ?? Math.max(0, ranked[ranked.length - 1].signedError));
     const margin = Math.max(factor ? 0.001 : 0.2, (maximum - minimum) * 0.06);
+    // A trimmed edge that cuts cases off is exact, so the note's share beyond
+    // it is the percentile's; other edges keep their margin.
+    const cutLow = clipped !== null && ranked[0].signedError < clipped[0];
+    const cutHigh = clipped !== null && ranked.at(-1).signedError > clipped[1];
     const bands = timeBands(pairs, bandSource);
     const chart = summaryAxes(
       'S-curve of signed relative error' + (factor ? ', log-factor Y axis' : ''),
       'Percentile of cases (case count below)',
       factor ? 'Sim / hardware (log)' : 'Signed error (%)',
       [1, end],
-      // An extreme log factor's padded end may overflow: keep it unpadded.
-      [inverse(minimum - margin), inverse(maximum + margin)].map((end, i) =>
-        Number.isFinite(end) ? end : inverse(i ? maximum : minimum),
-      ),
+      // A trimmed edge that cuts cases is the cutoff itself, untransformed,
+      // so ties at it stay inside. An extreme log factor's padded end may
+      // overflow: keep it unpadded.
+      [
+        cutLow ? clipped[0] : inverse(minimum - margin),
+        cutHigh ? clipped[1] : inverse(maximum + margin),
+      ].map((end, i) => (Number.isFinite(end) ? end : inverse(i ? maximum : minimum))),
       // Ticks count real cases; `end` only pads a single case's axis.
       percentileAxis(total),
       factor
@@ -752,6 +860,10 @@ export function drawChart(
       bands,
     );
     referenceLine(chart, 1, 0, end, 0);
+    // Notes apply to the trimmed view, not to a zoomed one, and there marks
+    // beyond a cutting edge are left out exactly.
+    const note = clipped && !view?.y;
+    const exact = note && exactClip(chart, {top: cutHigh, bottom: cutLow});
     // Each band spans the whole rank axis: its own rank, scaled to the run's.
     if (bands)
       drawBandCurves(chart, bands, (band) =>
@@ -765,21 +877,42 @@ export function drawChart(
             ]),
           ),
       );
+    if (exact) chart.ctx.restore();
+    const format = factor
+      ? (error) => factorLabel(error)
+      : (error) => (error > 0 ? '+' : '') + formatTick(error) + '%';
     (shown === pairs ? ranked : [...shown].sort((a, b) => a.signedError - b.signedError)).forEach((pair, i) => {
       const rank = pair.rank ?? i + 1;
+      if (note && (pair.signedError < clipped[0] || pair.signedError > clipped[1])) return;
       summaryPoint(
         chart,
         rank,
         pair.signedError,
-        (colors.get(pair.id)?.color ?? chartTheme.palette[0]),
+        colors.get(pair.id)?.color ?? chartTheme.palette[0],
         pairDescription(pair, {'Case rank': rank.toLocaleString('en-US')}),
       );
     });
+    if (note) {
+      const value = (pair) => pair.signedError;
+      if (cutHigh)
+        beyondNote(chart, 'top', 'left', 'above', 1 - countUpTo(ranked, value, clipped[1], false, total) / total,
+          'max', format(ranked.at(-1).signedError));
+      if (cutLow)
+        beyondNote(chart, 'bottom', 'right', 'below', countUpTo(ranked, value, clipped[0], true, total) / total,
+          'min', format(ranked[0].signedError));
+    }
     return finish(chart);
   }
 
-  function absoluteErrorCDF(pairs, total = pairs.length, preferLog, bandSource = pairs, shown = pairs) {
-    const {sorted, errors, log, left, right} = cdfAxis(pairs, preferLog);
+  // With `clip`, the X axis ends at the trimmed edge (cdfTrim); the curve
+  // leaves the plot at the right edge.
+  function absoluteErrorCDF(pairs, total = pairs.length, preferLog, bandSource = pairs, shown = pairs, clip = false) {
+    const axis = cdfAxis(pairs, preferLog);
+    const {sorted, log, left} = axis;
+    const cap = clip ? cdfTrim(pairs, total, preferLog) : null;
+    // A trimmed edge that cuts cases off is exact (no padding), so the note's
+    // share beyond it is the percentile's.
+    const right = cap === null ? axis.right : cap < axis.errors.at(-1) ? cap : log ? cap * 10 ** 0.04 : cap * 1.04;
     const bands = timeBands(pairs, bandSource);
     const chart = summaryAxes(
       'Absolute error cumulative distribution',
@@ -792,6 +925,9 @@ export function drawChart(
       bands,
     );
     const {ctx, x, y} = chart;
+    // Unzoomed, nothing past a right edge that cuts cases is drawn.
+    const cut = cap !== null && cap < axis.errors.at(-1) && !view?.x;
+    if (cut) exactClip(chart, {right: true});
     // Each band's own empirical CDF, as a step line.
     if (bands)
       drawBandCurves(chart, bands, (band) => {
@@ -803,7 +939,7 @@ export function drawChart(
           steps.push([x(error), y(j / sorted.length)]);
           steps.push([x(error), y((j + 1) / sorted.length)]);
         });
-        steps.push([x(right), y(1)]);
+        steps.push([x(axis.right), y(1)]);
         return steps;
       });
     ctx.strokeStyle = chartTheme.palette[0];
@@ -818,7 +954,8 @@ export function drawChart(
       ctx.lineTo(px, y(fraction));
       fraction = (ranked[i].rank ?? i + 1) / total;
       ctx.lineTo(px, y(fraction));
-      if (!inside(chart.frame, px, y(fraction))) continue;
+      // Cases beyond a cutting edge are hidden, so not selectable either.
+      if (!inside(chart.frame, px, y(fraction)) || (cut && error > cap)) continue;
       chart.points.push({
         x: px,
         y: y(fraction),
@@ -828,9 +965,37 @@ export function drawChart(
         }),
       });
     }
-    ctx.lineTo(x(right), y(1));
+    ctx.lineTo(x(axis.right), y(1));
     ctx.stroke();
+    if (cut) ctx.restore();
+    if (cut) {
+      const beyond = total - countUpTo(sorted, (pair) => Math.abs(pair.signedError), cap, false, total);
+      if (beyond > 0)
+        beyondNote(chart, 'bottom', 'right', 'beyond', beyond / total, 'max',
+          formatTick(Math.abs(sorted.at(-1).signedError)) + '%');
+    }
     return finish(chart);
+  }
+
+  // How many cases a clipped axis leaves out, in the plot's `vertical` /
+  // `horizontal` corner: "0.8% above · max +786%", "1% below · min -242%".
+  function beyondNote(chart, vertical, horizontal, where, share, label, extreme) {
+    const {ctx, frame} = chart;
+    // A share too small for one decimal still shows that cases are beyond.
+    const percent = percentNumber.format(share * 100);
+    const text = (percent === '0' && share > 0 ? '<0.1' : percent) + '% ' + where + ' · ' + label + ' ' + extreme;
+    ctx.save();
+    ctx.font = '9.5px system-ui';
+    ctx.textBaseline = vertical === 'top' ? 'top' : 'bottom';
+    ctx.textAlign = horizontal;
+    const px = horizontal === 'left' ? frame.left + 6 : frame.right - 6;
+    const py = vertical === 'top' ? frame.top + 10 : frame.bottom - 10;
+    ctx.fillStyle = chartTheme.label;
+    ctx.fillText(text, px, py);
+    ctx.restore();
+    // The note is part of the chart's accessible label too.
+    const described = canvas.getAttribute('aria-label').replace(/\.?$/, '. ');
+    canvas.setAttribute('aria-label', described + text + '.');
   }
 
   function drawScatterErrorBands({ctx, axes, x, y}) {
@@ -928,8 +1093,8 @@ export function drawChart(
       spec.lineOf,
     );
   if (spec.kind === 'ranked')
-    return rankedErrors(spec.pairs, spec.colors, spec.total, spec.bands, spec.factor, spec.shown);
+    return rankedErrors(spec.pairs, spec.colors, spec.total, spec.bands, spec.factor, spec.shown, spec.clip);
   if (spec.kind === 'cdf')
-    return absoluteErrorCDF(spec.pairs, spec.total, spec.log, spec.bands, spec.shown);
+    return absoluteErrorCDF(spec.pairs, spec.total, spec.log, spec.bands, spec.shown, spec.clip);
   return comparisonScatter(spec.pairs, spec.unit, spec.colors, spec.log, spec.shown);
 }
