@@ -1,0 +1,67 @@
+import {describe, expect, it} from 'vitest';
+import {niceStep, runStats, shortLabels} from '../site/ProjectRuns.jsx';
+
+const summary = {
+  count: 3,
+  stats: [['Average error', '44.22%'], ['Max error', '568.27%']],
+  percentiles: [['P50', '32.6%'], ['P90', '95.4%'], ['P95', '131%'], ['P98', '186%']],
+  scatter: {
+    cycles: {
+      stats: [
+        ['Kendall’s τ-b', '0.7079'],
+        ['Pairwise ordering accuracy', '85.23% (1,290/1,514)'],
+        ['Spearman’s ρ', '0.8744'],
+      ],
+    },
+  },
+  point_progress: {total: 10, completed: 7, running: 1, failed: 0, queued: 2},
+};
+
+describe('runStats', () => {
+  it('picks the card statistics and parses them for the chart', () => {
+    const stats = runStats(summary);
+    expect(stats.errors).toEqual([
+      ['P50', '32.6%'], ['P90', '95.4%'], ['P98', '186%'], ['Average error', '44.22%'],
+    ]);
+    expect(stats.units).toEqual([{unit: 'cycles', spearman: '0.8744', pairwise: '85.23%'}]);
+    expect(stats.points.completed).toBe(7);
+    expect(stats.numbers).toEqual({
+      P50: 32.6, P90: 95.4, P98: 186, Average: 44.22, Spearman: 0.8744, Pairwise: 85.23,
+    });
+  });
+
+  it('is null for a run without comparisons', () => {
+    expect(runStats({...summary, count: 0})).toBeNull();
+  });
+
+  it('charts no ranking when several units have their own', () => {
+    const two = {...summary, scatter: {a: summary.scatter.cycles, b: summary.scatter.cycles}};
+    const stats = runStats(two);
+    expect(stats.units.map((u) => u.unit)).toEqual(['a', 'b']);
+    expect(stats.numbers.Spearman).toBeNull();
+    expect(stats.numbers.Pairwise).toBeNull();
+  });
+
+  it('leaves a missing ranking as null', () => {
+    const none = {...summary, scatter: {cycles: {stats: [['Pairwise ordering accuracy', '—']]}}};
+    expect(runStats(none).numbers.Pairwise).toBeNull();
+  });
+});
+
+describe('shortLabels', () => {
+  it('strips the shared prefix at a separator', () => {
+    expect(shortLabels(['mgpusim-mi300x-v5.3.2', 'mgpusim-mi300x-v5.3.4'])).toEqual(['v5.3.2', 'v5.3.4']);
+    expect(shortLabels(['run-10', 'run-11'])).toEqual(['10', '11']);
+    expect(shortLabels(['alpha', 'beta'])).toEqual(['alpha', 'beta']);
+  });
+});
+
+describe('niceStep', () => {
+  it('rounds up to 1, 2, 2.5 or 5 times a power of ten', () => {
+    expect(niceStep(52.7)).toBe(100);
+    expect(niceStep(46)).toBe(50);
+    expect(niceStep(0.21)).toBe(0.25);
+    expect(niceStep(20)).toBe(20);
+    expect(niceStep(0)).toBe(1);
+  });
+});

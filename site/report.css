@@ -160,6 +160,23 @@ a { color: var(--link); text-underline-offset: 3px; }
 .run-list { list-style: none; padding: 0; margin: 18px 0 0; display: grid; gap: 10px; }
 .run-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
 .run-item .muted { font-size: 12px; }
+.run-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px 16px;
+  margin: 12px 0 0;
+}
+.run-stats div { min-width: 0; }
+.run-stats dt { font-size: 11px; color: var(--muted); }
+.run-stats dd { margin: 2px 0 0; font-size: 14px; font-variant-numeric: tabular-nums; }
+.run-stats dd .muted { font-size: 12px; }
+.run-stats-note { margin: 8px 0 0; font-size: 12px; }
+.run-trend { margin: 18px 0 0; }
+.run-trend figcaption { font-weight: 650; margin-bottom: 6px; }
+.run-trend-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px 24px; }
+.run-trend-panel { width: 100%; height: auto; display: block; }
+.run-trend-title { font-size: 12px; font-weight: 650; }
+.run-trend-legend, .run-trend-tick { font-size: 10px; }
 
 .plot-details { margin-top: 8px; }
 .plot-details .description { color: var(--muted); font-size: 12px; line-height: 1.45; }
