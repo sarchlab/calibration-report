@@ -1,7 +1,7 @@
 import {ActionIcon, Button, Modal, Paper, SegmentedControl, VisuallyHidden} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {cdfAxis, drawChart, scatterErrorBands, scatterBandOpacity, percentileView, zoomAxes} from './drawing.js';
+import {cdfAxis, drawChart, scatterErrorBands, scatterBandOpacity, trimmable, zoomAxes} from './drawing.js';
 import {panView, pinchView, wheelFactor, zoomView} from './zoom.js';
 import {visibleCDF, visibleRanked, visibleScatter} from './resample.js';
 import {
@@ -1204,12 +1204,11 @@ export function Summary({
   // The S-curve's log-factor Y axis, remembered per scope like scatter scales.
   const factorKey = JSON.stringify(['scurve-factor', scope]);
   const factor = preferences.get(factorKey) ?? false;
-  // Each chart shows either its full range or a percentile range (S-curve
-  // P1–P99, CDF to P98); the default is the percentile range when outliers
-  // stretch the full one. Remembered per scope.
+  // Each chart shows its full range or, by default, its trimmed range
+  // (drawing.js scurveTrim / cdfTrim). The choice is remembered per scope.
   const rankedRangeKey = JSON.stringify(['scurve-range', scope]);
-  const rankedView = percentileView({...ranked, factor});
-  const rankedClip = rankedView.available && (preferences.get(rankedRangeKey) ?? rankedView.preferred);
+  const rankedTrims = trimmable(ranked);
+  const rankedClip = rankedTrims && (preferences.get(rankedRangeKey) ?? true);
   const rankedSpec = useMemo(
     () => ({...ranked, factor, clip: rankedClip}),
     [ranked, factor, rankedClip],
@@ -1221,24 +1220,24 @@ export function Summary({
     cdf.log ??
     preferErrorLog(cdf.pairs.map((pair) => Math.abs(pair.signedError)));
   const cdfRangeKey = JSON.stringify(['cdf-range', scope]);
-  const cdfView = percentileView({...cdf, log: cdfLog});
-  const cdfClip = cdfView.available && (preferences.get(cdfRangeKey) ?? cdfView.preferred);
+  const cdfTrims = trimmable({...cdf, log: cdfLog});
+  const cdfClip = cdfTrims && (preferences.get(cdfRangeKey) ?? true);
   const cdfSpec = useMemo(
     () => ({...cdf, log: cdfLog, clip: cdfClip}),
     [cdf, cdfLog, cdfClip],
   );
-  const rangeControl = (key, clip, label) => (
+  const rangeControl = (key, clip) => (
     <SegmentedControl
       size="xs"
       aria-label="Axis range"
-      value={clip ? 'percentile' : 'full'}
+      value={clip ? 'trimmed' : 'full'}
       data={[
-        {value: 'full', label: '100%'},
-        {value: 'percentile', label},
+        {value: 'full', label: 'Full'},
+        {value: 'trimmed', label: 'Trimmed'},
       ]}
       onChange={(value) => {
         close();
-        setPreference(key, value === 'percentile');
+        setPreference(key, value === 'trimmed');
       }}
     />
   );
@@ -1280,7 +1279,7 @@ export function Summary({
             fullData={rankedFull}
             controls={
               <>
-              {rankedView.available && rangeControl(rankedRangeKey, rankedClip, 'P99')}
+              {rankedTrims && rangeControl(rankedRangeKey, rankedClip)}
               <Button
                 size="compact-xs"
                 variant={factor ? 'filled' : 'default'}
@@ -1321,7 +1320,7 @@ export function Summary({
             fullData={cdfFull}
             controls={
               <>
-              {cdfView.available && rangeControl(cdfRangeKey, cdfClip, 'P98')}
+              {cdfTrims && rangeControl(cdfRangeKey, cdfClip)}
               <Button
                 size="compact-xs"
                 variant={cdfLog ? 'filled' : 'default'}

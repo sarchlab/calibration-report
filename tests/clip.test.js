@@ -1,5 +1,5 @@
 import {expect, test} from 'vitest';
-import {cdfCore, percentileView, rankQuantile, scurveCore} from '../site/drawing.js';
+import {cdfTrim, rankQuantile, scurveTrim, trimmable} from '../site/drawing.js';
 import {preferErrorLog, preferLogScale} from '../site/model.js';
 
 const pairsOf = (errors) => errors.map((signedError, i) => ({id: 'a', signedError, i}));
@@ -14,27 +14,33 @@ test('rankQuantile reads sampled ranks among all comparisons', () => {
     (pair) => pair.signedError, 0.01)).toBe(1);
 });
 
-test('the S-curve percentile view spans P1–P99 and is the default only with outliers', () => {
-  const pairs = pairsOf([...core, 800, -400]);
-  const [low, high] = scurveCore(pairs);
-  expect(low).toBeLessThan(-25);
-  expect(low).toBeGreaterThan(-31);
-  expect(high).toBeGreaterThan(25);
-  expect(high).toBeLessThan(31);
-  expect(percentileView({kind: 'ranked', pairs})).toEqual({available: true, preferred: true});
-  expect(percentileView({kind: 'ranked', pairs: pairsOf(core)})).toEqual({available: true, preferred: false});
-  // The range keeps 0 (1×) in view.
-  expect(scurveCore(pairsOf(core.map((e) => e + 100)))[0]).toBe(0);
-  expect(percentileView({kind: 'scatter', pairs}).available).toBe(false);
+// 1000 errors spread over ±150%.
+const wide = Array.from({length: 1000}, (_, i) => -150 + (300 * i) / 999);
+
+test('the trimmed S-curve reaches the farther of P1/P99 and ±100%, within the data', () => {
+  // Percentiles inside ±100%: the edges sit at ±100%.
+  expect(scurveTrim(pairsOf([...core, 800, -400]))).toEqual([-100, 100]);
+  // Percentiles beyond ±100%: the edges sit at them.
+  const [low, high] = scurveTrim(pairsOf([...wide, 900, -900]));
+  expect(low).toBeLessThan(-140);
+  expect(high).toBeGreaterThan(140);
+  expect(high).toBeLessThan(150);
+  // Never past the data, and 0 stays in view.
+  expect(scurveTrim(pairsOf(core))).toEqual([-30, 30]);
+  expect(scurveTrim(pairsOf(core.map((e) => e + 50)))[0]).toBe(0);
+  expect(trimmable({kind: 'ranked', pairs: pairsOf([...core, 800])})).toBe(true);
+  expect(trimmable({kind: 'ranked', pairs: pairsOf(core)})).toBe(false);
+  expect(trimmable({kind: 'scatter', pairs: pairsOf(core)})).toBe(false);
 });
 
-test('the CDF percentile view ends at the 98th percentile', () => {
-  const pairs = pairsOf([...core, 800, 600]);
-  const cap = cdfCore(pairs, pairs.length, false);
-  expect(cap).toBeGreaterThan(25);
-  expect(cap).toBeLessThan(31);
-  expect(percentileView({kind: 'cdf', pairs, log: false}).preferred).toBe(true);
-  expect(percentileView({kind: 'cdf', pairs: pairsOf(core), log: false}).preferred).toBe(false);
+test('the trimmed CDF ends at the farther of P98 and 100%, within the data', () => {
+  expect(cdfTrim(pairsOf([...core, 800, 600]), 202, false)).toBe(100);
+  const cap = cdfTrim(pairsOf([...wide, 900]), 1001, false);
+  expect(cap).toBeGreaterThan(140);
+  expect(cap).toBeLessThan(150);
+  expect(cdfTrim(pairsOf(core), 200, false)).toBe(30);
+  expect(trimmable({kind: 'cdf', pairs: pairsOf([...core, 800]), log: false})).toBe(true);
+  expect(trimmable({kind: 'cdf', pairs: pairsOf(core), log: false})).toBe(false);
 });
 
 test('exact matches do not rule out a log CDF axis', () => {

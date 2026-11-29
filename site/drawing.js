@@ -326,52 +326,48 @@ export function rankQuantile(sorted, value, q, total = sorted.length) {
 }
 
 // A few extreme errors would stretch a summary axis until the bulk of the
-// cases fills a sliver of it, so the S-curve and CDF can instead show a
-// percentile range: the S-curve its 1st to 99th percentile signed error
-// (always keeping 0, 1×), the CDF its errors up to the 98th percentile.
-// Points beyond are clipped off, with a note of the share beyond.
+// cases fills a sliver of it, so the S-curve and CDF have a trimmed range:
+// each edge at the farther of a percentile (the S-curve's 1st and 99th, the
+// CDF's 98th) and 100% error, but never past the data. Points beyond are
+// clipped off, with a note of the share beyond.
 export const SCURVE_TAIL = 0.01;
 export const CDF_SHARE = 0.98;
-// The percentile range is the default only when the full range is more than
-// this many times as wide, in the axis's own scale.
-const CLIP_STRETCH = 1.5;
-const wider = (full, core, transform) =>
-  transform(full[1]) - transform(full[0]) > CLIP_STRETCH * (transform(core[1]) - transform(core[0]));
+export const TRIM_FLOOR = 100;
 
-// The S-curve's P1–P99 signed-error range, or null for under 3 cases.
-export function scurveCore(pairs, total = pairs.length) {
+// The S-curve's trimmed signed-error range, or null for under 3 cases.
+export function scurveTrim(pairs, total = pairs.length) {
   if (pairs.length < 3) return null;
   const sorted = [...pairs].sort((a, b) => a.signedError - b.signedError);
   const at = (q) => rankQuantile(sorted, (pair) => pair.signedError, q, total);
-  return [Math.min(0, at(SCURVE_TAIL)), Math.max(0, at(1 - SCURVE_TAIL))];
+  return [
+    Math.max(Math.min(0, sorted[0].signedError), Math.min(-TRIM_FLOOR, at(SCURVE_TAIL))),
+    Math.min(Math.max(0, sorted.at(-1).signedError), Math.max(TRIM_FLOOR, at(1 - SCURVE_TAIL))),
+  ];
 }
-// The CDF's P98 absolute error, or null for under 3 cases or when it does
-// not pass the axis's left edge.
-export function cdfCore(pairs, total = pairs.length, preferLog) {
+// The CDF's trimmed right edge (an absolute error), or null for under 3
+// cases.
+export function cdfTrim(pairs, total = pairs.length, preferLog) {
   if (pairs.length < 3) return null;
-  const {sorted, left} = cdfAxis(pairs, preferLog);
+  const {sorted, errors} = cdfAxis(pairs, preferLog);
   const cap = rankQuantile(sorted, (pair) => Math.abs(pair.signedError), CDF_SHARE, total);
-  return cap > left ? cap : null;
+  return Math.min(errors.at(-1), Math.max(TRIM_FLOOR, cap));
 }
 
-// Whether a summary chart offers the percentile range, and whether it is
-// its default view: {available, preferred}.
-export function percentileView(spec) {
+// Whether a summary chart's trimmed range leaves any case out, so that
+// choosing between full and trimmed matters.
+export function trimmable(spec) {
   if (spec.kind === 'ranked') {
-    const core = scurveCore(spec.pairs, spec.total);
-    if (!core) return {available: false, preferred: false};
-    const errors = spec.pairs.map((pair) => pair.signedError);
-    const full = [Math.min(0, ...errors), Math.max(0, ...errors)];
-    return {available: true, preferred: wider(full, core, axisScales[spec.factor ? 'factor' : 'linear'].transform)};
+    const range = scurveTrim(spec.pairs, spec.total);
+    if (!range) return false;
+    return spec.pairs.some((pair) => pair.signedError < range[0] || pair.signedError > range[1]);
   }
   if (spec.kind === 'cdf') {
-    const cap = cdfCore(spec.pairs, spec.total, spec.log);
-    if (cap === null) return {available: false, preferred: false};
-    const {errors, log, left} = cdfAxis(spec.pairs, spec.log);
-    return {available: true, preferred: wider([left, errors.at(-1)], [left, cap], axisScales[log ? 'log' : 'linear'].transform)};
+    const cap = cdfTrim(spec.pairs, spec.total, spec.log);
+    return cap !== null && spec.pairs.some((pair) => Math.abs(pair.signedError) > cap);
   }
-  return {available: false, preferred: false};
+  return false;
 }
+
 
 // Drawing is imperative only inside the supplied canvas; React owns every DOM element.
 // `view` overrides each axis's data domain ({x: [min, max], y: [min, max]},
@@ -784,14 +780,14 @@ export function drawChart(
   // With `factor`, the error axis is the signed log factor (sim / hw).
   // `shown` (default `pairs`) are the points drawn; axes and bands always
   // come from `pairs`, so a denser zoomed sample magnifies the same chart.
-  // With `clip`, the Y axis spans the P1–P99 range (scurveCore); points
+  // With `clip`, the Y axis spans the trimmed range (scurveTrim); points
   // beyond it are clipped off.
   function rankedErrors(pairs, colors, total = pairs.length, bandSource = pairs, factor = false, shown = pairs, clip = false) {
     const ranked = [...pairs].sort((a, b) => a.signedError - b.signedError);
     const end = Math.max(2, total);
     // Margins are a share of the axis in its own (transformed) space.
     const {transform, inverse} = axisScales[factor ? 'factor' : 'linear'];
-    const clipped = clip ? scurveCore(pairs, total) : null;
+    const clipped = clip ? scurveTrim(pairs, total) : null;
     const minimum = transform(clipped?.[0] ?? Math.min(0, ranked[0].signedError));
     const maximum = transform(clipped?.[1] ?? Math.max(0, ranked[ranked.length - 1].signedError));
     const margin = Math.max(factor ? 0.001 : 0.2, (maximum - minimum) * 0.06);
@@ -826,7 +822,7 @@ export function drawChart(
             ]),
           ),
       );
-    // Notes apply to the percentile view, not to a zoomed one.
+    // Notes apply to the trimmed view, not to a zoomed one.
     const [low, high] = chart.axes.y.domain;
     const note = clipped && !view?.y;
     const format = factor
@@ -855,12 +851,12 @@ export function drawChart(
     return finish(chart);
   }
 
-  // With `clip`, the X axis ends at the P98 error (cdfCore); the curve
+  // With `clip`, the X axis ends at the trimmed edge (cdfTrim); the curve
   // leaves the plot at the right edge.
   function absoluteErrorCDF(pairs, total = pairs.length, preferLog, bandSource = pairs, shown = pairs, clip = false) {
     const axis = cdfAxis(pairs, preferLog);
     const {sorted, log, left} = axis;
-    const cap = clip ? cdfCore(pairs, total, preferLog) : null;
+    const cap = clip ? cdfTrim(pairs, total, preferLog) : null;
     const right = cap === null ? axis.right : log ? cap * 10 ** 0.04 : cap * 1.04;
     const bands = timeBands(pairs, bandSource);
     const chart = summaryAxes(
