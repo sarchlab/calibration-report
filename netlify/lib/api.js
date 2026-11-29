@@ -538,8 +538,9 @@ async function singlePoint(pool, key, query, plot, x) {
 // or running, else running if any is running, else completed if every one
 // has a value and no state, else queued. Points of benchmarks without a
 // simulator_output series are not counted. When the stored progress
-// declares the run's total `points`, points not yet written count as queued
-// and `total` is the larger of the declared and counted totals. Every
+// declares `points`, the expected number of these counted points, those not
+// yet written count as queued and `total` is the larger of the declared and
+// counted totals. Every
 // scope's summary carries the whole run's progress, so the progress card
 // does not change with tabs.
 async function runPointProgress(client, run, groups) {

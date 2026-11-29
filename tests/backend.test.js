@@ -828,6 +828,17 @@ describe.skipIf(!dsn)('hosted backend', () => {
       await open('declared-fewer', report, benchmarks, {total: 1, completed: 0, running: 0, points: 2});
       await put('declared-fewer', points);
       expect(await progressOf('declared-fewer')).toEqual({total: 3, completed: 1, running: 1, failed: 1, queued: 0});
+      // A hardware-only benchmark's points are neither declared nor counted.
+      const mixed = {
+        ...benchmarks,
+        hw: {scaling_param: 'n', params: {n: {unit: ''}}, values: {hw: {name: 'HW', unit: 'ns', role: 'hardware_measurement'}}},
+      };
+      await open('declared-mixed', report, mixed, {total: 1, completed: 0, running: 0, points: 3});
+      await put('declared-mixed', [
+        ...points,
+        ...[4, 5].map((x) => ({group: 'a', benchmark: 'hw', x, non_scaling_params: {}, values: {hw: x}})),
+      ]);
+      expect(await progressOf('declared-mixed')).toEqual({total: 3, completed: 1, running: 1, failed: 1, queued: 0});
     });
 
     it('rejects an unknown group scope before counting point progress', async () => {

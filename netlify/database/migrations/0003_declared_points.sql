@@ -1,5 +1,6 @@
--- A producer may declare the run's total number of points in progress.points,
--- so live point progress counts points not yet written as queued.
+-- A producer may declare in progress.points the expected number of points of
+-- benchmarks with a simulator_output series (the points live point progress
+-- counts), so points not yet written count as queued.
 CREATE OR REPLACE FUNCTION cr.check_progress(progress json) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE
