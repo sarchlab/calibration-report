@@ -1,6 +1,7 @@
 // A project's run list: each run's accuracy at a glance, from its overview
 // summary, and a chart of how accuracy changes from run to run.
 import {Anchor, Badge, Paper} from '@mantine/core';
+import {useState} from 'react';
 import {useChartTheme} from './Layout.jsx';
 import {runHref} from './ReportLinks.jsx';
 
@@ -42,54 +43,103 @@ export function runStats(summary) {
 }
 
 const stateColor = (state) => (state === 'running' ? 'teal' : state === 'failed' ? 'red' : 'gray');
+const POINT_STATES = ['completed', 'running', 'failed', 'queued'];
+const POINT_LEGEND = [
+  ['completed', 'Completed'],
+  ['running', 'Running'],
+  ['failed', 'Unsuccessful'],
+  ['queued', 'Queued'],
+];
+const percent = (part, whole) => (whole ? (100 * part) / whole : 0);
 
-// One run: its title, state and key, then its statistics (`stats` is
-// {loading}, {error}, or runStats' result, null for no comparisons).
+// A stacked bar of a run's points by state, like the run page's progress.
+function PointsBar({points}) {
+  return (
+    <div className="progress-track run-points-track" aria-hidden="true">
+      {POINT_STATES.map((state) => (
+        <span
+          key={state}
+          className={'progress-segment ' + (state === 'queued' ? 'pending' : state)}
+          style={{flexBasis: percent(points[state] ?? 0, points.total) + '%'}}
+        />
+      ))}
+    </div>
+  );
+}
+
+function Stat({name, value, wide}) {
+  return (
+    <div className={wide ? 'run-stat wide' : 'run-stat'}>
+      <dt>{name}</dt>
+      <dd>{value ?? '—'}</dd>
+    </div>
+  );
+}
+
+// One run: its title, state and key, then its statistics in three groups
+// (`stats` is {loading}, {error}, or runStats' result, null for no
+// comparisons yet).
 export function RunCard({run, stats}) {
   const started = run.progress?.started_at;
+  const points = stats?.points;
+  const ready = stats && !stats.loading && !stats.error;
   return (
     <Paper withBorder radius="md" p="md" className="run-card">
-      <div className="run-item">
-        <Anchor href={runHref(run.key)}>{run.title}</Anchor>
-        <Badge variant="light" color={stateColor(run.state)}>{run.state}</Badge>
-        <span className="muted">
-          {run.key} · updated {new Date(run.updated_at).toLocaleString()}
+      <div className="run-card-head">
+        <div className="run-item">
+          <Anchor href={runHref(run.key)} className="run-title">{run.title}</Anchor>
+          <Badge variant="light" color={stateColor(run.state)}>{run.state}</Badge>
+        </div>
+        <span className="muted run-meta">
+          {run.key} · started {started ? new Date(started).toLocaleString() : '—'} · updated{' '}
+          {new Date(run.updated_at).toLocaleString()}
         </span>
       </div>
-      <dl className="run-stats">
-        <div>
-          <dt>Started</dt>
-          <dd>{started ? new Date(started).toLocaleString() : '—'}</dd>
+      {ready && (
+        <div className="run-groups">
+          {points && (
+            <section className="run-group">
+              <h3>Points</h3>
+              <p className="run-points">
+                <strong>{points.completed.toLocaleString()}</strong>
+                <span className="muted"> / {points.total.toLocaleString()}</span>
+                <span className="run-points-share">
+                  {percent(points.completed, points.total).toFixed(points.completed === points.total ? 0 : 1)}%
+                </span>
+              </p>
+              <PointsBar points={points} />
+              <p className="run-points-legend">
+                {POINT_LEGEND.filter(([state]) => points[state] > 0).map(([state, name]) => (
+                  <span key={state} title={state === 'failed' ? 'Unsuccessful or unavailable' : undefined}>
+                    <span className={'progress-key ' + (state === 'queued' ? 'pending' : state)} />
+                    {name} {points[state].toLocaleString()}
+                  </span>
+                ))}
+              </p>
+            </section>
+          )}
+          <section className="run-group">
+            <h3>Error</h3>
+            <dl className="run-stats">
+              {stats.errors.map(([name, value]) => (
+                <Stat key={name} name={name === 'Average error' ? 'Average' : name} value={value} />
+              ))}
+            </dl>
+          </section>
+          <section className="run-group">
+            <h3>Ranking</h3>
+            <dl className="run-stats">
+              {stats.units.flatMap(({unit, spearman, pairwise}) => {
+                const suffix = stats.units.length > 1 ? ' · ' + unit : '';
+                return [
+                  <Stat key={unit + 's'} name={'Spearman’s ρ' + suffix} value={spearman} />,
+                  <Stat key={unit + 'p'} name={'Pairwise' + suffix} value={pairwise} />,
+                ];
+              })}
+            </dl>
+          </section>
         </div>
-        {stats?.points && (
-          <div>
-            <dt>Completed points</dt>
-            <dd>
-              {stats.points.completed.toLocaleString()}
-              <span className="muted"> / {stats.points.total.toLocaleString()}</span>
-            </dd>
-          </div>
-        )}
-        {stats?.errors?.map(([name, value]) => (
-          <div key={name}>
-            <dt>{name}</dt>
-            <dd>{value ?? '—'}</dd>
-          </div>
-        ))}
-        {stats?.units?.flatMap(({unit, spearman, pairwise}) => {
-          const suffix = stats.units.length > 1 ? ' (' + unit + ')' : '';
-          return [
-            <div key={unit + 's'}>
-              <dt>Spearman’s ρ{suffix}</dt>
-              <dd>{spearman ?? '—'}</dd>
-            </div>,
-            <div key={unit + 'p'}>
-              <dt>Pairwise accuracy{suffix}</dt>
-              <dd>{pairwise ?? '—'}</dd>
-            </div>,
-          ];
-        })}
-      </dl>
+      )}
       {stats?.loading && <p className="muted run-stats-note">Loading statistics…</p>}
       {stats?.error && <p className="muted run-stats-note">Statistics unavailable: {stats.error}</p>}
       {stats === null && <p className="muted run-stats-note">No comparisons yet.</p>}
@@ -109,45 +159,9 @@ export function shortLabels(keys) {
 
 const ERROR_SERIES = ['P50', 'P90', 'P98', 'Average'];
 const RANKING_SERIES = ['Spearman', 'Pairwise'];
-
-// Accuracy across runs, oldest first: errors (%) on the left, ranking
-// quality (Spearman's ρ and pairwise accuracy, both as 0–1) on the right.
-// `runs` are {key, title, started, numbers}.
-export function RunTrend({runs}) {
-  const {theme} = useChartTheme();
-  if (runs.length < 2) return null;
-  const labels = shortLabels(runs.map((run) => run.key));
-  const colors = theme.palette;
-  const panels = [
-    {
-      title: 'Error (%)',
-      series: ERROR_SERIES,
-      value: (run, name) => run.numbers[name],
-      format: (n) => n.toFixed(0) + '%',
-    },
-    {
-      title: 'Ranking',
-      series: RANKING_SERIES,
-      // Pairwise accuracy is a percentage: plot it as a share like ρ.
-      value: (run, name) =>
-        name === 'Pairwise' && run.numbers.Pairwise !== null
-          ? run.numbers.Pairwise / 100
-          : run.numbers[name],
-      format: (n) => n.toFixed(2),
-      fixed: [0, 1],
-    },
-  ];
-  return (
-    <Paper withBorder radius="md" p="md" className="run-trend" component="figure">
-      <figcaption>Accuracy across runs</figcaption>
-      <div className="run-trend-panels">
-        {panels.map((panel) => (
-          <TrendPanel key={panel.title} panel={panel} runs={runs} labels={labels} colors={colors} theme={theme} />
-        ))}
-      </div>
-    </Paper>
-  );
-}
+const POINT_KEYS = {Completed: 'completed', Running: 'running', Unsuccessful: 'failed', Queued: 'queued'};
+const compact = (n) =>
+  n >= 1e6 ? +(n / 1e6).toPrecision(3) + 'M' : n >= 1e3 ? +(n / 1e3).toPrecision(3) + 'k' : String(Math.round(n));
 
 // A round tick step at least `raw`: 1, 2, 2.5 or 5 times a power of ten.
 export function niceStep(raw) {
@@ -156,82 +170,245 @@ export function niceStep(raw) {
   return [1, 2, 2.5, 5, 10].find((m) => m * power >= raw * (1 - 1e-9)) * power;
 }
 
-function TrendPanel({panel, runs, labels, colors, theme}) {
-  const width = 420,
-    height = 190,
-    left = 44,
-    right = 12,
-    top = 26,
-    bottom = 34;
-  const values = runs.flatMap((run) =>
-    panel.series.map((name) => panel.value(run, name)).filter((n) => n !== null),
-  );
-  if (!values.length) return null;
-  const step = panel.fixed ? (panel.fixed[1] - panel.fixed[0]) / 4 : niceStep(Math.max(...values) / 4);
-  const [low, high] = panel.fixed ?? [0, step * Math.max(1, Math.ceil(Math.max(...values) / step))];
-  // Inset the first and last run so their labels fit.
-  const inset = 36;
-  const x = (i) => left + inset + ((width - left - right - 2 * inset) * i) / (runs.length - 1);
-  const y = (n) => top + (height - top - bottom) * (1 - (n - low) / (high - low));
-  const ticks = Array.from({length: Math.round((high - low) / step) + 1}, (_, i) => low + step * i);
+// Accuracy and progress across runs, oldest first: errors (%), ranking
+// quality (Spearman's ρ and pairwise accuracy, both as 0–1), and completed
+// points. Hovering a run shows its values in every panel. `runs` are
+// {key, title, started, numbers, points}.
+export function RunTrend({runs}) {
+  const {theme} = useChartTheme();
+  const [hover, setHover] = useState(null);
+  if (runs.length < 2) return null;
+  const labels = shortLabels(runs.map((run) => run.key));
+  const colors = theme.palette;
+  const panels = [
+    {
+      title: 'Error',
+      kind: 'line',
+      series: ERROR_SERIES.map((name, i) => ({name, color: colors[i]})),
+      value: (run, name) => run.numbers[name],
+      format: (n) => +n.toPrecision(3) + '%',
+      tick: (n) => n + '%',
+    },
+    {
+      title: 'Ranking',
+      kind: 'line',
+      series: RANKING_SERIES.map((name, i) => ({name, color: colors[i]})),
+      // Pairwise accuracy is a percentage: plot it as a share like ρ.
+      value: (run, name) =>
+        name === 'Pairwise' && run.numbers.Pairwise !== null
+          ? run.numbers.Pairwise / 100
+          : run.numbers[name],
+      format: (n, name) => (name === 'Pairwise' ? (100 * n).toFixed(2) + '%' : n.toFixed(3)),
+      tick: (n) => n.toFixed(2),
+      fixed: [0, 1],
+    },
+    {
+      title: 'Completed points',
+      kind: 'bar',
+      series: [
+        {name: 'Completed', key: 'completed', color: 'var(--completed)'},
+        {name: 'Running', key: 'running', color: 'var(--running)'},
+        {name: 'Unsuccessful', key: 'failed', color: 'var(--failed)'},
+        {name: 'Queued', key: 'queued', color: 'var(--pending)'},
+      ],
+      // Bars stack the states up to the run's total.
+      value: (run, name) => run.points?.[POINT_KEYS[name]] ?? null,
+      total: (run) => run.points?.total ?? null,
+      format: (n) => n.toLocaleString(),
+      tick: compact,
+    },
+  ];
   return (
-    <svg
-      viewBox={`0 0 ${width} ${height}`}
-      className="run-trend-panel"
-      role="img"
-      aria-label={
-        panel.title +
-        ' by run: ' +
-        runs
-          .map((run, i) => labels[i] + ' ' + panel.series.map((name) => {
-            const n = panel.value(run, name);
-            return name + ' ' + (n === null ? '—' : panel.format(n));
-          }).join(', '))
-          .join('; ')
-      }
-    >
-      <text x={left} y={12} className="run-trend-title" fill={theme.label}>{panel.title}</text>
-      {panel.series.map((name, s) => (
-        <g key={name} transform={`translate(${left + 110 + s * 70}, 8)`}>
-          <line x1={0} x2={12} y1={0} y2={0} stroke={colors[s % colors.length]} strokeWidth={2} />
-          <text x={16} y={3.5} className="run-trend-legend" fill={theme.label}>{name}</text>
-        </g>
-      ))}
-      {ticks.map((tick) => (
-        <g key={tick}>
-          <line x1={left} x2={width - right} y1={y(tick)} y2={y(tick)} stroke={theme.grid} />
-          <text x={left - 6} y={y(tick) + 3.5} textAnchor="end" className="run-trend-tick" fill={theme.label}>
-            {panel.format(tick)}
-          </text>
-        </g>
-      ))}
-      {runs.map((run, i) => (
-        <text key={run.key} x={x(i)} y={height - 14} textAnchor="middle" className="run-trend-tick" fill={theme.label}>
-          <title>{run.title}</title>
-          {labels[i].length > 14 ? labels[i].slice(0, 13) + '…' : labels[i]}
-        </text>
-      ))}
-      {panel.series.map((name, s) => {
-        const color = colors[s % colors.length];
-        const points = runs
-          .map((run, i) => [i, panel.value(run, name)])
-          .filter(([, n]) => n !== null);
-        return (
-          <g key={name}>
-            <polyline
-              points={points.map(([i, n]) => x(i) + ',' + y(n)).join(' ')}
-              fill="none"
-              stroke={color}
-              strokeWidth={2}
+    <Paper withBorder radius="md" p="md" className="run-trend" component="figure">
+      <figcaption>
+        Across runs <span className="muted">· oldest first · hover a run for its values</span>
+      </figcaption>
+      <div className="run-trend-panels" onMouseLeave={() => setHover(null)}>
+        {panels.map((panel) => (
+          <TrendPanel
+            key={panel.title}
+            panel={panel}
+            runs={runs}
+            labels={labels}
+            theme={theme}
+            hover={hover}
+            setHover={setHover}
+          />
+        ))}
+      </div>
+    </Paper>
+  );
+}
+
+const W = 400,
+  H = 190,
+  LEFT = 42,
+  RIGHT = 10,
+  TOP = 10,
+  BOTTOM = 26;
+
+function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
+  // Every panel marks the hovered run; only the panel under the pointer
+  // shows its tooltip.
+  const hover = hovered?.run ?? null;
+  const tooltip = hovered?.panel === panel.title;
+  const values = panel.total
+    ? runs.map(panel.total).filter((n) => n !== null)
+    : runs.flatMap((run) =>
+        panel.series.map(({name}) => panel.value(run, name)).filter((n) => n !== null),
+      );
+  const max = values.length ? Math.max(...values) : 0;
+  const step = panel.fixed ? (panel.fixed[1] - panel.fixed[0]) / 4 : niceStep(max / 4);
+  const [low, high] = panel.fixed ?? [0, step * Math.max(1, Math.ceil(max / step))];
+  const band = (W - LEFT - RIGHT) / runs.length;
+  const x = (i) => LEFT + band * (i + 0.5);
+  const y = (n) => TOP + (H - TOP - BOTTOM) * (1 - (n - low) / (high - low));
+  const ticks = Array.from({length: Math.round((high - low) / step) + 1}, (_, i) => low + step * i);
+  const barWidth = Math.min(28, band * 0.5);
+  // About 7 units per character of the 11px tick labels.
+  const maxChars = Math.max(4, Math.floor(band / 7));
+  const shown = (run, name) => {
+    const n = panel.value(run, name);
+    return n === null ? '—' : panel.format(n, name);
+  };
+  return (
+    <div className="run-trend-panel">
+      <div className="run-trend-head">
+        <span className="run-trend-title">{panel.title}</span>
+        <ul className="run-trend-legend">
+          {panel.series.map(({name, color, swatch}) => (
+            <li key={name}>
+              <span
+                className={panel.kind === 'bar' ? 'key bar' : 'key'}
+                style={{background: swatch ?? color}}
+              />
+              {name}
+            </li>
+          ))}
+        </ul>
+      </div>
+      <div className="run-trend-plot">
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          role="img"
+          aria-label={
+            panel.title +
+            ' by run: ' +
+            runs
+              .map(
+                (run, i) =>
+                  labels[i] + ' ' + panel.series.map(({name}) => name + ' ' + shown(run, name)).join(', '),
+              )
+              .join('; ')
+          }
+        >
+          {ticks.map((tick) => (
+            <g key={tick}>
+              <line x1={LEFT} x2={W - RIGHT} y1={y(tick)} y2={y(tick)} stroke={theme.grid} />
+              <text x={LEFT - 6} y={y(tick) + 3.5} textAnchor="end" className="run-trend-tick" fill={theme.label}>
+                {panel.tick(tick)}
+              </text>
+            </g>
+          ))}
+          {hover !== null && (
+            <rect
+              x={x(hover) - band / 2}
+              y={TOP}
+              width={band}
+              height={H - TOP - BOTTOM}
+              className="run-trend-hover"
             />
-            {points.map(([i, n]) => (
-              <circle key={i} cx={x(i)} cy={y(n)} r={3.2} fill={color}>
-                <title>{runs[i].title + ' · ' + name + ' ' + panel.format(n)}</title>
-              </circle>
+          )}
+          {runs.map((run, i) => (
+            <text
+              key={run.key}
+              x={x(i)}
+              y={H - 8}
+              textAnchor="middle"
+              className={'run-trend-tick' + (hover === i ? ' active' : '')}
+              fill={theme.label}
+            >
+              {labels[i].length > maxChars ? labels[i].slice(0, maxChars - 1) + '…' : labels[i]}
+            </text>
+          ))}
+          {panel.kind === 'bar'
+            ? runs.map((run, i) => {
+                if (panel.total(run) === null) return null;
+                let base = 0;
+                const segments = panel.series
+                  .map(({name, color}) => {
+                    const n = panel.value(run, name) ?? 0;
+                    const segment = {name, color, from: base, to: base + n};
+                    base += n;
+                    return segment;
+                  })
+                  .filter(({from, to}) => to > from);
+                return (
+                  <g key={run.key}>
+                    <clipPath id={'bar-' + i + '-' + panel.title.length}>
+                      <rect x={x(i) - barWidth / 2} y={y(base)} width={barWidth} height={Math.max(0, y(0) - y(base))} rx={4} />
+                    </clipPath>
+                    <g clipPath={`url(#bar-${i}-${panel.title.length})`}>
+                      {segments.map(({name, color, from, to}) => (
+                        <rect key={name} x={x(i) - barWidth / 2} y={y(to)} width={barWidth} height={y(from) - y(to)} fill={color} />
+                      ))}
+                    </g>
+                  </g>
+                );
+              })
+            : panel.series.map(({name, color}) => {
+                const points = runs.map((run, i) => [i, panel.value(run, name)]).filter(([, n]) => n !== null);
+                return (
+                  <g key={name}>
+                    <polyline
+                      points={points.map(([i, n]) => x(i) + ',' + y(n)).join(' ')}
+                      fill="none"
+                      stroke={color}
+                      strokeWidth={2}
+                      strokeLinejoin="round"
+                    />
+                    {points.map(([i, n]) => (
+                      <circle key={i} cx={x(i)} cy={y(n)} r={hover === i ? 5 : 4} fill={color} stroke="var(--surface)" strokeWidth={2} />
+                    ))}
+                  </g>
+                );
+              })}
+          {runs.map((run, i) => (
+            <rect
+              key={run.key}
+              x={x(i) - band / 2}
+              y={0}
+              width={band}
+              height={H}
+              fill="transparent"
+              onMouseEnter={() => setHover({run: i, panel: panel.title})}
+            />
+          ))}
+        </svg>
+        {hover !== null && tooltip && (
+          <div
+            className={'run-trend-tooltip' + (x(hover) > W * 0.55 ? ' left' : '')}
+            style={{left: (100 * x(hover)) / W + '%'}}
+            role="status"
+          >
+            <strong>{runs[hover].title}</strong>
+            {panel.total && panel.total(runs[hover]) !== null && (
+              <span>
+                Total<b>{panel.total(runs[hover]).toLocaleString()}</b>
+              </span>
+            )}
+            {panel.series
+              .filter(({name}) => panel.kind !== 'bar' || panel.value(runs[hover], name))
+              .map(({name, color, swatch}) => (
+              <span key={name}>
+                <span className={panel.kind === 'bar' ? 'key bar' : 'key'} style={{background: swatch ?? color}} />
+                {name}
+                <b>{shown(runs[hover], name)}</b>
+              </span>
             ))}
-          </g>
-        );
-      })}
-    </svg>
+          </div>
+        )}
+      </div>
+    </div>
   );
 }

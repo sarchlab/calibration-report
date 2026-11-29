@@ -154,6 +154,7 @@ export function RunList({projectKey}) {
           title: run.title,
           started: run.progress?.started_at ?? null,
           numbers: stats.get(run.key)?.numbers,
+          points: stats.get(run.key)?.points ?? null,
         }))
         .filter((run) => run.numbers)
         .reverse()
