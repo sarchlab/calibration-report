@@ -263,14 +263,19 @@ a { color: var(--link); text-underline-offset: 3px; }
 
 /* Desktop keeps the same content width for summaries, statistics, and details. */
 @media (min-width: 821px) and (hover: hover) and (pointer: fine) {
-  body { padding-right: calc(var(--point-panel-width) + 32px); }
+  /* The site header spans the full width (see below), so the fixed side
+     panels start under it. The full-screen chart overlay covers the header,
+     so there a pinned panel keeps the page edge offset. */
+  body { --site-header-height: 53px; padding-right: calc(var(--point-panel-width) + 32px); }
+  .point-detail-pinned { top: calc(var(--site-header-height) + 16px); max-height: calc(100vh - var(--site-header-height) - 32px); max-height: calc(100dvh - var(--site-header-height) - 32px); }
+  html:has(.chart-overlay-content) .point-detail-pinned { top: 16px; max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); }
   body:not(.overview-view) #summary, body.overview-view #progress {
-    position: fixed; top: 16px; right: 16px; bottom: 16px; z-index: 3;
+    position: fixed; top: calc(var(--site-header-height) + 16px); right: 16px; bottom: 16px; z-index: 3;
     box-sizing: border-box; width: var(--point-panel-width); margin: 0;
     overflow-y: auto; overscroll-behavior-y: contain;
   }
   body:not(.overview-view) #summary .summary-charts { grid-template-columns: minmax(0, 1fr); }
-  body.overview-view #progress { bottom: auto; max-height: calc(100dvh - 32px); flex-direction: column; }
+  body.overview-view #progress { bottom: auto; max-height: calc(100dvh - var(--site-header-height) - 32px); flex-direction: column; }
   body.overview-view #progress .progress-legend { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   body.point-details-open:not(.overview-view) #summary,
   body.point-details-open.overview-view #progress { display: none; }
@@ -314,6 +319,12 @@ body.point-details-open .chart-overlay-content { box-sizing: border-box; padding
 
 .site-header { position: sticky; top: 0; z-index: 5; background: var(--surface); border-bottom: 1px solid var(--border); }
 .site-header-content { display: flex; align-items: center; justify-content: space-between; gap: 12px; max-width: 1180px; margin: auto; padding: 10px 24px; min-height: 52px; }
+/* On desktop the header also spans the side-panel column (the body's right
+   padding) and its content runs edge to edge. */
+@media (min-width: 821px) and (hover: hover) and (pointer: fine) {
+  .site-header { box-sizing: border-box; height: var(--site-header-height); margin-right: calc(-1 * (var(--point-panel-width) + 32px)); }
+  .site-header-content { box-sizing: border-box; max-width: none; height: 100%; min-height: 0; padding: 0 24px; }
+}
 .site-home { color: var(--text); font-weight: 750; letter-spacing: -.02em; text-decoration: none; }
 .site-home:hover { color: var(--link); }
 .report-breadcrumb { margin-bottom: 16px; font-size: 13px; color: var(--muted); }
