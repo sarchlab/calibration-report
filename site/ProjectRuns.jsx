@@ -27,6 +27,7 @@ export function runStats(summary) {
   return {
     count: summary.count ?? 0,
     points: summary.point_progress ?? null,
+    computedAt: summary.computed_at ?? null,
     errors: ['P50', 'P90', 'P98', 'Average error'].map((name) => [name, named.get(name)]),
     units,
     numbers: {
@@ -146,6 +147,9 @@ export function RunCard({run, stats}) {
       {stats?.loading && <p className="muted run-stats-note">Loading statistics…</p>}
       {stats?.error && <p className="muted run-stats-note">Statistics unavailable: {stats.error}</p>}
       {ready && !compared && <p className="muted run-stats-note">No comparisons yet.</p>}
+      {ready && run.state !== 'completed' && stats.computedAt && (
+        <p className="muted run-stats-note">Statistics as of {new Date(stats.computedAt).toLocaleString()}</p>
+      )}
     </Paper>
   );
 }
@@ -194,7 +198,7 @@ export function RunTrend({runs}) {
       series: ERROR_SERIES.map((name, i) => ({name, color: colors[i]})),
       value: (run, name) => run.numbers[name],
       format: (n) => +n.toPrecision(3) + '%',
-      tick: (n) => n + '%',
+      tick: (n, step) => tickLabel(n, step) + '%',
     },
     {
       title: 'Ranking',
@@ -254,6 +258,13 @@ const W = 400,
   RIGHT = 10,
   TOP = 10,
   BOTTOM = 26;
+
+// A tick value with only the decimals its step needs (no float noise).
+export function tickLabel(n, step) {
+  let decimals = 0;
+  while (decimals < 6 && Math.abs(step * 10 ** decimals - Math.round(step * 10 ** decimals)) > 1e-9) decimals++;
+  return String(+n.toFixed(decimals));
+}
 
 // The tick step for an axis from 0 to `max`: a whole number for counts.
 export const axisStep = (max, integer = false) =>
@@ -321,7 +332,7 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
             <g key={tick}>
               <line x1={LEFT} x2={W - RIGHT} y1={y(tick)} y2={y(tick)} stroke={theme.grid} />
               <text x={LEFT - 6} y={y(tick) + 3.5} textAnchor="end" className="run-trend-tick" fill={theme.label}>
-                {panel.tick(tick)}
+                {panel.tick(tick, step)}
               </text>
             </g>
           ))}
@@ -373,15 +384,24 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
               })
             : panel.series.map(({name, color}) => {
                 const points = runs.map((run, i) => [i, panel.value(run, name)]).filter(([, n]) => n !== null);
+                // A run without a value breaks the line instead of being bridged.
+                const segments = [];
+                points.forEach((point, k) => {
+                  if (k === 0 || point[0] !== points[k - 1][0] + 1) segments.push([]);
+                  segments.at(-1).push(point);
+                });
                 return (
                   <g key={name}>
-                    <polyline
-                      points={points.map(([i, n]) => x(i) + ',' + y(n)).join(' ')}
-                      fill="none"
-                      stroke={color}
-                      strokeWidth={2}
-                      strokeLinejoin="round"
-                    />
+                    {segments.map((segment) => (
+                      <polyline
+                        key={segment[0][0]}
+                        points={segment.map(([i, n]) => x(i) + ',' + y(n)).join(' ')}
+                        fill="none"
+                        stroke={color}
+                        strokeWidth={2}
+                        strokeLinejoin="round"
+                      />
+                    ))}
                     {points.map(([i, n]) => (
                       <circle key={i} cx={x(i)} cy={y(n)} r={hover === i ? 5 : 4} fill={color} stroke="var(--surface)" strokeWidth={2} />
                     ))}
@@ -402,7 +422,7 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
         </svg>
         {hover !== null && tooltip && (
           <div
-            className={'run-trend-tooltip' + (x(hover) > W * 0.55 ? ' left' : '')}
+            className={'run-trend-tooltip' + (x(hover) > W / 2 ? ' left' : '')}
             style={{left: (100 * x(hover)) / W + '%'}}
             role="status"
           >

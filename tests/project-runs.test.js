@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest';
-import {axisStep, niceStep, rankingDomain, runStats, shortLabels} from '../site/ProjectRuns.jsx';
+import {axisStep, tickLabel, niceStep, rankingDomain, runStats, shortLabels} from '../site/ProjectRuns.jsx';
 
 const summary = {
   count: 3,
@@ -15,6 +15,7 @@ const summary = {
     },
   },
   point_progress: {total: 10, completed: 7, running: 1, failed: 0, queued: 2},
+  computed_at: '2026-11-29T12:00:00Z',
 };
 
 describe('runStats', () => {
@@ -25,6 +26,7 @@ describe('runStats', () => {
     ]);
     expect(stats.units).toEqual([{unit: 'cycles', spearman: '0.8744', pairwise: '85.23%'}]);
     expect(stats.points.completed).toBe(7);
+    expect(stats.computedAt).toBe('2026-11-29T12:00:00Z');
     expect(stats.numbers).toEqual({
       P50: 32.6, P90: 95.4, P98: 186, Average: 44.22, Spearman: 0.8744, Pairwise: 85.23,
     });
@@ -83,5 +85,13 @@ describe('axisStep', () => {
     expect(axisStep(10, true)).toBe(3);
     expect(axisStep(456280, true)).toBe(200000);
     expect(axisStep(1)).toBe(0.25);
+  });
+});
+
+describe('tickLabel', () => {
+  it('drops float noise to the step\'s decimals', () => {
+    expect(tickLabel(0.15000000000000002, 0.05)).toBe('0.15');
+    expect(tickLabel(7.5, 2.5)).toBe('7.5');
+    expect(tickLabel(100, 50)).toBe('100');
   });
 });
