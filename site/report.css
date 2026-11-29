@@ -320,9 +320,10 @@ figure.run-trend { margin: 18px 0 0; }
   /* The site header spans the full width (see below), so the fixed side
      panels start under it. The full-screen chart overlay covers the header,
      so there a pinned panel keeps the page edge offset. */
-  body { --site-header-height: 53px; padding-right: calc(var(--point-panel-width) + 32px); }
-  /* Project and project-list pages have no side panel to make room for. */
-  body:has(.run-list) { padding-right: 0; }
+  /* --side-column: the space kept for the side panels, which the header
+     also spans. Project and project-list pages have no side panel. */
+  body { --site-header-height: 53px; --side-column: calc(var(--point-panel-width) + 32px); padding-right: var(--side-column); }
+  body:has(.run-list) { --side-column: 0px; }
   .point-detail-pinned { top: calc(var(--site-header-height) + 16px); max-height: calc(100vh - var(--site-header-height) - 32px); max-height: calc(100dvh - var(--site-header-height) - 32px); }
   html:has(.chart-overlay-content) .point-detail-pinned { top: 16px; max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); }
   body:not(.overview-view) #summary, body.overview-view #progress {
@@ -378,7 +379,7 @@ body.point-details-open .chart-overlay-content { box-sizing: border-box; padding
 /* On desktop the header also spans the side-panel column (the body's right
    padding) and its content runs edge to edge. */
 @media (min-width: 821px) and (hover: hover) and (pointer: fine) {
-  .site-header { box-sizing: border-box; height: var(--site-header-height); margin-right: calc(-1 * (var(--point-panel-width) + 32px)); }
+  .site-header { box-sizing: border-box; height: var(--site-header-height); margin-right: calc(-1 * var(--side-column)); }
   .site-header-content { box-sizing: border-box; max-width: none; height: 100%; min-height: 0; padding: 0 24px; }
 }
 .site-home { color: var(--text); font-weight: 750; letter-spacing: -.02em; text-decoration: none; }

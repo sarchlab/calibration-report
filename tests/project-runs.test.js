@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest';
-import {niceStep, runStats, shortLabels} from '../site/ProjectRuns.jsx';
+import {niceStep, rankingDomain, runStats, shortLabels} from '../site/ProjectRuns.jsx';
 
 const summary = {
   count: 3,
@@ -30,8 +30,11 @@ describe('runStats', () => {
     });
   });
 
-  it('is null for a run without comparisons', () => {
-    expect(runStats({...summary, count: 0})).toBeNull();
+  it('keeps the points of a run without comparisons', () => {
+    const stats = runStats({count: 0, stats: [], percentiles: [], scatter: {}, point_progress: summary.point_progress});
+    expect(stats.count).toBe(0);
+    expect(stats.points.total).toBe(10);
+    expect(stats.units).toEqual([]);
   });
 
   it('charts no ranking when several units have their own', () => {
@@ -63,5 +66,13 @@ describe('niceStep', () => {
     expect(niceStep(0.21)).toBe(0.25);
     expect(niceStep(20)).toBe(20);
     expect(niceStep(0)).toBe(1);
+  });
+});
+
+describe('rankingDomain', () => {
+  it('is 0–1 unless a value is negative', () => {
+    expect(rankingDomain([0.94, 0.915])).toEqual([0, 1]);
+    expect(rankingDomain([0, 1])).toEqual([0, 1]);
+    expect(rankingDomain([-0.2, 0.6])).toEqual([-1, 1]);
   });
 });

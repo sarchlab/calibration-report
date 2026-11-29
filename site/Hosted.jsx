@@ -153,12 +153,14 @@ export function RunList({projectKey}) {
           key: run.key,
           title: run.title,
           started: run.progress?.started_at ?? null,
+          count: stats.get(run.key)?.count ?? 0,
           numbers: stats.get(run.key)?.numbers,
           points: stats.get(run.key)?.points ?? null,
         }))
-        .filter((run) => run.numbers)
+        .filter((run) => run.count > 0)
         .reverse()
-        .sort((a, b) => (a.started ?? '').localeCompare(b.started ?? '')),
+        // Runs without a valid start time first, in creation order.
+        .sort((a, b) => (Date.parse(a.started) || 0) - (Date.parse(b.started) || 0)),
     [project, page, stats],
   );
   const title = project?.name ?? (projectKey ? 'Project' : 'Projects');

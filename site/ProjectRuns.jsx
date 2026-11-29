@@ -7,11 +7,10 @@ import {runHref} from './ReportLinks.jsx';
 
 // The statistics a run card and the trend chart show, from an overview
 // summary (docs/backend-design.md §5). Values are the summary's own
-// formatted strings; `numbers` holds them parsed for the chart. Null when
-// the run has no comparisons yet.
+// formatted strings; `numbers` holds them parsed for the chart. A run with
+// no comparisons yet has `count` 0 and only its points to show.
 export function runStats(summary) {
-  if (!summary?.count) return null;
-  const named = new Map([...summary.stats, ...summary.percentiles]);
+  const named = new Map([...(summary.stats ?? []), ...(summary.percentiles ?? [])]);
   const units = Object.entries(summary.scatter ?? {}).map(([unit, {stats}]) => {
     const ranking = new Map(stats);
     return {
@@ -26,7 +25,7 @@ export function runStats(summary) {
     return Number.isFinite(number) ? number : null;
   };
   return {
-    count: summary.count,
+    count: summary.count ?? 0,
     points: summary.point_progress ?? null,
     errors: ['P50', 'P90', 'P98', 'Average error'].map((name) => [name, named.get(name)]),
     units,
@@ -77,12 +76,12 @@ function Stat({name, value, wide}) {
 }
 
 // One run: its title, state and key, then its statistics in three groups
-// (`stats` is {loading}, {error}, or runStats' result, null for no
-// comparisons yet).
+// (`stats` is {loading}, {error}, or runStats' result).
 export function RunCard({run, stats}) {
   const started = run.progress?.started_at;
   const points = stats?.points;
   const ready = stats && !stats.loading && !stats.error;
+  const compared = ready && stats.count > 0;
   return (
     <Paper withBorder radius="md" p="md" className="run-card">
       <div className="run-card-head">
@@ -118,31 +117,35 @@ export function RunCard({run, stats}) {
               </p>
             </section>
           )}
-          <section className="run-group">
-            <h3>Error</h3>
-            <dl className="run-stats">
-              {stats.errors.map(([name, value]) => (
-                <Stat key={name} name={name === 'Average error' ? 'Average' : name} value={value} />
-              ))}
-            </dl>
-          </section>
-          <section className="run-group">
-            <h3>Ranking</h3>
-            <dl className="run-stats">
-              {stats.units.flatMap(({unit, spearman, pairwise}) => {
-                const suffix = stats.units.length > 1 ? ' · ' + unit : '';
-                return [
-                  <Stat key={unit + 's'} name={'Spearman’s ρ' + suffix} value={spearman} />,
-                  <Stat key={unit + 'p'} name={'Pairwise' + suffix} value={pairwise} />,
-                ];
-              })}
-            </dl>
-          </section>
+          {compared && (
+            <>
+              <section className="run-group">
+                <h3>Error</h3>
+                <dl className="run-stats">
+                  {stats.errors.map(([name, value]) => (
+                    <Stat key={name} name={name === 'Average error' ? 'Average' : name} value={value} />
+                  ))}
+                </dl>
+              </section>
+              <section className="run-group">
+                <h3>Ranking</h3>
+                <dl className="run-stats">
+                  {stats.units.flatMap(({unit, spearman, pairwise}) => {
+                    const suffix = stats.units.length > 1 ? ' · ' + unit : '';
+                    return [
+                      <Stat key={unit + 's'} name={'Spearman’s ρ' + suffix} value={spearman} />,
+                      <Stat key={unit + 'p'} name={'Pairwise' + suffix} value={pairwise} />,
+                    ];
+                  })}
+                </dl>
+              </section>
+            </>
+          )}
         </div>
       )}
       {stats?.loading && <p className="muted run-stats-note">Loading statistics…</p>}
       {stats?.error && <p className="muted run-stats-note">Statistics unavailable: {stats.error}</p>}
-      {stats === null && <p className="muted run-stats-note">No comparisons yet.</p>}
+      {ready && !compared && <p className="muted run-stats-note">No comparisons yet.</p>}
     </Paper>
   );
 }
@@ -162,6 +165,10 @@ const RANKING_SERIES = ['Spearman', 'Pairwise'];
 const POINT_KEYS = {Completed: 'completed', Running: 'running', Unsuccessful: 'failed', Queued: 'queued'};
 const compact = (n) =>
   n >= 1e6 ? +(n / 1e6).toPrecision(3) + 'M' : n >= 1e3 ? +(n / 1e3).toPrecision(3) + 'k' : String(Math.round(n));
+
+// The ranking axis: ρ and the pairwise share on 0–1, widened to −1–1 when
+// a ρ is negative.
+export const rankingDomain = (values) => (values.every((n) => n >= 0) ? [0, 1] : [-1, 1]);
 
 // A round tick step at least `raw`: 1, 2, 2.5 or 5 times a power of ten.
 export function niceStep(raw) {
@@ -200,7 +207,7 @@ export function RunTrend({runs}) {
           : run.numbers[name],
       format: (n, name) => (name === 'Pairwise' ? (100 * n).toFixed(2) + '%' : n.toFixed(3)),
       tick: (n) => n.toFixed(2),
-      fixed: [0, 1],
+      domain: rankingDomain,
     },
     {
       title: 'Completed points',
@@ -260,8 +267,9 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
         panel.series.map(({name}) => panel.value(run, name)).filter((n) => n !== null),
       );
   const max = values.length ? Math.max(...values) : 0;
-  const step = panel.fixed ? (panel.fixed[1] - panel.fixed[0]) / 4 : niceStep(max / 4);
-  const [low, high] = panel.fixed ?? [0, step * Math.max(1, Math.ceil(max / step))];
+  const fixed = panel.domain?.(values);
+  const step = fixed ? 0.25 : niceStep(max / 4);
+  const [low, high] = fixed ?? [0, step * Math.max(1, Math.ceil(max / step))];
   const band = (W - LEFT - RIGHT) / runs.length;
   const x = (i) => LEFT + band * (i + 0.5);
   const y = (n) => TOP + (H - TOP - BOTTOM) * (1 - (n - low) / (high - low));
