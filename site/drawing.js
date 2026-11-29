@@ -327,7 +327,8 @@ export function rankQuantile(sorted, value, q, total = sorted.length) {
   const target = q * total;
   const i = sorted.findIndex((pair, j) => rankAt(sorted, j) >= target);
   if (i < 0) return value(sorted.at(-1));
-  if (i === 0) return value(sorted[0]);
+  // A known rank gives its own value: interpolation could round it off.
+  if (i === 0 || rankAt(sorted, i) === target) return value(sorted[i]);
   const [r0, r1] = [rankAt(sorted, i - 1), rankAt(sorted, i)];
   const [v0, v1] = [value(sorted[i - 1]), value(sorted[i])];
   return v0 + ((target - r0) / (r1 - r0)) * (v1 - v0);
@@ -953,7 +954,8 @@ export function drawChart(
       ctx.lineTo(px, y(fraction));
       fraction = (ranked[i].rank ?? i + 1) / total;
       ctx.lineTo(px, y(fraction));
-      if (!inside(chart.frame, px, y(fraction))) continue;
+      // Cases beyond a cutting edge are hidden, so not selectable either.
+      if (!inside(chart.frame, px, y(fraction)) || (cut && error > cap)) continue;
       chart.points.push({
         x: px,
         y: y(fraction),
@@ -991,6 +993,9 @@ export function drawChart(
     ctx.fillStyle = chartTheme.label;
     ctx.fillText(text, px, py);
     ctx.restore();
+    // The note is part of the chart's accessible label too.
+    const described = canvas.getAttribute('aria-label').replace(/\.?$/, '. ');
+    canvas.setAttribute('aria-label', described + text + '.');
   }
 
   function drawScatterErrorBands({ctx, axes, x, y}) {

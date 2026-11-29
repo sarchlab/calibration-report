@@ -179,3 +179,16 @@ test('nothing beyond a trimmed edge is painted', () => {
   const full = draw({kind: 'cdf', pairs: pairsOf([0, 0, 101]), log: false, clip: false});
   expect(full.result.axes.x.domain[1]).toBeGreaterThan(101);
 });
+
+test('an exact percentile rank gives its own value, even after a large gap', () => {
+  const edge = 130.29999999999998;
+  const pairs = pairsOf([...Array(197).fill(-900), edge, 800, 900]);
+  expect(scurveTrim(pairs)[1]).toBe(edge);
+  expect(notes({kind: 'ranked', pairs})).toContain('1% above · max +900%');
+});
+
+test('cases beyond a cutting CDF edge are not selectable', () => {
+  const {result} = draw({kind: 'cdf', pairs: pairsOf([0, 0, 100.00000001]), log: false});
+  expect(result.axes.x.domain[1]).toBe(100);
+  expect(result.hitPoints).toHaveLength(2);
+});
