@@ -1,7 +1,7 @@
 import {ActionIcon, Button, Modal, Paper, VisuallyHidden} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {cdfAxis, drawChart, scatterErrorBands, scatterBandOpacity, zoomAxes} from './drawing.js';
+import {cdfAxis, drawChart, scatterErrorBands, scatterBandOpacity, summaryClip, zoomAxes} from './drawing.js';
 import {panView, pinchView, wheelFactor, zoomView} from './zoom.js';
 import {visibleCDF, visibleRanked, visibleScatter} from './resample.js';
 import {
@@ -16,6 +16,7 @@ import {
   launchGroupRows,
   parameterLabel,
   parseLaunch,
+  preferErrorLog,
   preferLogScale,
   rankingStats,
   relabelPairs,
@@ -194,7 +195,7 @@ function sameRow(a, b) {
     JSON.stringify(a.point.non_scaling_params) === JSON.stringify(b.point.non_scaling_params)
   );
 }
-const scaleKey = (spec) => JSON.stringify([spec.scales, spec.log, spec.factor]);
+const scaleKey = (spec) => JSON.stringify([spec.scales, spec.log, spec.factor, spec.clip]);
 const fullStatus = {
   loading: 'Loading full data…',
   failed: 'Full data unavailable; showing the sample',
@@ -1191,7 +1192,7 @@ export function Summary({
         kind: 'cdf',
         pairs,
         bands: pairs,
-        log: preferLogScale(pairs.map((pair) => Math.abs(pair.signedError))),
+        log: preferErrorLog(pairs.map((pair) => Math.abs(pair.signedError))),
       },
       scatter: Array.from(
         Map.groupBy(pairs, (pair) => pair.unit),
@@ -1203,14 +1204,40 @@ export function Summary({
   // The S-curve's log-factor Y axis, remembered per scope like scatter scales.
   const factorKey = JSON.stringify(['scurve-factor', scope]);
   const factor = preferences.get(factorKey) ?? false;
-  const rankedSpec = useMemo(() => ({...ranked, factor}), [ranked, factor]);
+  // Both charts clip their default axis to the bulk of the cases (pinning
+  // outliers to the edge) unless "Full range" is on, per scope.
+  const fullRangeKey = JSON.stringify(['summary-full-range', scope]);
+  const fullRange = preferences.get(fullRangeKey) ?? false;
+  const rankedSpec = useMemo(
+    () => ({...ranked, factor, clip: !fullRange}),
+    [ranked, factor, fullRange],
+  );
   // The CDF's log X axis: the automatic choice unless toggled, per scope.
   const cdfKey = JSON.stringify(['cdf-log', scope]);
   const cdfLog =
     preferences.get(cdfKey) ??
     cdf.log ??
-    preferLogScale(cdf.pairs.map((pair) => Math.abs(pair.signedError)));
-  const cdfSpec = useMemo(() => ({...cdf, log: cdfLog}), [cdf, cdfLog]);
+    preferErrorLog(cdf.pairs.map((pair) => Math.abs(pair.signedError)));
+  const cdfSpec = useMemo(
+    () => ({...cdf, log: cdfLog, clip: !fullRange}),
+    [cdf, cdfLog, fullRange],
+  );
+  const rankedClips = summaryClip({...rankedSpec, clip: true});
+  const cdfClips = summaryClip({...cdfSpec, clip: true});
+  const fullRangeButton = (
+    <Button
+      size="compact-xs"
+      variant={fullRange ? 'filled' : 'default'}
+      aria-pressed={fullRange}
+      title="Stretch the axis to the most extreme errors instead of pinning them to the edge"
+      onClick={() => {
+        close();
+        setPreference(fullRangeKey, !fullRange);
+      }}
+    >
+      Full range
+    </Button>
+  );
   const rankedFull = useFullData(loadPairs, summary?.revision, rankedSpec, rankedShown);
   const cdfFull = useFullData(loadPairs, summary?.revision, cdfSpec, cdfShown);
   const {close} = usePoints();
@@ -1248,6 +1275,8 @@ export function Summary({
             legend={legend}
             fullData={rankedFull}
             controls={
+              <>
+              {rankedClips && fullRangeButton}
               <Button
                 size="compact-xs"
                 variant={factor ? 'filled' : 'default'}
@@ -1260,6 +1289,7 @@ export function Summary({
               >
                 Y log factor
               </Button>
+              </>
             }
           />
           <SampleNote shown={ranked.pairs.length} count={count} />
@@ -1286,6 +1316,8 @@ export function Summary({
             title="Absolute error distribution (CDF)"
             fullData={cdfFull}
             controls={
+              <>
+              {cdfClips && fullRangeButton}
               <Button
                 size="compact-xs"
                 variant={cdfLog ? 'filled' : 'default'}
@@ -1297,6 +1329,7 @@ export function Summary({
               >
                 X log
               </Button>
+              </>
             }
           />
           <SampleNote shown={cdf.pairs.length} count={count} />

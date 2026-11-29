@@ -213,6 +213,12 @@ export function preferLogScale(values) {
   return log + 1e-12 < linear;
 }
 
+// A CDF's log error axis is chosen by the nonzero errors: exact matches sit
+// at the axis's left edge (cdfAxis in site/drawing.js) and need no room.
+export function preferErrorLog(errors) {
+  return preferLogScale(errors.filter((error) => error > 0));
+}
+
 // `order` lists parameter names in display order; names the point lacks are
 // skipped.
 export function parameterLabel(params, metadata, order = Object.keys(params)) {
@@ -456,9 +462,10 @@ export function valueBounds(values) {
 // and of summary cache keys.
 export const API_VERSION = 'v1';
 // Version of the summary response within API_VERSION, bumped when only the
-// summary changes (2: point_progress); part of the summary URL (`format=`)
+// summary changes (2: point_progress; 3: the CDF's log choice ignores exact
+// matches); part of the summary URL (`format=`)
 // and of its cache key, so cached old-format summaries are never served.
-export const SUMMARY_FORMAT = 2;
+export const SUMMARY_FORMAT = 3;
 // Version of the plots response within API_VERSION (2: pages charts, plots
 // carry `chart`; 3: launch-ordinal charts split plots by x and the response
 // says `launch_ordinal`); the viewer sends it as `format=` on every plots
@@ -695,7 +702,7 @@ export function buildSummary(input) {
     relabeled,
     stats: errorStats(pairs),
     percentiles: errorPercentiles(pairs),
-    cdfLog: preferLogScale(pairs.map((pair) => Math.abs(pair.signedError))),
+    cdfLog: preferErrorLog(pairs.map((pair) => Math.abs(pair.signedError))),
   };
   const assemble = (current) => {
     const sampled = sampleSummary(pairs, units, current);
