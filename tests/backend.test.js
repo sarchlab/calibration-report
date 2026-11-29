@@ -42,6 +42,10 @@ const projectMigration = readFileSync(
   new URL('../netlify/database/migrations/0002_projects.sql', import.meta.url),
   'utf8',
 );
+const pointsMigration = readFileSync(
+  new URL('../netlify/database/migrations/0003_declared_points.sql', import.meta.url),
+  'utf8',
+);
 const example = JSON.parse(
   readFileSync(new URL('../examples/data.json', import.meta.url), 'utf8'),
 );
@@ -193,6 +197,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
     await sql(migration);
     await open('mgpusim.pre-migration');
     await sql(projectMigration);
+    await sql(pointsMigration);
   });
   afterAll(() => pool?.end());
 
@@ -351,6 +356,20 @@ describe.skipIf(!dsn)('hosted backend', () => {
       ].entries())
         await expect(openRaw('fractional-' + i, progress)).rejects.toThrow(/non-negative integer/);
       expect((await sql("SELECT count(*)::int AS n FROM cr.runs WHERE key LIKE 'fractional-%'")).rows[0].n).toBe(0);
+    });
+
+    it('accepts a declared point total and rejects an invalid one', async () => {
+      const {report, benchmarks} = example;
+      const progress = (points) => ({total: 2, completed: 0, running: 0, points});
+      await open('declared', report, benchmarks, progress(5));
+      expect((await runOf('declared')).progress.points).toBe(5);
+      for (const [i, points] of [-1, 1.5, '3', null].entries())
+        await expect(open('declared-bad-' + i, report, benchmarks, progress(points))).rejects.toThrow(
+          /progress\.points must be a non-negative integer/,
+        );
+      await expect(call('finish_run', 'declared', 'failed', progress(-1))).rejects.toThrow(/non-negative integer/);
+      await call('finish_run', 'declared', 'failed', progress(7));
+      expect((await runOf('declared')).progress.points).toBe(7);
     });
 
     it('caps the stored series of a benchmark after appends', async () => {
@@ -775,6 +794,51 @@ describe.skipIf(!dsn)('hosted backend', () => {
       }
       // The stored progress is unchanged.
       expect(manifest.progress).toEqual({total: 99, completed: 0, running: 0});
+    });
+
+    it('counts declared points not yet written as queued', async () => {
+      const benchmarks = {
+        b: {
+          scaling_param: 'n',
+          params: {n: {unit: ''}},
+          values: {sim: {name: 'Sim', unit: 'ns', role: 'simulator_output'}},
+        },
+      };
+      const report = {title: 'Declared', description: '', live: true, groups: {a: {name: 'A'}}};
+      const pt = (x, values, statuses) => ({
+        group: 'a', benchmark: 'b', x, non_scaling_params: {}, values,
+        ...(statuses ? {statuses} : {}),
+      });
+      const points = [
+        pt(1, {sim: 1}), // completed
+        pt(2, {sim: null}, {sim: {state: 'running'}}), // running
+        pt(3, {sim: null}, {sim: {state: 'failed'}}), // failed
+      ];
+      const progressOf = async (key) => {
+        const api = async (path) =>
+          (await handleApi(new Request('http://localhost/api/v1/runs' + path), {pool, store: memoryStore()})).json();
+        const {id} = await api('/' + key);
+        return (await api(`/${key}/summary?rid=${id}&scope=overview`)).point_progress;
+      };
+      // More declared than written: the shortfall is queued.
+      await open('declared-more', report, benchmarks, {total: 1, completed: 0, running: 0, points: 10});
+      await put('declared-more', points);
+      expect(await progressOf('declared-more')).toEqual({total: 10, completed: 1, running: 1, failed: 1, queued: 7});
+      // Fewer declared than written: the counted total stands.
+      await open('declared-fewer', report, benchmarks, {total: 1, completed: 0, running: 0, points: 2});
+      await put('declared-fewer', points);
+      expect(await progressOf('declared-fewer')).toEqual({total: 3, completed: 1, running: 1, failed: 1, queued: 0});
+      // A hardware-only benchmark's points are neither declared nor counted.
+      const mixed = {
+        ...benchmarks,
+        hw: {scaling_param: 'n', params: {n: {unit: ''}}, values: {hw: {name: 'HW', unit: 'ns', role: 'hardware_measurement'}}},
+      };
+      await open('declared-mixed', report, mixed, {total: 1, completed: 0, running: 0, points: 3});
+      await put('declared-mixed', [
+        ...points,
+        ...[4, 5].map((x) => ({group: 'a', benchmark: 'hw', x, non_scaling_params: {}, values: {hw: x}})),
+      ]);
+      expect(await progressOf('declared-mixed')).toEqual({total: 3, completed: 1, running: 1, failed: 1, queued: 0});
     });
 
     it('rejects an unknown group scope before counting point progress', async () => {

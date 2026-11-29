@@ -537,9 +537,13 @@ async function singlePoint(pool, key, query, plot, x) {
 // observation counts as queued): failed if any has a state other than queued
 // or running, else running if any is running, else completed if every one
 // has a value and no state, else queued. Points of benchmarks without a
-// simulator_output series are not counted. Every scope's summary carries
-// the whole run's progress, so the progress card does not change with tabs.
-async function runPointProgress(client, groups) {
+// simulator_output series are not counted. When the stored progress
+// declares `points`, the expected number of these counted points, those not
+// yet written count as queued and `total` is the larger of the declared and
+// counted totals. Every
+// scope's summary carries the whole run's progress, so the progress card
+// does not change with tabs.
+async function runPointProgress(client, run, groups) {
   const progress = {total: 0, completed: 0, running: 0, failed: 0, queued: 0};
   for (const {status, n} of await rows(
     client,
@@ -559,6 +563,15 @@ async function runPointProgress(client, groups) {
   )) {
     progress[status] = n;
     progress.total += n;
+  }
+  const [{points}] = await rows(
+    client,
+    "SELECT progress -> 'points' AS points FROM cr.runs WHERE id = $1",
+    [run.id],
+  );
+  if (Number.isSafeInteger(points) && points > progress.total) {
+    progress.queued += points - progress.total;
+    progress.total = points;
   }
   return progress;
 }
@@ -658,7 +671,7 @@ async function computeSummary(pool, key, rid, requested, scope, envelope) {
       const run = await currentRun(client, key, rid);
       const scoped = await readScope(client, run, requested, scope);
       if (!scoped) return null;
-      const pointProgress = await runPointProgress(client, scoped.all);
+      const pointProgress = await runPointProgress(client, run, scoped.all);
       const sample = buildSummary(scoped.input);
       const plotParams = new Map();
       for (let limits = {...summaryLimits}; ; limits = halve(limits)) {

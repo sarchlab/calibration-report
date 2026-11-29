@@ -32,7 +32,8 @@
         "completed": {"type": "integer", "minimum": 0},
         "running": {"type": "integer", "minimum": 0},
         "queued": {"type": "integer", "minimum": 0},
-        "unsuccessful": {"type": "integer", "minimum": 0}
+        "unsuccessful": {"type": "integer", "minimum": 0},
+        "points": {"type": "integer", "minimum": 0}
       }
     },
     "benchmarks": {
