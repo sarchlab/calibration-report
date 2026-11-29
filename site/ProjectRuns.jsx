@@ -1,7 +1,7 @@
 // A project's run list: each run's accuracy at a glance, from its overview
 // summary, and a chart of how accuracy changes from run to run.
 import {Anchor, Badge, Paper} from '@mantine/core';
-import {useState} from 'react';
+import {useId, useState} from 'react';
 import {useChartTheme} from './Layout.jsx';
 import {runHref} from './ReportLinks.jsx';
 
@@ -252,6 +252,8 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
   // shows its tooltip.
   const hover = hovered?.run ?? null;
   const tooltip = hovered?.panel === panel.title;
+  // useId's punctuation is not valid in a url(#…) reference.
+  const clipId = 'bar' + useId().replace(/[^\w-]/g, '') + '-';
   const values = panel.total
     ? runs.map(panel.total).filter((n) => n !== null)
     : runs.flatMap((run) =>
@@ -345,10 +347,10 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
                   .filter(({from, to}) => to > from);
                 return (
                   <g key={run.key}>
-                    <clipPath id={'bar-' + i + '-' + panel.title.length}>
+                    <clipPath id={clipId + i}>
                       <rect x={x(i) - barWidth / 2} y={y(base)} width={barWidth} height={Math.max(0, y(0) - y(base))} rx={4} />
                     </clipPath>
-                    <g clipPath={`url(#bar-${i}-${panel.title.length})`}>
+                    <g clipPath={`url(#${clipId}${i})`}>
                       {segments.map(({name, color, from, to}) => (
                         <rect key={name} x={x(i) - barWidth / 2} y={y(to)} width={barWidth} height={y(from) - y(to)} fill={color} />
                       ))}
