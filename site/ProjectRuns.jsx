@@ -104,7 +104,7 @@ export function RunCard({run, stats}) {
                 <strong>{points.completed.toLocaleString()}</strong>
                 <span className="muted"> / {points.total.toLocaleString()}</span>
                 <span className="run-points-share">
-                  {percent(points.completed, points.total).toFixed(points.completed === points.total ? 0 : 1)}%
+                  {completedShare(points.completed, points.total)}
                 </span>
               </p>
               <PointsBar points={points} />
@@ -188,12 +188,25 @@ export function trendRuns(runs, stats) {
 const ERROR_SERIES = ['P50', 'P90', 'P98', 'Average'];
 const RANKING_SERIES = ['Spearman', 'Pairwise'];
 const POINT_KEYS = {Completed: 'completed', Running: 'running', Unsuccessful: 'failed', Queued: 'queued'};
+// The completed share of a run's points, as the cards show it.
+export const completedShare = (completed, total) =>
+  !total ? '—' : ((100 * completed) / total).toFixed(completed === total ? 0 : 1) + '%';
 const compact = (n) =>
   n >= 1e6 ? +(n / 1e6).toPrecision(3) + 'M' : n >= 1e3 ? +(n / 1e3).toPrecision(3) + 'k' : String(Math.round(n));
 
-// The ranking axis: ρ and the pairwise share on 0–1, widened to −1–1 when
-// a ρ is negative.
-export const rankingDomain = (values) => (values.every((n) => n >= 0) ? [0, 1] : [-1, 1]);
+// The ranking axis around its values (ρ and the pairwise share), padded a
+// little and snapped to round ticks, within −1–1: [low, high, step].
+export function rankingDomain(values) {
+  if (!values.length) return [0, 1, 0.25];
+  const min = Math.min(...values),
+    max = Math.max(...values);
+  const pad = Math.max((max - min) * 0.15, 0.02);
+  const step = niceStep((max - min + 2 * pad) / 4);
+  // Every nice step divides 1, so the clamped ends stay on ticks.
+  const low = Math.max(-1, Math.floor((min - pad) / step) * step);
+  const high = Math.min(1, Math.ceil((max + pad) / step) * step);
+  return [low, high, step];
+}
 
 // A round tick step at least `raw`: 1, 2, 2.5 or 5 times a power of ten.
 export function niceStep(raw) {
@@ -216,7 +229,14 @@ export function RunTrend({runs}) {
     {
       title: 'Error',
       kind: 'line',
-      series: ERROR_SERIES.map((name, i) => ({name, color: colors[i]})),
+      // Percentiles share one hue, lighter for the lower ones; the average
+      // stands apart in another hue with a diamond marker.
+      series: [
+        {name: 'P50', color: shade(colors[0], 45)},
+        {name: 'P90', color: shade(colors[0], 72)},
+        {name: 'P98', color: colors[0]},
+        {name: 'Average', color: colors[1], symbol: 'diamond'},
+      ],
       value: (run, name) => run.numbers[name],
       format: (n) => +n.toPrecision(3) + '%',
       tick: (n, step) => tickLabel(n, step) + '%',
@@ -273,6 +293,37 @@ export function RunTrend({runs}) {
   );
 }
 
+// `color` mixed with the chart surface, `percent` of it kept.
+const shade = (color, percent) => `color-mix(in oklab, ${color} ${percent}%, var(--surface))`;
+
+// A line series' marker: a circle, or a diamond of about the same area.
+function Marker({symbol, x, y, r, color, ring = true}) {
+  if (symbol === 'diamond') {
+    const d = r * 1.35;
+    return (
+      <path
+        d={`M${x},${y - d}L${x + d},${y}L${x},${y + d}L${x - d},${y}Z`}
+        fill={color}
+        stroke={ring ? 'var(--surface)' : 'none'}
+        strokeWidth={1.5}
+      />
+    );
+  }
+  return <circle cx={x} cy={y} r={r} fill={color} stroke={ring ? 'var(--surface)' : 'none'} strokeWidth={2} />;
+}
+
+// A series' key in the legend and tooltip: a swatch for bars, a line with
+// its marker for lines.
+function SeriesKey({kind, color, swatch, symbol}) {
+  if (kind === 'bar') return <span className="key bar" style={{background: swatch ?? color}} />;
+  return (
+    <svg className="key line" viewBox="0 0 12 8" aria-hidden="true">
+      <line x1={0} x2={12} y1={4} y2={4} stroke={color} strokeWidth={2} />
+      <Marker symbol={symbol} x={6} y={4} r={2.4} color={color} ring={false} />
+    </svg>
+  );
+}
+
 const W = 400,
   H = 190,
   LEFT = 42,
@@ -305,11 +356,13 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
       );
   const max = values.length ? Math.max(...values) : 0;
   const fixed = panel.domain?.(values);
-  const step = fixed ? 0.25 : axisStep(max, panel.integer);
+  const step = fixed ? fixed[2] : axisStep(max, panel.integer);
   const [low, high] = fixed ?? [0, step * Math.max(1, Math.ceil(max / step))];
   const band = (W - LEFT - RIGHT) / runs.length;
   const x = (i) => LEFT + band * (i + 0.5);
-  const y = (n) => TOP + (H - TOP - BOTTOM) * (1 - (n - low) / (high - low));
+  // Bars carry two label lines above them.
+  const top = panel.kind === 'bar' ? TOP + 26 : TOP;
+  const y = (n) => top + (H - top - BOTTOM) * (1 - (n - low) / (high - low));
   const ticks = Array.from({length: Math.round((high - low) / step) + 1}, (_, i) => low + step * i);
   const barWidth = Math.min(28, band * 0.5);
   // About 7 units per character of the 11px tick labels.
@@ -323,12 +376,9 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
       <div className="run-trend-head">
         <span className="run-trend-title">{panel.title}</span>
         <ul className="run-trend-legend">
-          {panel.series.map(({name, color, swatch}) => (
+          {panel.series.map(({name, color, swatch, symbol}) => (
             <li key={name}>
-              <span
-                className={panel.kind === 'bar' ? 'key bar' : 'key'}
-                style={{background: swatch ?? color}}
-              />
+              <SeriesKey kind={panel.kind} color={color} swatch={swatch} symbol={symbol} />
               {name}
             </li>
           ))}
@@ -400,10 +450,16 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
                         <rect key={name} x={x(i) - barWidth / 2} y={y(to)} width={barWidth} height={y(from) - y(to)} fill={color} />
                       ))}
                     </g>
+                    <text x={x(i)} y={y(base) - 18} textAnchor="middle" className="run-trend-bar-value" fill="var(--text)">
+                      {(panel.value(run, 'Completed') ?? 0).toLocaleString()}
+                    </text>
+                    <text x={x(i)} y={y(base) - 6} textAnchor="middle" className="run-trend-tick" fill={theme.label}>
+                      {completedShare(panel.value(run, 'Completed') ?? 0, panel.total(run))}
+                    </text>
                   </g>
                 );
               })
-            : panel.series.map(({name, color}) => {
+            : panel.series.map(({name, color, symbol}) => {
                 const points = runs.map((run, i) => [i, panel.value(run, name)]).filter(([, n]) => n !== null);
                 // A run without a value breaks the line instead of being bridged.
                 const segments = [];
@@ -424,7 +480,7 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
                       />
                     ))}
                     {points.map(([i, n]) => (
-                      <circle key={i} cx={x(i)} cy={y(n)} r={hover === i ? 5 : 4} fill={color} stroke="var(--surface)" strokeWidth={2} />
+                      <Marker key={i} symbol={symbol} x={x(i)} y={y(n)} r={hover === i ? 5 : 4} color={color} />
                     ))}
                   </g>
                 );
@@ -458,9 +514,9 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
                 ({name}) =>
                   panel.kind !== 'bar' || panel.total(runs[hover]) === null || panel.value(runs[hover], name),
               )
-              .map(({name, color, swatch}) => (
+              .map(({name, color, swatch, symbol}) => (
               <span key={name}>
-                <span className={panel.kind === 'bar' ? 'key bar' : 'key'} style={{background: swatch ?? color}} />
+                <SeriesKey kind={panel.kind} color={color} swatch={swatch} symbol={symbol} />
                 {name}
                 <b>{shown(runs[hover], name)}</b>
               </span>

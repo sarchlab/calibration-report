@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest';
-import {axisStep, tickLabel, trendRuns, niceStep, rankingDomain, runStats, shortLabels} from '../site/ProjectRuns.jsx';
+import {axisStep, completedShare, tickLabel, trendRuns, niceStep, rankingDomain, runStats, shortLabels} from '../site/ProjectRuns.jsx';
 
 const summary = {
   count: 3,
@@ -72,10 +72,13 @@ describe('niceStep', () => {
 });
 
 describe('rankingDomain', () => {
-  it('is 0–1 unless a value is negative', () => {
-    expect(rankingDomain([0.94, 0.915])).toEqual([0, 1]);
-    expect(rankingDomain([0, 1])).toEqual([0, 1]);
-    expect(rankingDomain([-0.2, 0.6])).toEqual([-1, 1]);
+  it('zooms to the values on round ticks within −1–1', () => {
+    const near = (actual, expected) => actual.forEach((n, i) => expect(n).toBeCloseTo(expected[i], 9));
+    near(rankingDomain([0.941, 0.8744, 0.9150, 0.8523]), [0.8, 1, 0.05]);
+    near(rankingDomain([1, 1]), [0.98, 1, 0.01]);
+    near(rankingDomain([-0.2, 0.6]), [-0.5, 1, 0.5]);
+    near(rankingDomain([-1, 1]), [-1, 1, 1]);
+    expect(rankingDomain([])).toEqual([0, 1, 0.25]);
   });
 });
 
@@ -111,5 +114,13 @@ describe('trendRuns', () => {
     expect(trend[1].numbers.P50).toBeNull();
     expect(trend[1].points).toBeNull();
     expect(trend[2].numbers.Spearman).toBeNull();
+  });
+});
+
+describe('completedShare', () => {
+  it('formats the completed share like the run cards', () => {
+    expect(completedShare(55186, 453341)).toBe('12.2%');
+    expect(completedShare(5, 5)).toBe('100%');
+    expect(completedShare(0, 0)).toBe('—');
   });
 });
