@@ -5,7 +5,7 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ReportBreadcrumb, ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
 import {Benchmark, Summary} from './Charts.jsx';
 import {PointProvider} from './PointDetails.jsx';
-import {API_VERSION, PAIRS_FORMAT, PLOTS_FORMAT, SUMMARY_FORMAT, canonicalScope, headlineMembers} from './model.js';
+import {API_VERSION, PAIRS_FORMAT, PLOTS_FORMAT, SUMMARY_FORMAT, canonicalScope} from './model.js';
 import {OverviewGroups, useOverviewGroups} from './OverviewGroups.jsx';
 import {fullCharts} from './resample.js';
 import {runCsv} from './csv.js';
@@ -118,7 +118,7 @@ function useRunStats(runs) {
             `${runPath(run.key)}/summary?rid=${id}&scope=overview&format=${SUMMARY_FORMAT}`,
             signal,
           );
-          set(run.key, runStats(summary, Object.keys(report.groups).length));
+          set(run.key, runStats(summary, Object.keys(report.groups)));
         } catch (e) {
           if (e.name !== 'AbortError') set(run.key, {error: e.message || 'request failed'});
         }
@@ -295,20 +295,17 @@ function useRequest() {
   return {start, cancel, error, pending};
 }
 
-// The summary of the active scope. `members` are the headline groups that an
-// `overview` scope covers (headlineMembers): a live run can declare another
-// one, and a summary is only shown for the groups it was requested for. Once
-// per successful manifest poll it is re-requested if the manifest shows newer data and the server's interval has
+// The summary of the active scope. Once per successful manifest poll it is
+// re-requested if the manifest shows newer data and the server's interval has
 // passed. The first completed manifest supersedes any live request with a
 // request for the final summary, and a live summary that settles after
 // completion is followed by one request for the final summary.
-function useSummary(runKey, manifest, polls, scope, members, onReplaced) {
+function useSummary(runKey, manifest, polls, scope, onReplaced) {
   const [summary, setSummary] = useState(null);
   const request = useRequest();
   const {start, cancel, pending} = request;
   const rid = manifest?.id;
-  const requested = scope + '|' + (members ?? '');
-  const scopeKey = rid + '|' + requested;
+  const scopeKey = rid + '|' + scope;
   // Scopes whose final summary was requested, by trigger; a request made
   // while the manifest is completed is already the final one.
   const finals = useRef({completion: new Set(), settled: new Set()});
@@ -316,16 +313,16 @@ function useSummary(runKey, manifest, polls, scope, members, onReplaced) {
   const latest = useRef(null);
   const load = useCallback(() => {
     if (latest.current?.manifest?.state === 'completed')
-      finals.current.completion.add(rid + '|' + requested);
+      finals.current.completion.add(rid + '|' + scope);
     start(
       (signal) =>
         fetchJson(
           `${runPath(runKey)}/summary?rid=${rid}&scope=${encodeURIComponent(scope)}&format=${SUMMARY_FORMAT}`,
           signal,
         ),
-      (body) => setSummary({...body, requested}),
+      (body) => setSummary({...body, requested: scope}),
     );
-  }, [runKey, rid, scope, requested, start]);
+  }, [runKey, rid, scope, start]);
   useEffect(() => {
     if (rid === undefined) return;
     load();
@@ -335,14 +332,14 @@ function useSummary(runKey, manifest, polls, scope, members, onReplaced) {
     if (request.error instanceof ReplacedRun) onReplaced();
   }, [request.error, onReplaced]);
   const received =
-    summary?.requested === requested && summary.rid === rid ? summary : null;
+    summary?.requested === scope && summary.rid === rid ? summary : null;
   // A summary ahead of the manifest may name benchmarks or series the
   // manifest does not declare yet: show it once a poll catches up.
   const shown = useRef(null);
   if (received && manifest && received.revision <= manifest.revision)
     shown.current = received;
   const current =
-    shown.current?.requested === requested && shown.current.rid === rid
+    shown.current?.requested === scope && shown.current.rid === rid
       ? shown.current
       : null;
   latest.current = {current: received, load, manifest, scopeKey};
@@ -644,12 +641,11 @@ export function HostedReport({runKey}) {
     .map(({id}) => id);
   // The server's own name of the scope, so a warm request needs no database.
   const scope = covered.length ? canonicalScope(covered, groups) : null;
-  const members = headlineMembers(scope, covered, groups);
   const {
     summary,
     error: summaryError,
     retry: retrySummary,
-  } = useSummary(runKey, manifest, polls, scope, members, refresh);
+  } = useSummary(runKey, manifest, polls, scope, refresh);
   const loadPairs = usePairsLoader(runKey, summary);
   const benchmarkStats = useMemo(
     () =>
@@ -711,7 +707,7 @@ export function HostedReport({runKey}) {
       benchmarks={manifest.benchmarks}
       groups={report.groups}
       overview={group === null}
-      resetKey={JSON.stringify([summary?.revision, group, scope, members, scheme])}
+      resetKey={JSON.stringify([summary?.revision, group, scope, scheme])}
     >
       <main>
         {manifest.project && <ReportBreadcrumb project={manifest.project} title={report.title} />}

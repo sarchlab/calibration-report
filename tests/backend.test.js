@@ -1397,18 +1397,22 @@ describe.skipIf(!dsn)('hosted backend', () => {
       );
     });
 
-    it('covers several headline groups as overview', async () => {
+    it('names several headline groups, not overview', async () => {
       const {store, ids, get} = await seed('headline-two', {a: true, b: undefined, c: true});
       for (const kind of ['summary', 'pairs']) {
         const {body} = await get(kind, `groups:${ids.c},${ids.a}`);
-        expect([body.scope, body.count]).toEqual(['overview', 4]);
+        expect([body.scope, body.count]).toEqual([`groups:${ids.a},${ids.c}`, 4]);
         expect(body.groups.map(([, key]) => key)).toEqual(['a', 'c']);
-        expect((await get(kind, 'overview', broken)).body).toEqual(body);
+        expect((await get(kind, body.scope, broken)).body).toEqual(body);
+        // `overview` is never an entry here: it is resolved each time.
+        expect((await get(kind, 'overview')).body).toEqual(body);
+        expect((await get(kind, 'overview', broken)).status).toBe(500);
         expect((await get(kind, 'groups:' + ids.b)).body.scope).toBe('group:' + ids.b);
         // All groups, in any order, is a subset like any other.
         expect((await get(kind, `groups:${ids.a},${ids.b},${ids.c}`)).body.count).toBe(6);
       }
       expect(store.entries.size).toBe(6);
+      expect([...store.entries.keys()].some((key) => key.endsWith('/overview'))).toBe(false);
     });
 
     it('keeps covering every group when none is headline', async () => {
@@ -1442,23 +1446,29 @@ describe.skipIf(!dsn)('hosted backend', () => {
         const subset = await get(kind, `groups:${ids.g0},${ids.g2}`);
         expect(subset.status).toBe(400);
         expect(subset.body.error).toMatch(/more than 6 groups/);
-        expect((await get(kind, `groups:${ids.g1},${ids.g0}`)).body.scope).toBe('overview');
+        // The default set exists under every spelling.
+        const {body} = await get(kind, 'overview');
+        expect(body.scope).toBe(`groups:${ids.g0},${ids.g1}`);
+        for (const scope of ['overview', `groups:${ids.g1},${ids.g0}`])
+          expect((await get(kind, scope)).body).toEqual(body);
+        if (kind === 'pairs')
+          expect((await get(kind, `${body.scope}&revision=${body.revision}&offset=0`)).body).toEqual(body);
         expect((await get(kind, `groups:${ids.g2}`)).body.scope).toBe('group:' + ids.g2);
       }
       expect(store.entries.size).toBe(4);
     });
 
-    it('never serves another group set from a live overview entry', async () => {
+    it('never serves another group set from a live entry', async () => {
       const {ids, get} = await seed('headline-live', {a: true, b: true, c: undefined}, false);
       expect((await get('summary', 'overview')).body.count).toBe(3);
       await declare('headline-live', {d: true});
       const {body: manifest} = await client(memoryStore())('/headline-live');
-      // Within the interval: the former default set is now a subset, and
-      // `overview` names another set than the cached entry.
+      // Within the interval: `overview` names another set than before.
       const former = await get('summary', `groups:${ids.a},${ids.b}`);
       expect(former.body.scope).toBe(`groups:${ids.a},${ids.b}`);
       const now = await get('summary', `groups:${manifest.group_ids.d},${ids.b},${ids.a}`);
-      expect(now.body.scope).toBe('overview');
+      expect(now.body.scope).toBe(`groups:${ids.a},${ids.b},${manifest.group_ids.d}`);
+      expect((await get('summary', 'overview')).body).toEqual(now.body);
       expect(now.body.groups.map(([, key]) => key)).toEqual(['a', 'b', 'd']);
     });
 
@@ -1475,6 +1485,79 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect(body.groups.map(([, key]) => key)).toEqual(['a', 'b', 'c']);
       expect(connects).toBe(4);
       expect(store.entries.size).toBe(1);
+    });
+
+    // After a request resolved its scope (before its canonical lookup, if it
+    // has one), the run gains groups and completes, and another reader caches
+    // the final record of its new default set.
+    for (const kind of ['summary', 'pairs'])
+      for (const [name, before, added, request, after, scope] of [
+        ['an explicit pair of headline groups', {a: true, b: true}, {c: true}, ['a', 'b'], ['a', 'b'], ['a', 'b']],
+        ['a headline overview', {a: true, b: true}, {c: true}, null, ['a', 'b', 'c'], ['a', 'b', 'c']],
+        ['a one-headline overview', {a: true, b: undefined}, {c: true}, null, ['a', 'c'], ['a', 'c']],
+        ['an explicit pair that was every group', {a: undefined, b: undefined}, {c: undefined}, ['a', 'b'], ['a', 'b'], ['a', 'b']],
+        ['an overview of every group', {a: undefined, b: undefined}, {c: undefined}, null, ['a', 'b', 'c'], null],
+        ['an overview of one group', {a: undefined}, {b: undefined}, null, ['a', 'b'], null],
+        ['an overview that gains its first headline group', {a: undefined, b: undefined}, {c: true, d: true}, null, ['c', 'd'], ['c', 'd']],
+      ])
+        it(`answers ${kind} of ${name} while a final record is published`, async () => {
+          const key = `headline-final-${kind}-${name.replace(/ /g, '-')}`;
+          const {store, ids, get} = await seed(key, before, false);
+          const rid = (await runOf(key)).id;
+          const other = client(store);
+          let published = false;
+          const publish = async () => {
+            if (published) return;
+            published = true;
+            await declare(key, added);
+            await put(key, pointsOf(Object.keys({...before, ...added})).filter(({group}) => group in added));
+            await call('finish_run', key, 'completed', null);
+            const format = kind === 'pairs' ? PAIRS_FORMAT : SUMMARY_FORMAT;
+            const final = await other(`/${key}/${kind}?rid=${rid}&scope=overview&format=${format}`);
+            expect([final.status, final.body.state]).toEqual([200, 'completed']);
+          };
+          // The first lookup is that of the requested name and the first
+          // connection resolves it; a requested name that is canonical has
+          // no second lookup, only the computation's connection.
+          let lookups = 0, connects = 0;
+          const late = {
+            ...store,
+            async getWithMetadata(...args) {
+              if (++lookups === 2) await publish();
+              return store.getWithMetadata(...args);
+            },
+          };
+          const racing = {
+            async connect() {
+              if (++connects === 2) await publish();
+              return pool.connect();
+            },
+          };
+          const requested = request ? 'groups:' + request.map((g) => ids[g]) : 'overview';
+          const {body} = await get(kind, requested, {store: late, pool: racing});
+          const {group_ids: now} = (await other('/' + key)).body;
+          expect(published).toBe(true);
+          expect(body.groups.map(([, g]) => g)).toEqual(after);
+          expect([body.state, body.scope]).toEqual([
+            'completed', scope ? 'groups:' + scope.map((g) => now[g]) : 'overview',
+          ]);
+          // Every stored record still covers what its name says.
+          for (const [path, {data}] of store.entries) {
+            const ids = (data.pages?.[0] ?? data).groups.map(([id]) => id);
+            const stored = path.split('/').at(-1);
+            expect(stored === 'overview' ? Object.values(now) : stored.split(':')[1].split(',').map(Number)).toEqual(ids);
+          }
+        });
+
+    it('answers a request that names groups from no older overview record', async () => {
+      const {get} = await seed('headline-older', {a: undefined, b: undefined}, false);
+      for (const kind of ['summary', 'pairs']) expect((await get(kind, 'overview')).body.groups).toHaveLength(2);
+      await declare('headline-older', {c: undefined});
+      const {group_ids: ids} = (await client(memoryStore())('/headline-older')).body;
+      for (const kind of ['summary', 'pairs']) {
+        expect((await get(kind, 'overview')).body.groups).toHaveLength(2);
+        expect((await get(kind, `groups:${ids.a},${ids.b},${ids.c}`)).body.groups).toHaveLength(3);
+      }
     });
   });
 });

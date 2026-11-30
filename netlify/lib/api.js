@@ -11,7 +11,6 @@ import {
   buildSummary,
   canonicalScope,
   defaultGroups,
-  headlineMembers,
   summaryLimits,
 } from '../../site/model.js';
 
@@ -592,26 +591,31 @@ const halve = (limits) =>
 // The group ids a requested scope (scopeQuery) names among a run's `groups`,
 // and the canonical scope covering them, which names its cache entry.
 function resolveScope(requested, groups) {
+  const defaults = defaultGroups(groups).map(({id}) => id);
   const ids =
     requested === 'overview'
-      ? defaultGroups(groups).map(({id}) => id)
+      ? defaults
       : requested.slice(requested.indexOf(':') + 1).split(',').map(Number);
   if (!ids.length || !ids.every((id) => groups.some((group) => group.id === id)))
     throw new HttpError(404, 'Unknown scope');
   const scope = canonicalScope(ids, groups);
-  if (scope.startsWith('groups:') && groups.length > MAX_SELECTABLE_GROUPS)
-    throw new HttpError(400, `Runs with more than ${MAX_SELECTABLE_GROUPS} groups have no subset scopes`);
-  return {scope, ids: new Set(ids), members: headlineMembers(scope, ids, groups)};
+  if (
+    scope.startsWith('groups:') &&
+    groups.length > MAX_SELECTABLE_GROUPS &&
+    scope !== canonicalScope(defaults, groups)
+  )
+    throw new HttpError(400, `Runs with more than ${MAX_SELECTABLE_GROUPS} groups have no other subset scopes`);
+  return {scope, ids: new Set(ids)};
 }
 
 // The groups and comparison input of one resolved scope (resolveScope), read
 // in the caller's snapshot: `all` is every group of the run, `input` what
 // buildSummary and buildPairs take. Returns null when `requested` no longer
-// resolves to the same scope and headline groups.
-async function readScope(client, run, requested, {scope, members}) {
+// resolves to the same scope.
+async function readScope(client, run, requested, scope) {
   const all = await runGroups(client, run.id);
   const current = resolveScope(requested, all);
-  if (current.scope !== scope || current.members !== members) return null;
+  if (current.scope !== scope) return null;
   const groups = all
     .filter(({id}) => current.ids.has(id))
     .map(({id, key, name}) => [id, key, name]);
@@ -683,7 +687,7 @@ async function computeSummary(pool, key, rid, requested, resolved, envelope) {
     pool,
     async (client) => {
       const run = await currentRun(client, key, rid);
-      const scoped = await readScope(client, run, requested, resolved);
+      const scoped = await readScope(client, run, requested, resolved.scope);
       if (!scoped) return null;
       const pointProgress = await runPointProgress(client, run, scoped.all);
       const sample = buildSummary(scoped.input);
@@ -768,7 +772,7 @@ async function computePairs(pool, key, rid, requested, resolved, computedAt, int
     pool,
     async (client) => {
       const run = await currentRun(client, key, rid);
-      const scoped = await readScope(client, run, requested, resolved);
+      const scoped = await readScope(client, run, requested, resolved.scope);
       if (!scoped) return null;
       const body = buildPairs(scoped.input);
       await fillPlotParams(client, body.plots);
@@ -807,24 +811,23 @@ function scopeQuery(query) {
 // §5 summary cache, shared by summaries and pairs: compute only on request;
 // recompute only when the run's revision changed and the cached result is
 // older than the interval; a completed run's result is final. No locks.
-// Entries are stored under the canonical scope only (resolveScope). That of
-// headline groups carries their ids: a live run that declares another one
-// changes what `overview` covers. `compute(resolved, computedAt)` returns the value to
-// store, which carries its `revision`, `state` and `computed_at`, or null
-// when `requested` no longer resolves to `resolved`. Returns the value.
+// Entries are stored under the canonical scope only (resolveScope).
+// `compute(resolved, computedAt)` returns the value to store, which carries
+// its `revision`, `state` and `computed_at`, or null when `requested` no
+// longer resolves to `resolved`. Returns the value.
 async function cachedScope({pool, store, key, rid, requested, interval, now, blobKey, compute}) {
   const lookup = (scope) => store.getWithMetadata(blobKey(scope), {type: 'json'});
   const final = (entry) =>
     entry?.metadata.state === 'completed' && entry.metadata.key === key;
 
-  // A requested scope that has an entry is canonical: a completed one is
-  // served without the database.
+  // A requested scope that has a completed entry is canonical (`overview`:
+  // the run has no headline group), so it is served without the database.
   let cached = await lookup(requested);
   if (final(cached)) return cached.data;
 
   // Resolve the canonical scope and read its baseline entry before the
   // computing snapshot; if the scope changes meanwhile, start over.
-  let scope, members, value;
+  let scope, value;
   for (let attempt = 0; !value; attempt++) {
     if (attempt === 3) throw new HttpError(503, 'The run is changing; retry');
     // One snapshot: the revision must be that of the groups.
@@ -836,18 +839,25 @@ async function cachedScope({pool, store, key, rid, requested, interval, now, blo
       },
       'REPEATABLE READ',
     );
-    ({scope, members} = resolved);
-    if (scope !== requested || attempt > 0) {
-      cached = await lookup(scope);
-      if (final(cached)) return cached.data;
-    }
+    ({scope} = resolved);
+    if (scope !== requested || attempt > 0) cached = await lookup(scope);
+    // An entry newer than this snapshot, even a completed one, may cover
+    // groups declared since: compute, which resolves the scope again. An
+    // older `overview` may cover fewer groups, so it answers only a request
+    // for `overview`, not one that names the groups.
     // `cached` was read before the snapshot below, so the conditional write
     // can only replace the entry this computation saw.
-    if (cached?.metadata.key === key && cached.metadata.groups === members) {
-      if (Number(cached.metadata.revision) === run.revision)
-        return cached.data;
+    if (cached?.metadata.key === key) {
+      const revision = Number(cached.metadata.revision);
+      if (revision === run.revision) return cached.data;
       const age = (now() - Date.parse(cached.metadata.computed_at)) / 1000;
-      if (run.state !== 'completed' && age < interval) return cached.data;
+      if (
+        revision < run.revision &&
+        run.state !== 'completed' &&
+        age < interval &&
+        (scope !== 'overview' || requested === 'overview')
+      )
+        return cached.data;
     }
     value = await compute(resolved, new Date(now()).toISOString());
   }
@@ -856,7 +866,6 @@ async function cachedScope({pool, store, key, rid, requested, interval, now, blo
     revision: value.revision,
     state: value.state,
     computed_at: value.computed_at,
-    ...(members && {groups: members}),
   };
   const target = blobKey(scope);
   const write = await store.setJSON(target, value, {

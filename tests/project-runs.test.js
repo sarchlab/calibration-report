@@ -39,6 +39,17 @@ describe('runStats', () => {
     expect(stats.units).toEqual([]);
   });
 
+  it('names the covered groups unless every manifest group is among them', () => {
+    const covering = (...keys) => ({...summary, groups: keys.map((key, i) => [i, key, key.toUpperCase()])});
+    expect(runStats(covering('a', 'b'), ['b', 'a']).covers).toBeNull();
+    expect(runStats(covering('b'), ['a', 'b']).covers).toBe('B');
+    // The summary may be older or newer than the manifest.
+    const stats = runStats(covering('b', 'c'), ['a', 'b']);
+    expect(stats.covers).toBe('B, C');
+    expect(stats.points).toEqual(summary.point_progress);
+    expect(runStats(covering('a', 'b', 'c'), ['a', 'b']).covers).toBeNull();
+  });
+
   it('charts no ranking when several units have their own', () => {
     const two = {...summary, scatter: {a: summary.scatter.cycles, b: summary.scatter.cycles}};
     const stats = runStats(two);

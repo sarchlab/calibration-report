@@ -10,8 +10,8 @@ import {runHref} from './ReportLinks.jsx';
 // formatted strings; `numbers` holds them parsed for the chart. A run with
 // no comparisons yet has `count` 0 and only its points to show. `covers`
 // names the groups the statistics cover (not the points, which are the whole
-// run's) when they are only some of the run's `groupCount`, else it is null.
-export function runStats(summary, groupCount) {
+// run's) when some of the manifest's `groupKeys` are not among them, else null.
+export function runStats(summary, groupKeys = []) {
   const named = new Map([...(summary.stats ?? []), ...(summary.percentiles ?? [])]);
   const units = Object.entries(summary.scatter ?? {}).map(([unit, {stats}]) => {
     const ranking = new Map(stats);
@@ -26,9 +26,11 @@ export function runStats(summary, groupCount) {
     const number = Number.parseFloat(text);
     return Number.isFinite(number) ? number : null;
   };
+  const partial =
+    summary.groups && groupKeys.some((key) => !summary.groups.some(([, covered]) => covered === key));
   return {
     count: summary.count ?? 0,
-    covers: summary.groups?.length < groupCount ? summary.groups.map(([, , name]) => name).join(', ') : null,
+    covers: partial ? summary.groups.map(([, , name]) => name).join(', ') : null,
     points: summary.point_progress ?? null,
     computedAt: summary.computed_at ?? null,
     errors: ['P50', 'P90', 'P98', 'Average error'].map((name) => [name, named.get(name)]),

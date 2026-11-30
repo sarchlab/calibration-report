@@ -1189,7 +1189,7 @@ describe('Overview group toggles', () => {
     expect(pressed()).toEqual(['true', 'false']);
   });
 
-  test('start with every group and scope overview when all are headline', async () => {
+  test('start with every group when all are headline', async () => {
     const calls = stubApi(live({headline: ['a', 'b']}));
     mount(<HostedReport runKey="demo" />);
     expect(await screen.findByText('12 paired measurements')).toBeTruthy();
@@ -1198,7 +1198,7 @@ describe('Overview group toggles', () => {
     expect(await screen.findByText('6 paired measurements')).toBeTruthy();
     fireEvent.click(button('Device B'));
     expect(await screen.findByText('12 paired measurements')).toBeTruthy();
-    expect(scopes(calls)).toEqual(['overview', 'group:3', 'overview']);
+    expect(scopes(calls)).toEqual(['groups:3,4', 'group:3', 'groups:3,4']);
   });
 
   test('a run without headline groups has none and covers every group', async () => {
@@ -1239,10 +1239,10 @@ describe('Overview group toggles', () => {
     await screen.findByText('6 paired measurements');
     Object.assign(state, {revision: 2, headline: ['a', 'b']});
     await advance(11);
-    // Within the summary interval: `overview` now names another set.
+    // Within the summary interval: the default set is now another scope.
     expect(await screen.findByText('12 paired measurements')).toBeTruthy();
     expect(pressed()).toEqual(['true', 'true']);
-    expect(scopes(calls)).toEqual(['group:4', 'overview']);
+    expect(scopes(calls)).toEqual(['group:4', 'groups:3,4']);
   });
 
   test('a zoomed chart loads the pairs of the selection', async () => {
