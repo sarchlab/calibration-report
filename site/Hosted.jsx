@@ -5,7 +5,8 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ReportBreadcrumb, ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
 import {Benchmark, Summary} from './Charts.jsx';
 import {PointProvider} from './PointDetails.jsx';
-import {API_VERSION, PAIRS_FORMAT, PLOTS_FORMAT, SUMMARY_FORMAT} from './model.js';
+import {API_VERSION, PAIRS_FORMAT, PLOTS_FORMAT, SUMMARY_FORMAT, canonicalScope} from './model.js';
+import {OverviewGroups, useOverviewGroups} from './OverviewGroups.jsx';
 import {fullCharts} from './resample.js';
 import {runCsv} from './csv.js';
 import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
@@ -112,12 +113,12 @@ function useRunStats(runs) {
     const worker = async () => {
       for (let run; (run = queue.shift()); ) {
         try {
-          const {id} = await fetchJson(runPath(run.key), signal);
+          const {id, report} = await fetchJson(runPath(run.key), signal);
           const summary = await fetchJson(
             `${runPath(run.key)}/summary?rid=${id}&scope=overview&format=${SUMMARY_FORMAT}`,
             signal,
           );
-          set(run.key, runStats(summary));
+          set(run.key, runStats(summary, Object.keys(report.groups)));
         } catch (e) {
           if (e.name !== 'AbortError') set(run.key, {error: e.message || 'request failed'});
         }
@@ -625,18 +626,26 @@ export function HostedReport({runKey}) {
     cancelTarget();
     setPages((previous) => new Map(previous).set(key, value));
   }, [cancelTarget]);
-  const groupKeys = manifest ? Object.keys(manifest.report.groups) : [];
-  // A one-group run's Overview is that group's summary (§5).
-  const scopeOf = (group) =>
-    group === null && groupKeys.length !== 1
-      ? 'overview'
-      : 'group:' + manifest.group_ids[group ?? groupKeys[0]];
+  // In declaration order, which numeric-looking keys of an object lose.
+  const groups = useMemo(
+    () =>
+      Object.entries(manifest?.report.groups ?? {})
+        .map(([key, {name, headline}]) => ({key, name, headline, id: manifest.group_ids[key]}))
+        .sort((a, b) => a.id - b.id),
+    [manifest],
+  );
+  const [overviewKeys, toggleOverview] = useOverviewGroups(groups);
   const group = manifest && (chosen === null || manifest.group_order.includes(chosen)) ? chosen : null;
+  const covered = groups
+    .filter(({key}) => (group === null ? overviewKeys.has(key) : key === group))
+    .map(({id}) => id);
+  // The server's own name of the scope, so a warm request needs no database.
+  const scope = covered.length ? canonicalScope(covered, groups) : null;
   const {
     summary,
     error: summaryError,
     retry: retrySummary,
-  } = useSummary(runKey, manifest, polls, manifest ? scopeOf(group) : null, refresh);
+  } = useSummary(runKey, manifest, polls, scope, refresh);
   const loadPairs = usePairsLoader(runKey, summary);
   const benchmarkStats = useMemo(
     () =>
@@ -698,7 +707,7 @@ export function HostedReport({runKey}) {
       benchmarks={manifest.benchmarks}
       groups={report.groups}
       overview={group === null}
-      resetKey={JSON.stringify([summary?.revision, group, scheme])}
+      resetKey={JSON.stringify([summary?.revision, group, scope, scheme])}
     >
       <main>
         {manifest.project && <ReportBreadcrumb project={manifest.project} title={report.title} />}
@@ -758,6 +767,16 @@ export function HostedReport({runKey}) {
             </Tabs.List>
           )}
           <Tabs.Panel value={JSON.stringify(group)}>
+            {group === null && (
+              <OverviewGroups
+                groups={groups}
+                selected={overviewKeys}
+                toggle={(key) => {
+                  cancelTarget();
+                  toggleOverview(key);
+                }}
+              />
+            )}
             {behind && (
               <p className="summary-note">
                 Summary as of {new Date(summary.computed_at).toLocaleTimeString()}

@@ -17,6 +17,7 @@ import {HostedReport, RunList} from './Hosted.jsx';
 import {ReportHeader, RunProgress, SiteHeader, useChartTheme} from './Layout.jsx';
 import {PointProvider} from './PointDetails.jsx';
 import {indexReport} from './model.js';
+import {OverviewGroups, useOverviewGroups} from './OverviewGroups.jsx';
 import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
 import {useReportTarget} from './ReportLinks.jsx';
 
@@ -169,7 +170,19 @@ export function Report({snapshot, revision = 0, waiting = false}) {
     });
   }, [target, cancelTarget, index, pairs, report.live]);
   const view = index.groups.get(group) ?? emptyView;
-  const groupPairs = overview ? pairs : view.pairs;
+  const declaredGroups = useMemo(
+    () => Object.entries(report.groups ?? {}).map(([key, {name, headline}]) => ({key, name, headline})),
+    [report.groups],
+  );
+  const [overviewKeys, toggleOverview] = useOverviewGroups(declaredGroups);
+  const overviewPairs = useMemo(
+    () =>
+      overviewKeys.size === declaredGroups.length
+        ? pairs
+        : pairs.filter((pair) => overviewKeys.has(pair.group)),
+    [pairs, declaredGroups, overviewKeys],
+  );
+  const groupPairs = overview ? overviewPairs : view.pairs;
   const benchmarkPageKey = JSON.stringify([group]);
   const benchmarkWindow = pageWindow(
     view.benchmarks.length,
@@ -186,7 +199,7 @@ export function Report({snapshot, revision = 0, waiting = false}) {
       benchmarks={benchmarks}
       groups={report.groups}
       overview={overview}
-      resetKey={JSON.stringify([revision, group, scheme])}
+      resetKey={JSON.stringify([revision, group, overview ? [...overviewKeys] : null, scheme])}
     >
       <main>
         <ReportHeader
@@ -222,6 +235,16 @@ export function Report({snapshot, revision = 0, waiting = false}) {
             </Tabs.List>
           )}
           <Tabs.Panel value={JSON.stringify(group) ?? 'empty'}>
+            {overview && (
+              <OverviewGroups
+                groups={declaredGroups}
+                selected={overviewKeys}
+                toggle={(key) => {
+                  cancelTarget();
+                  toggleOverview(key);
+                }}
+              />
+            )}
             <Summary
               pairs={groupPairs}
               scope={group}
@@ -230,6 +253,9 @@ export function Report({snapshot, revision = 0, waiting = false}) {
               preferences={preferences}
               setPreference={setPreference}
             />
+            {overview && groupPairs.length === 0 && (
+              <p className="muted">No paired measurements yet.</p>
+            )}
             <section
               className="charts"
               id="charts"

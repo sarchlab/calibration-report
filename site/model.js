@@ -476,6 +476,30 @@ export const PLOTS_FORMAT = 3;
 // /pairs request, required, and part of its cache key).
 export const PAIRS_FORMAT = 1;
 
+// The groups the default Overview summary covers: those marked `headline`, or
+// every group when none is.
+export function defaultGroups(groups) {
+  const headline = groups.filter((group) => group.headline);
+  return headline.length ? headline : groups;
+}
+
+// Most groups a run may have for its Overview to cover a chosen subset. Every
+// subset is a separate cached summary and pairs record, so this bounds them
+// to 2^6 - 1 per run; larger runs have only the default set and group scopes.
+export const MAX_SELECTABLE_GROUPS = 6;
+
+// The one canonical name of the summary scope covering the groups `ids` of a
+// run whose groups are `groups` ({id, headline}): `group:<id>` for one group,
+// else `overview` for all groups of a run without headline groups, else
+// `groups:<id>,<id>,...` by id. Only `overview` can cover more groups later.
+export function canonicalScope(ids, groups) {
+  const list = [...new Set(ids)].sort((a, b) => a - b);
+  if (list.length === 1) return 'group:' + list[0];
+  return list.length === groups.length && !groups.some(({headline}) => headline)
+    ? 'overview'
+    : 'groups:' + list.join(',');
+}
+
 // The row filter of indexReport: a finite value or a drawn status.
 export function isVisibleRow(point) {
   return (
