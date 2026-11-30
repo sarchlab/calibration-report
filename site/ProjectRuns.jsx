@@ -8,8 +8,10 @@ import {runHref} from './ReportLinks.jsx';
 // The statistics a run card and the trend chart show, from an overview
 // summary (docs/backend-design.md §5). Values are the summary's own
 // formatted strings; `numbers` holds them parsed for the chart. A run with
-// no comparisons yet has `count` 0 and only its points to show.
-export function runStats(summary) {
+// no comparisons yet has `count` 0 and only its points to show. `covers`
+// names the groups the statistics cover (not the points, which are the whole
+// run's) when they are only some of the run's `groupCount`, else it is null.
+export function runStats(summary, groupCount) {
   const named = new Map([...(summary.stats ?? []), ...(summary.percentiles ?? [])]);
   const units = Object.entries(summary.scatter ?? {}).map(([unit, {stats}]) => {
     const ranking = new Map(stats);
@@ -26,6 +28,7 @@ export function runStats(summary) {
   };
   return {
     count: summary.count ?? 0,
+    covers: summary.groups?.length < groupCount ? summary.groups.map(([, , name]) => name).join(', ') : null,
     points: summary.point_progress ?? null,
     computedAt: summary.computed_at ?? null,
     errors: ['P50', 'P90', 'P98', 'Average error'].map((name) => [name, named.get(name)]),
@@ -146,7 +149,10 @@ export function RunCard({run, stats}) {
       )}
       {stats?.loading && <p className="muted run-stats-note">Loading statistics…</p>}
       {stats?.error && <p className="muted run-stats-note">Statistics unavailable: {stats.error}</p>}
-      {ready && !compared && <p className="muted run-stats-note">No comparisons yet.</p>}
+      {ready && !compared && <p className="muted run-stats-note">No comparisons yet{stats.covers && ' in ' + stats.covers}.</p>}
+      {compared && stats.covers && (
+        <p className="muted run-stats-note">Error and ranking cover {stats.covers} only.</p>
+      )}
       {ready && run.state !== 'completed' && stats.computedAt && (
         <p className="muted run-stats-note">Statistics as of {new Date(stats.computedAt).toLocaleString()}</p>
       )}

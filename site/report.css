@@ -147,6 +147,10 @@ a { color: var(--link); text-underline-offset: 3px; }
   .progress-legend { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
+.overview-groups { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.overview-groups button { height: auto; min-height: 30px; max-width: 100%; }
+.overview-groups .mantine-Button-label { white-space: normal; overflow-wrap: anywhere; }
+.overview-groups button[aria-disabled="true"] { cursor: default; }
 #summary h2 { font-size: clamp(18px, 3vw, 21px); letter-spacing: -.02em; margin: 0; }
 .summary-context { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-top: 5px; }
 .summary-context .summary-note, .summary-context .summary-legend { margin: 0; }

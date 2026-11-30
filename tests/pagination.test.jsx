@@ -161,3 +161,63 @@ test('manual pagination cancels an unresolved file chart link during live update
     window.history.replaceState(null, '', window.location.pathname);
   }
 });
+
+test('the file Overview covers the headline groups until its toggles change', () => {
+  const original = fixture(1, 2);
+  original.report.groups.b.headline = true;
+  // A third group without comparisons.
+  original.report.groups.c = {name: 'Device C'};
+  mount(original);
+  const row = () => within(screen.getByRole('group', {name: 'Groups in the summary'}));
+  const button = (name) => row().getByRole('button', {name});
+  const pressed = () => row().getAllByRole('button').map((b) => b.getAttribute('aria-pressed'));
+  expect(pressed()).toEqual(['false', 'true', 'false']);
+  expect(screen.getByText('2 paired measurements')).toBeTruthy();
+  fireEvent.click(button('Device B'));
+  expect(pressed()).toEqual(['false', 'true', 'false']);
+  expect(button('Device B').getAttribute('aria-disabled')).toBe('true');
+  fireEvent.click(button('Device A'));
+  expect(screen.getByText('4 paired measurements')).toBeTruthy();
+  expect(screen.getByText('Device A · Simulated vs. Measured')).toBeTruthy();
+  // Other views have no toggles, and the choice survives them.
+  switchDevice();
+  expect(screen.queryByRole('group', {name: 'Groups in the summary'})).toBeNull();
+  expect(screen.getByText('2 paired measurements')).toBeTruthy();
+  fireEvent.click(screen.getByRole('tab', {name: 'Overview'}));
+  expect(pressed()).toEqual(['true', 'true', 'false']);
+  // A pinned point does not outlive the selection it belongs to.
+  pin(screen.getByRole('region', {name: 'Accuracy summary'}));
+  expect(screen.getByRole('group', {name: 'Point details'})).toBeTruthy();
+  fireEvent.click(button('Device C'));
+  expect(screen.queryByRole('group', {name: 'Point details'})).toBeNull();
+  fireEvent.click(button('Device A'));
+  fireEvent.click(button('Device B'));
+  expect(pressed()).toEqual(['false', 'false', 'true']);
+  expect(screen.queryByText(/paired measurements$/)).toBeNull();
+  expect(screen.getByText('No paired measurements yet.')).toBeTruthy();
+});
+
+test('without headline groups the file Overview covers every group', () => {
+  mount(fixture(1, 2));
+  expect(screen.getByText('4 paired measurements')).toBeTruthy();
+  expect(screen.queryByRole('group', {name: 'Groups in the summary'})).toBeNull();
+  expect(screen.queryByText('No paired measurements yet.')).toBeNull();
+});
+
+test('a file without headline groups or pairs opens its first group, as before', () => {
+  const original = fixture(1, 2);
+  for (const point of original.data) delete point.values.sim;
+  mount(original);
+  expect(screen.queryByRole('tab', {name: 'Overview'})).toBeNull();
+  expect(screen.getByRole('tab', {name: 'Device A'}).getAttribute('aria-selected')).toBe('true');
+  expect(screen.queryByText('No paired measurements yet.')).toBeNull();
+});
+
+test('a one-group file report has no toggles', () => {
+  const original = fixture(1, 2);
+  delete original.report.groups.b;
+  original.data = original.data.filter((point) => point.group === 'a');
+  mount(original);
+  expect(screen.getByText('2 paired measurements')).toBeTruthy();
+  expect(screen.queryByRole('group', {name: 'Groups in the summary'})).toBeNull();
+});

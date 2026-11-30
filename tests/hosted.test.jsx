@@ -80,8 +80,13 @@ const convRows = [1, 2, 3].map((x) => ({
   group: 'a', benchmark: 'conv', x, plot: 60, non_scaling_params: {},
   values: {hwc: 100 * x, simc: 110 * x},
 }));
-function summary(scope, revision, computedAt, limits = summaryLimits, fft = false) {
-  const scoped = scope === 'overview' ? groups : groups.filter(([id]) => scope === 'group:' + id);
+// The groups a scope covers; `headline` names the headline groups.
+function scopeGroups(scope, headline) {
+  const ids = scope.split(':')[1]?.split(',').map(Number);
+  return groups.filter(([id, key]) => (ids ? ids.includes(id) : !headline || headline.includes(key)));
+}
+function summary(scope, revision, computedAt, limits = summaryLimits, fft = false, headline = undefined) {
+  const scoped = scopeGroups(scope, headline);
   const keys = scoped.map(([, key]) => key);
   return {
     rid: 7,
@@ -95,7 +100,7 @@ function summary(scope, revision, computedAt, limits = summaryLimits, fft = fals
       rows: [...rows, ...(fft ? fftRows : [])].filter((row) => keys.includes(row.group)),
       benchmarks: fft ? {...benchmarks, fft: fftMeta} : benchmarks,
       groups: scoped,
-      overview: scope === 'overview',
+      overview: scoped.length > 1,
     })(limits),
   };
 }
@@ -177,6 +182,9 @@ function stubApi(state) {
     else if (path === 'api/v1/runs/demo') {
       body = manifest(state.revision, state.state, state.completed, state.updatedAt);
       body.project = {key: 'mgpusim', name: 'MGPUSim'};
+      if (state.headline) body.report = {...report, groups: Object.fromEntries(
+        Object.entries(report.groups).map(([key, group]) =>
+          [key, state.headline.includes(key) ? {...group, headline: true} : group]))};
       if (state.deepLink) body.plots.b = [[0, 8]];
       if (state.launchGroup) {
         const gemm = body.benchmarks.gemm;
@@ -197,14 +205,17 @@ function stubApi(state) {
         state.computedAt,
         state.limits,
         state.summaryFft,
+        state.headline,
       );
+      if (state.emptyScope === query.get('scope'))
+        Object.assign(body, {count: 0, stats: [], percentiles: [], scatter: {}});
       if (state.state) body.state = state.state;
       if (state.pointProgress) body.point_progress = state.pointProgress;
     }
     else if (path.includes('/pairs')) {
       // Every pair of the scope; with `pairsLimit`, in pages of that size.
       const scope = query.get('scope');
-      const scoped = scope === 'overview' ? groups : groups.filter(([id]) => scope === 'group:' + id);
+      const scoped = scopeGroups(scope, state.headline);
       const keys = scoped.map(([, key]) => key);
       // With `pairsConv`, a newer revision adds a comparison the summary lacks.
       const conv = state.pairsConv ? convRows : [];
@@ -213,7 +224,7 @@ function stubApi(state) {
           rows: [...rows, ...conv].filter((row) => keys.includes(row.group)),
           benchmarks: state.pairsConv ? {...benchmarks, conv: convMeta} : benchmarks,
           groups: scoped,
-          overview: scope === 'overview',
+          overview: scoped.length > 1,
         }),
         // `pairsRevisions` answers successive first pages at these revisions.
         {rid: 7, key: 'demo', scope, revision: (query.get('revision') ?? state.pairsRevisions?.shift()) ?? state.pairsRevision ?? state.revision, state: 'running'},
@@ -1141,5 +1152,136 @@ describe('expanded summary charts across revisions and selections', () => {
     expect(await screen.findByText('Full data too large; showing the sample')).toBeTruthy();
     expect(pairsCalls(calls)).toHaveLength(1);
     expect(lastPoint(canvas).textContent).toContain('2 / 2');
+  });
+});
+
+describe('Overview group toggles', () => {
+  const toggles = () => within(screen.getByRole('group', {name: 'Groups in the summary'}));
+  const button = (name) => toggles().getByRole('button', {name});
+  const pressed = () => ['Device A', 'Device B'].map((name) => button(name).getAttribute('aria-pressed'));
+  const scopes = (calls, kind = 'summary') =>
+    calls.filter((path) => path.includes('/' + kind + '?')).map((path) => new URLSearchParams(path.split('?')[1]).get('scope'));
+  const live = (extra) => ({revision: 1, computedAt: new Date().toISOString(), ...extra});
+
+  test('start at the headline groups, choose the summary scope and survive tab switches', async () => {
+    const calls = stubApi(live({headline: ['b']}));
+    mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText('6 paired measurements')).toBeTruthy();
+    expect(pressed()).toEqual(['false', 'true']);
+    expect(button('Device B').getAttribute('aria-disabled')).toBe('true');
+    // The last active group stays on.
+    fireEvent.click(button('Device B'));
+    expect(pressed()).toEqual(['false', 'true']);
+    expect(scopes(calls)).toEqual(['group:4']);
+
+    fireEvent.click(button('Device A'));
+    expect(pressed()).toEqual(['true', 'true']);
+    expect(await screen.findByText('12 paired measurements')).toBeTruthy();
+    fireEvent.click(button('Device B'));
+    expect(await screen.findByText('6 paired measurements')).toBeTruthy();
+    expect(scopes(calls)).toEqual(['group:4', 'groups:3,4', 'group:3']);
+
+    fireEvent.click(screen.getByRole('tab', {name: 'Device B'}));
+    expect(await screen.findByText('Device B accuracy summary')).toBeTruthy();
+    expect(screen.queryByRole('group', {name: 'Groups in the summary'})).toBeNull();
+    fireEvent.click(screen.getByRole('tab', {name: 'Overview'}));
+    await screen.findByText('Overview · Accuracy summary');
+    expect(pressed()).toEqual(['true', 'false']);
+  });
+
+  test('start with every group and scope overview when all are headline', async () => {
+    const calls = stubApi(live({headline: ['a', 'b']}));
+    mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText('12 paired measurements')).toBeTruthy();
+    expect(pressed()).toEqual(['true', 'true']);
+    fireEvent.click(button('Device B'));
+    expect(await screen.findByText('6 paired measurements')).toBeTruthy();
+    fireEvent.click(button('Device B'));
+    expect(await screen.findByText('12 paired measurements')).toBeTruthy();
+    expect(scopes(calls)).toEqual(['overview', 'group:3', 'overview']);
+  });
+
+  test('a run without headline groups has none and covers every group', async () => {
+    const calls = stubApi(live());
+    mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText('12 paired measurements')).toBeTruthy();
+    expect(screen.queryByRole('group', {name: 'Groups in the summary'})).toBeNull();
+    expect(scopes(calls)).toEqual(['overview']);
+  });
+
+  test('loading, error and empty states follow the selection; old numbers never do', async () => {
+    const gate = deferred();
+    const state = live({headline: ['b'], failures: [], emptyScope: 'group:3'});
+    stubApi(state);
+    mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText('6 paired measurements')).toBeTruthy();
+    state.holds = [{match: 'api/v1/runs/demo/summary', promise: gate.promise}];
+    fireEvent.click(button('Device A'));
+    expect(screen.getByText('Loading summary')).toBeTruthy();
+    expect(screen.queryByText(/paired measurements/)).toBeNull();
+    // Switching on while it loads: the superseded response is ignored.
+    state.failures.push({match: '/summary'});
+    fireEvent.click(button('Device B'));
+    expect((await screen.findByRole('alert')).textContent).toContain('Server busy');
+    gate.resolve();
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(screen.queryByText(/paired measurements/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', {name: 'Retry'}));
+    expect(await screen.findByText('No paired measurements yet.')).toBeTruthy();
+    expect(pressed()).toEqual(['true', 'false']);
+  });
+
+  test('a group declared live re-requests the default summary', async () => {
+    vi.useFakeTimers({shouldAdvanceTime: true});
+    const state = live({headline: ['b']});
+    const calls = stubApi(state);
+    mount(<HostedReport runKey="demo" />);
+    await screen.findByText('6 paired measurements');
+    Object.assign(state, {revision: 2, headline: ['a', 'b']});
+    await advance(11);
+    // Within the summary interval: `overview` now names another set.
+    expect(await screen.findByText('12 paired measurements')).toBeTruthy();
+    expect(pressed()).toEqual(['true', 'true']);
+    expect(scopes(calls)).toEqual(['group:4', 'overview']);
+  });
+
+  test('a zoomed chart loads the pairs of the selection', async () => {
+    const calls = stubApi(live({headline: ['b'], limits: {scurve: 2, cdf: 2, scatter: 2}}));
+    render(<MantineProvider env="test"><HostedReport runKey="demo" /></MantineProvider>);
+    await screen.findByText('6 paired measurements');
+    const zoom = async () => {
+      fireEvent.click(await screen.findByRole('button', {name: /^Expand S-curve/}));
+      const canvas = within(screen.getByRole('dialog')).getByRole('img');
+      fireEvent.wheel(canvas, {deltaY: -10, clientX: 170, clientY: 90});
+      await waitFor(() => expect(screen.queryByText('Loading full data…')).toBeNull());
+      fireEvent.keyDown(canvas, {key: 'End'});
+      const {textContent} = within(screen.getByRole('dialog')).getByRole('group', {name: 'Point details'});
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', {name: 'Close expanded chart'}));
+      return textContent;
+    };
+    expect(await zoom()).toContain('6 / 6');
+    fireEvent.click(button('Device A'));
+    await screen.findByText('12 paired measurements');
+    expect(await zoom()).toContain('12 / 12');
+    expect(scopes(calls, 'pairs')).toEqual(['group:4', 'groups:3,4']);
+  });
+
+  test('the project page shows the overview statistics and which groups they cover', async () => {
+    const pointProgress = {total: 24, completed: 12, running: 0, failed: 0, queued: 12};
+    const calls = stubApi(live({headline: ['b'], pointProgress}));
+    mount(<RunList projectKey="mgpusim" />);
+    expect(await screen.findByText('Error and ranking cover Device B only.')).toBeTruthy();
+    expect(scopes(calls)).toEqual(['overview']);
+    // The points bar stays the whole run's.
+    expect(screen.getByText('/ 24')).toBeTruthy();
+    // Launch 1 of x=1 is 20% off and launch 0 10%, and so on by 1/x.
+    expect(screen.getAllByText('8.75%').length).toBeGreaterThan(0);
+  });
+
+  test('the project page names no groups when all are covered', async () => {
+    stubApi(live());
+    mount(<RunList projectKey="mgpusim" />);
+    await screen.findByRole('heading', {name: 'Error'});
+    expect(screen.queryByText(/Error and ranking cover/)).toBeNull();
   });
 });

@@ -46,6 +46,10 @@ const pointsMigration = readFileSync(
   new URL('../netlify/database/migrations/0003_declared_points.sql', import.meta.url),
   'utf8',
 );
+const headlineMigration = readFileSync(
+  new URL('../netlify/database/migrations/0004_headline_groups.sql', import.meta.url),
+  'utf8',
+);
 const example = JSON.parse(
   readFileSync(new URL('../examples/data.json', import.meta.url), 'utf8'),
 );
@@ -198,6 +202,8 @@ describe.skipIf(!dsn)('hosted backend', () => {
     await open('mgpusim.pre-migration');
     await sql(projectMigration);
     await sql(pointsMigration);
+    await open('mgpusim.pre-headline');
+    await sql(headlineMigration);
   });
   afterAll(() => pool?.end());
 
@@ -1305,5 +1311,170 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect(group.body.benchmark_stats[0][1]).toBe(1);
     });
   });
-});
 
+  describe('headline groups', () => {
+    const values = {
+      hw: {name: 'GPU time', unit: 'ns', role: 'hardware_measurement'},
+      sim: {name: 'Simulated time', unit: 'ns', role: 'simulator_output'},
+    };
+    const benchmarks = {b: {scaling_param: 'x', params: {x: {unit: ''}}, values}};
+    const report = (groups) => ({title: 'Headline', description: '', live: true, groups});
+    const groupsOf = (flags) => Object.fromEntries(
+      Object.entries(flags).map(([key, headline]) => [
+        key, headline === undefined ? {name: key} : {name: key, headline},
+      ]),
+    );
+    const progress = {total: 1, completed: 0, running: 0};
+    const declare = (key, flags) => open(key, report(groupsOf(flags)), benchmarks, progress);
+    // Group n has n comparisons, which are off by a factor of n + 1.
+    const pointsOf = (groups) => groups.flatMap((group, g) =>
+      Array.from({length: g + 1}, (_, x) => ({
+        group, benchmark: 'b', x, non_scaling_params: {}, values: {hw: 10, sim: 10 * (g + 2)},
+      })));
+    const client = (store) => async (path, options = {}) => {
+      const response = await handleApi(
+        new Request('http://localhost/api/v1/runs' + path),
+        {pool, store, env: {SUMMARY_MIN_INTERVAL: '60'}, ...options},
+      );
+      return {status: response.status, body: await response.json()};
+    };
+    const seed = async (key, flags, finish = true) => {
+      await declare(key, flags);
+      await put(key, pointsOf(Object.keys(flags)));
+      if (finish) await call('finish_run', key, 'completed', null);
+      const store = memoryStore();
+      const api = client(store);
+      const manifest = (await api('/' + key)).body;
+      const get = (kind, scope, options) =>
+        api(`/${key}/${kind}?rid=${manifest.id}&scope=${scope}&format=${kind === 'pairs' ? PAIRS_FORMAT : SUMMARY_FORMAT}`, options);
+      return {store, manifest, ids: manifest.group_ids, get};
+    };
+    const broken = {pool: {connect: () => Promise.reject(new Error('no database'))}};
+
+    it('stores the flag, which is optional, boolean and fixed at declaration', async () => {
+      // Runs declared before the migration have no headline group.
+      const before = (await client(memoryStore())('/mgpusim.pre-headline')).body;
+      expect(before.report.groups).toEqual(example.report.groups);
+      for (const [i, headline] of [null, 'true', 1].entries())
+        await expect(declare('headline-bad-' + i, {a: headline})).rejects.toThrow(/headline must be a boolean/);
+      await declare('headline-meta', {a: true, b: false, c: undefined});
+      const revision = (await runOf('headline-meta')).revision;
+      await declare('headline-meta', {a: true, b: undefined, c: false});
+      expect((await runOf('headline-meta')).revision).toBe(revision);
+      for (const flags of [{a: false}, {a: undefined}, {b: true}, {c: true}])
+        await expect(declare('headline-meta', flags)).rejects.toThrow(/headline differs from the stored value/);
+      await declare('headline-meta', {d: true});
+      const {report: stored} = (await client(memoryStore())('/headline-meta')).body;
+      expect(stored.groups).toEqual({
+        a: {name: 'a', headline: true}, b: {name: 'b'}, c: {name: 'c'}, d: {name: 'd', headline: true},
+      });
+      const [{metadata}] = (await sql(
+        "SELECT cr.declared_metadata(id) AS metadata FROM cr.runs WHERE key = 'headline-meta'")).rows;
+      expect(metadata.report.groups).toEqual(stored.groups);
+    });
+
+    it('covers one headline group by its group scope, for summaries and pairs', async () => {
+      const {store, ids, get} = await seed('headline-one', {micro: false, full: true});
+      for (const kind of ['summary', 'pairs']) {
+        const {body} = await get(kind, 'overview');
+        expect([body.scope, body.count, body.relabeled]).toEqual(['group:' + ids.full, 2, false]);
+        expect(body.groups).toEqual([[ids.full, 'full', 'full']]);
+        // Every spelling of the same set shares the entry.
+        for (const scope of [`group:${ids.full}`, `groups:${ids.full}`, `groups:${ids.full},${ids.full}`])
+          expect((await get(kind, scope, broken)).body).toEqual(body);
+        // Both groups together are not the default set.
+        const all = `groups:${ids.micro},${ids.full}`;
+        const both = await get(kind, `groups:${ids.full},${ids.micro},${ids.full}`);
+        expect([both.body.scope, both.body.count, both.body.relabeled]).toEqual([all, 3, true]);
+        expect((await get(kind, all, broken)).body).toEqual(both.body);
+      }
+      const {body: full} = await get('summary', 'overview');
+      expect(full.stats).toEqual([['Average error', '200.00%'], ['Max error', '200.00%']]);
+      // The progress card keeps counting the whole run.
+      expect(full.point_progress.total).toBe(3);
+      expect([...store.entries.keys()].map((key) => key.split('/').at(-1)).sort()).toEqual(
+        [`group:${ids.full}`, `groups:${ids.micro},${ids.full}`].flatMap((scope) => [scope, scope]),
+      );
+    });
+
+    it('covers several headline groups as overview', async () => {
+      const {store, ids, get} = await seed('headline-two', {a: true, b: undefined, c: true});
+      for (const kind of ['summary', 'pairs']) {
+        const {body} = await get(kind, `groups:${ids.c},${ids.a}`);
+        expect([body.scope, body.count]).toEqual(['overview', 4]);
+        expect(body.groups.map(([, key]) => key)).toEqual(['a', 'c']);
+        expect((await get(kind, 'overview', broken)).body).toEqual(body);
+        expect((await get(kind, 'groups:' + ids.b)).body.scope).toBe('group:' + ids.b);
+        // All groups, in any order, is a subset like any other.
+        expect((await get(kind, `groups:${ids.a},${ids.b},${ids.c}`)).body.count).toBe(6);
+      }
+      expect(store.entries.size).toBe(6);
+    });
+
+    it('keeps covering every group when none is headline', async () => {
+      const {store, ids, get} = await seed('headline-none', {a: undefined, b: undefined});
+      const all = pointsOf(['a', 'b']);
+      const expected = errorStats(comparisonPairs(all, benchmarks));
+      const {body} = await get('summary', 'overview');
+      expect([body.scope, body.count, body.relabeled, body.stats]).toEqual(['overview', 3, true, expected]);
+      expect((await get('summary', `groups:${ids.b},${ids.a}`)).body).toEqual(body);
+      expect([...store.entries.keys()]).toHaveLength(1);
+      // Cached like before headline groups existed.
+      const [{metadata}] = store.entries.values();
+      expect(Object.keys(metadata)).toEqual(['key', 'revision', 'state', 'computed_at']);
+      const api = await seed('headline-none-live', {a: undefined, b: undefined}, false);
+      const {body: before} = await api.get('summary', 'overview');
+      await declare('headline-none-live', {c: undefined});
+      expect((await api.get('summary', 'overview')).body).toEqual(before);
+    });
+
+    it('rejects malformed, unknown and unbounded subsets', async () => {
+      const {store, ids, get} = await seed('headline-many', Object.fromEntries(
+        Array.from({length: 7}, (_, i) => ['g' + i, i < 2])));
+      for (const kind of ['summary', 'pairs']) {
+        for (const scope of ['groups:', 'groups:a', 'groups:0', 'groups:01', 'groups:1,', 'groups:1,,2',
+          'groups:-1', 'groups:1.5', 'groups:1%202', 'groups:9999999999999999',
+          'groups:' + Array.from({length: 17}, (_, i) => i + 1), 'overview,group:1'])
+          expect((await get(kind, scope)).status, scope).toBe(400);
+        for (const scope of [`groups:${ids.g0},999999`, 'groups:999999', 'group:999999'])
+          expect((await get(kind, scope)).status, scope).toBe(404);
+        // Seven groups would have 127 subsets: only the named scopes exist.
+        const subset = await get(kind, `groups:${ids.g0},${ids.g2}`);
+        expect(subset.status).toBe(400);
+        expect(subset.body.error).toMatch(/more than 6 groups/);
+        expect((await get(kind, `groups:${ids.g1},${ids.g0}`)).body.scope).toBe('overview');
+        expect((await get(kind, `groups:${ids.g2}`)).body.scope).toBe('group:' + ids.g2);
+      }
+      expect(store.entries.size).toBe(4);
+    });
+
+    it('never serves another group set from a live overview entry', async () => {
+      const {ids, get} = await seed('headline-live', {a: true, b: true, c: undefined}, false);
+      expect((await get('summary', 'overview')).body.count).toBe(3);
+      await declare('headline-live', {d: true});
+      const {body: manifest} = await client(memoryStore())('/headline-live');
+      // Within the interval: the former default set is now a subset, and
+      // `overview` names another set than the cached entry.
+      const former = await get('summary', `groups:${ids.a},${ids.b}`);
+      expect(former.body.scope).toBe(`groups:${ids.a},${ids.b}`);
+      const now = await get('summary', `groups:${manifest.group_ids.d},${ids.b},${ids.a}`);
+      expect(now.body.scope).toBe('overview');
+      expect(now.body.groups.map(([, key]) => key)).toEqual(['a', 'b', 'd']);
+    });
+
+    it('re-resolves an overview whose headline groups change before its snapshot', async () => {
+      const {store, get} = await seed('headline-race', {a: true, b: true}, false);
+      let connects = 0;
+      const racing = {
+        async connect() {
+          if (++connects === 2) await declare('headline-race', {c: true});
+          return pool.connect();
+        },
+      };
+      const {body} = await get('summary', 'overview', {pool: racing});
+      expect(body.groups.map(([, key]) => key)).toEqual(['a', 'b', 'c']);
+      expect(connects).toBe(4);
+      expect(store.entries.size).toBe(1);
+    });
+  });
+});

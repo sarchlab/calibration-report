@@ -3,11 +3,15 @@
 // tests pass their own.
 import {
   API_VERSION,
+  MAX_SELECTABLE_GROUPS,
   PAIRS_FORMAT,
   PLOTS_FORMAT,
   SUMMARY_FORMAT,
   buildPairs,
   buildSummary,
+  canonicalScope,
+  defaultGroups,
+  headlineMembers,
   summaryLimits,
 } from '../../site/model.js';
 
@@ -126,6 +130,16 @@ async function currentRun(client, key, rid) {
   return {...run, id: Number(run.id), revision: Number(run.revision)};
 }
 
+// A run's groups in declaration order: [{id, key, name, headline}].
+async function runGroups(client, runId) {
+  const groups = await rows(
+    client,
+    'SELECT id, key, name, headline FROM cr.groups WHERE run_id = $1 ORDER BY id',
+    [runId],
+  );
+  return groups.map((g) => ({...g, id: Number(g.id)}));
+}
+
 async function listProjects(pool) {
   const projects = await read(pool, (client) =>
     rows(client, `SELECT p.key, p.name, count(r.id)::int AS runs
@@ -166,11 +180,7 @@ async function manifest(pool, key) {
         [key],
       );
       if (!run) throw new HttpError(404, 'Unknown run');
-      const groups = await rows(
-        client,
-        'SELECT id, key, name FROM cr.groups WHERE run_id = $1 ORDER BY id',
-        [run.id],
-      );
+      const groups = await runGroups(client, run.id);
       const benchmarks = await rows(
         client,
         `SELECT id, key, scaling_param FROM cr.benchmarks
@@ -241,8 +251,8 @@ async function manifest(pool, key) {
       const reportGroups = record();
       const groupIds = record();
       for (const g of groups) {
-        reportGroups[g.key] = {name: g.name};
-        groupIds[g.key] = Number(g.id);
+        reportGroups[g.key] = g.headline ? {name: g.name, headline: true} : {name: g.name};
+        groupIds[g.key] = g.id;
       }
       return json({
         id: Number(run.id),
@@ -559,7 +569,7 @@ async function runPointProgress(client, run, groups) {
        WHERE p.group_id = ANY ($1::bigint[])
        GROUP BY p.id) per_point
      GROUP BY status`,
-    [groups.map(([id]) => id)],
+    [groups.map(({id}) => id)],
   )) {
     progress[status] = n;
     progress.total += n;
@@ -579,32 +589,32 @@ async function runPointProgress(client, run, groups) {
 const halve = (limits) =>
   Object.fromEntries(Object.entries(limits).map(([k, v]) => [k, v >> 1]));
 
-// The response body of one canonical scope, read and sized in one snapshot.
-// The sample is halved until the complete body (envelope and sampled plot
-// parameters included) fits the budget; the exact part never changes, and at
-// limit 0 only the exact part remains.
-// A one-group run's Overview is its group (§5).
-const canonicalScope = (groups) =>
-  groups.length === 1 ? 'group:' + groups[0][0] : 'overview';
+// The group ids a requested scope (scopeQuery) names among a run's `groups`,
+// and the canonical scope covering them, which names its cache entry.
+function resolveScope(requested, groups) {
+  const ids =
+    requested === 'overview'
+      ? defaultGroups(groups).map(({id}) => id)
+      : requested.slice(requested.indexOf(':') + 1).split(',').map(Number);
+  if (!ids.length || !ids.every((id) => groups.some((group) => group.id === id)))
+    throw new HttpError(404, 'Unknown scope');
+  const scope = canonicalScope(ids, groups);
+  if (scope.startsWith('groups:') && groups.length > MAX_SELECTABLE_GROUPS)
+    throw new HttpError(400, `Runs with more than ${MAX_SELECTABLE_GROUPS} groups have no subset scopes`);
+  return {scope, ids: new Set(ids), members: headlineMembers(scope, ids, groups)};
+}
 
-// The groups and comparison input of one canonical scope, read in the
-// caller's snapshot: `all` is every group of the run, `input` what
+// The groups and comparison input of one resolved scope (resolveScope), read
+// in the caller's snapshot: `all` is every group of the run, `input` what
 // buildSummary and buildPairs take. Returns null when `requested` no longer
-// resolves to `scope`.
-async function readScope(client, run, requested, scope) {
-  const all = (
-    await rows(
-      client,
-      'SELECT id, key, name FROM cr.groups WHERE run_id = $1 ORDER BY id',
-      [run.id],
-    )
-  ).map((g) => [Number(g.id), g.key, g.name]);
-  // The group count may have changed since the scope was resolved: a
-  // one-group Overview is no longer its group.
-  if (requested === 'overview' && canonicalScope(all) !== scope) return null;
-  const groups =
-    scope === 'overview' ? all : all.filter(([id]) => 'group:' + id === scope);
-  if (!groups.length) throw new HttpError(404, 'Unknown scope');
+// resolves to the same scope and headline groups.
+async function readScope(client, run, requested, {scope, members}) {
+  const all = await runGroups(client, run.id);
+  const current = resolveScope(requested, all);
+  if (current.scope !== scope || current.members !== members) return null;
+  const groups = all
+    .filter(({id}) => current.ids.has(id))
+    .map(({id, key, name}) => [id, key, name]);
   const series = await rows(
     client,
     `SELECT b.id AS benchmark_id, b.key AS benchmark, s.key, s.name, s.unit, s.role
@@ -645,7 +655,7 @@ async function readScope(client, run, requested, scope) {
       })),
       benchmarks,
       groups,
-      overview: scope === 'overview',
+      overview: groups.length > 1,
     },
   };
 }
@@ -663,13 +673,17 @@ async function fillPlotParams(client, plots, known = new Map()) {
   for (const id of Object.keys(plots)) plots[id][2] = known.get(id);
 }
 
-// Returns null when `requested` no longer resolves to `scope`.
-async function computeSummary(pool, key, rid, requested, scope, envelope) {
+// The summary of one resolved scope, read and sized in one snapshot. The
+// sample is halved until the complete body (envelope and sampled plot
+// parameters included) fits the budget; the exact part never changes, and at
+// limit 0 only the exact part remains. Returns null when `requested` no
+// longer resolves to `resolved`.
+async function computeSummary(pool, key, rid, requested, resolved, envelope) {
   return read(
     pool,
     async (client) => {
       const run = await currentRun(client, key, rid);
-      const scoped = await readScope(client, run, requested, scope);
+      const scoped = await readScope(client, run, requested, resolved);
       if (!scoped) return null;
       const pointProgress = await runPointProgress(client, run, scoped.all);
       const sample = buildSummary(scoped.input);
@@ -682,7 +696,7 @@ async function computeSummary(pool, key, rid, requested, scope, envelope) {
         if (encoder.encode(JSON.stringify(body)).length <= SUMMARY_MAX_BYTES)
           return body;
         if (exactOnly) {
-          console.error('Summary over budget', key, scope);
+          console.error('Summary over budget', key, resolved.scope);
           throw new HttpError(500, 'Summary over budget');
         }
       }
@@ -747,21 +761,21 @@ export function pairPages(body, envelope, limit = PAGE_BYTES, total = PAIRS_MAX_
   return done + bytes > total ? null : pages;
 }
 
-// Every comparison of one canonical scope, paged; null when `requested` no
-// longer resolves to `scope`.
-async function computePairs(pool, key, rid, requested, scope, computedAt, interval, maxBytes) {
+// Every comparison of one resolved scope, paged; null when `requested` no
+// longer resolves to `resolved`.
+async function computePairs(pool, key, rid, requested, resolved, computedAt, interval, maxBytes) {
   return read(
     pool,
     async (client) => {
       const run = await currentRun(client, key, rid);
-      const scoped = await readScope(client, run, requested, scope);
+      const scoped = await readScope(client, run, requested, resolved);
       if (!scoped) return null;
       const body = buildPairs(scoped.input);
       await fillPlotParams(client, body.plots);
       const envelope = {
         rid: run.id,
         key,
-        scope,
+        scope: resolved.scope,
         revision: run.revision,
         state: run.state,
         computed_at: computedAt,
@@ -776,12 +790,16 @@ async function computePairs(pool, key, rid, requested, scope, computedAt, interv
   );
 }
 
-// The validated `rid` and `scope` of a summary or pairs request.
+// The validated `rid` and `scope` of a summary or pairs request. A subset
+// scope is put in order and one that names one group becomes its group scope,
+// so different spellings share a cache entry without the database.
 function scopeQuery(query) {
   const rid = query.get('rid');
-  const requested = query.get('scope') ?? 'overview';
-  if (!/^(overview|group:\d+)$/.test(requested))
+  let requested = query.get('scope') ?? 'overview';
+  if (!/^(overview|group:\d+|groups:[1-9]\d{0,14}(,[1-9]\d{0,14}){0,15})$/.test(requested))
     throw new HttpError(400, 'Invalid scope');
+  if (requested.startsWith('groups:'))
+    requested = canonicalScope(requested.slice(7).split(',').map(Number), []);
   if (rid === null || !/^\d+$/.test(rid)) throw new HttpError(409, 'rid required');
   return {rid, requested};
 }
@@ -789,10 +807,11 @@ function scopeQuery(query) {
 // §5 summary cache, shared by summaries and pairs: compute only on request;
 // recompute only when the run's revision changed and the cached result is
 // older than the interval; a completed run's result is final. No locks.
-// Entries are stored under the canonical scope only: a one-group run's
-// Overview is its group. `compute(scope, computedAt)` returns the value to
+// Entries are stored under the canonical scope only (resolveScope). That of
+// headline groups carries their ids: a live run that declares another one
+// changes what `overview` covers. `compute(resolved, computedAt)` returns the value to
 // store, which carries its `revision`, `state` and `computed_at`, or null
-// when `requested` no longer resolves to `scope`. Returns the value.
+// when `requested` no longer resolves to `resolved`. Returns the value.
 async function cachedScope({pool, store, key, rid, requested, interval, now, blobKey, compute}) {
   const lookup = (scope) => store.getWithMetadata(blobKey(scope), {type: 'json'});
   const final = (entry) =>
@@ -805,45 +824,39 @@ async function cachedScope({pool, store, key, rid, requested, interval, now, blo
 
   // Resolve the canonical scope and read its baseline entry before the
   // computing snapshot; if the scope changes meanwhile, start over.
-  let scope, value;
+  let scope, members, value;
   for (let attempt = 0; !value; attempt++) {
     if (attempt === 3) throw new HttpError(503, 'The run is changing; retry');
-    const [run] = await read(pool, (client) =>
-      rows(
-        client,
-        `SELECT r.id, r.state, r.revision,
-                (SELECT count(*) FROM cr.groups g WHERE g.run_id = r.id)::int AS groups,
-                (SELECT min(g.id) FROM cr.groups g WHERE g.run_id = r.id) AS first_group
-         FROM cr.runs r WHERE r.key = $1`,
-        [key],
-      ),
+    // One snapshot: the revision must be that of the groups.
+    const {run, resolved} = await read(
+      pool,
+      async (client) => {
+        const current = await currentRun(client, key, rid);
+        return {run: current, resolved: resolveScope(requested, await runGroups(client, current.id))};
+      },
+      'REPEATABLE READ',
     );
-    if (!run) throw new HttpError(404, 'Unknown run');
-    if (String(run.id) !== rid)
-      throw new HttpError(409, 'The run was replaced; reload its manifest');
-    scope =
-      requested === 'overview' && run.groups === 1
-        ? 'group:' + run.first_group
-        : requested;
+    ({scope, members} = resolved);
     if (scope !== requested || attempt > 0) {
       cached = await lookup(scope);
       if (final(cached)) return cached.data;
     }
     // `cached` was read before the snapshot below, so the conditional write
     // can only replace the entry this computation saw.
-    if (cached && cached.metadata.key === key) {
-      if (Number(cached.metadata.revision) === Number(run.revision))
+    if (cached?.metadata.key === key && cached.metadata.groups === members) {
+      if (Number(cached.metadata.revision) === run.revision)
         return cached.data;
       const age = (now() - Date.parse(cached.metadata.computed_at)) / 1000;
       if (run.state !== 'completed' && age < interval) return cached.data;
     }
-    value = await compute(scope, new Date(now()).toISOString());
+    value = await compute(resolved, new Date(now()).toISOString());
   }
   const metadata = {
     key,
     revision: value.revision,
     state: value.state,
     computed_at: value.computed_at,
+    ...(members && {groups: members}),
   };
   const target = blobKey(scope);
   const write = await store.setJSON(target, value, {
@@ -878,11 +891,11 @@ async function summaryResponse(pool, store, key, query, env, now) {
     interval,
     now,
     blobKey: (scope) => `${API_VERSION}/summary${SUMMARY_FORMAT}/${rid}/${scope}`,
-    compute: (scope, computedAt) =>
-      computeSummary(pool, key, rid, requested, scope, (current, summary) => ({
+    compute: (resolved, computedAt) =>
+      computeSummary(pool, key, rid, requested, resolved, (current, summary) => ({
         rid: current.id,
         key,
-        scope,
+        scope: resolved.scope,
         revision: current.revision,
         state: current.state,
         computed_at: computedAt,
@@ -919,13 +932,13 @@ async function pairsResponse(pool, store, key, query, env, now) {
       interval,
       now,
       blobKey,
-      compute: (scope, computedAt) =>
+      compute: (resolved, computedAt) =>
         computePairs(
           pool,
           key,
           rid,
           requested,
-          scope,
+          resolved,
           computedAt,
           interval,
           Number(env.PAIRS_MAX_BYTES ?? PAIRS_MAX_BYTES),
