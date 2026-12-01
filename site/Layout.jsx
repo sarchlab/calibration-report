@@ -5,6 +5,8 @@ import {
   Menu,
   Paper,
   Progress,
+  Skeleton,
+  VisuallyHidden,
   useComputedColorScheme,
   useMantineColorScheme,
 } from '@mantine/core';
@@ -128,8 +130,15 @@ export function ReportHeader({report, status, dataLink, actions, children}) {
 }
 // `unit` names what the counts count: data.json progress counts
 // configurations; the hosted viewer's derived progress counts points.
-export function RunProgress({progress, live, unit = 'configurations'}) {
+// `loading` draws the same card with placeholders for the counts, which only
+// give them their widths.
+export function RunProgress({progress, live, unit = 'configurations', loading = false}) {
   if (!progress) return null;
+  const hidden = loading || undefined;
+  const shown = (value) =>
+    loading
+      ? <Skeleton component="span" className="progress-placeholder" width={Math.max(3, value.length) + 'ch'} />
+      : value;
   const remaining = Math.max(
     0,
     progress.total - progress.completed - progress.running,
@@ -168,35 +177,31 @@ export function RunProgress({progress, live, unit = 'configurations'}) {
   if (progress.started_at)
     stats.push(['Started', new Date(progress.started_at).toLocaleString()]);
   return (
-    <Paper
-      component="section"
-      id="progress"
-      className="progress"
-      aria-label="Run progress"
-      withBorder
-      radius="md"
-      p="md"
-    >
+    <ProgressCard aria-busy={hidden}>
       {live ? (
         <div className="live-progress">
           <div className="progress-caption">
             <h2>Run progress</h2>
-            <span>
-              {progress.total.toLocaleString()} {unit}
+            <span aria-hidden={hidden}>
+              {shown(progress.total.toLocaleString() + ' ' + unit)}
             </span>
           </div>
-          <Progress.Root size={8} aria-hidden="true">
-            {states.map(([state, , count]) => (
-              <Progress.Section
-                key={state}
-                value={progress.total ? (100 * count) / progress.total : 0}
-                color={
-                  'var(--' + (state === 'pending' ? 'pending' : state) + ')'
-                }
-              />
-            ))}
-          </Progress.Root>
-          <ul className="progress-legend">
+          {loading ? (
+            <Skeleton height={8} radius="sm" aria-hidden="true" />
+          ) : (
+            <Progress.Root size={8} aria-hidden="true">
+              {states.map(([state, , count]) => (
+                <Progress.Section
+                  key={state}
+                  value={progress.total ? (100 * count) / progress.total : 0}
+                  color={
+                    'var(--' + (state === 'pending' ? 'pending' : state) + ')'
+                  }
+                />
+              ))}
+            </Progress.Root>
+          )}
+          <ul className="progress-legend" aria-hidden={hidden}>
             {states.map(([state, label, count]) => (
               <li
                 key={state}
@@ -209,7 +214,7 @@ export function RunProgress({progress, live, unit = 'configurations'}) {
               >
                 <i className="progress-key" aria-hidden="true" />
                 <span>{label}</span>
-                <strong>{count.toLocaleString()}</strong>
+                <strong>{shown(count.toLocaleString())}</strong>
               </li>
             ))}
           </ul>
@@ -220,13 +225,57 @@ export function RunProgress({progress, live, unit = 'configurations'}) {
           )}
         </div>
       ) : (
-        stats.map(([label, value]) => (
-          <div className="progress-item" key={label}>
-            <strong>{value}</strong>
-            <span>{label}</span>
-          </div>
-        ))
+        stats.map(([label, value]) => {
+          const known = label === 'Started';
+          return (
+            <div className="progress-item" key={label} aria-hidden={known ? undefined : hidden}>
+              <strong>{known ? value : shown(value)}</strong>
+              <span>{label}</span>
+            </div>
+          );
+        })
       )}
-    </Paper>
+    </ProgressCard>
+  );
+}
+function ProgressCard(props) {
+  return (
+    <Paper
+      component="section"
+      id="progress"
+      className="progress"
+      aria-label="Run progress"
+      withBorder
+      radius="md"
+      p="md"
+      {...props}
+    />
+  );
+}
+// The card until the counts arrive: placeholders while they load, otherwise a
+// static message. The status is outside the card, whose `aria-busy` would
+// silence it.
+export function PendingProgress({loading, total, startedAt, live, retry}) {
+  if (!loading)
+    return (
+      <ProgressCard>
+        <span className="muted">Run progress unavailable</span>
+        {retry && (
+          <Button size="compact-xs" variant="default" aria-label="Retry run progress" onClick={retry}>
+            Retry
+          </Button>
+        )}
+      </ProgressCard>
+    );
+  return (
+    <>
+      <VisuallyHidden role="status">Loading run progress</VisuallyHidden>
+      <RunProgress
+        progress={{total, completed: total, running: 0, queued: 0, unsuccessful: 0, started_at: startedAt}}
+        live={live}
+        unit="points"
+        loading
+      />
+    </>
   );
 }

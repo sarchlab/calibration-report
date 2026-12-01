@@ -94,7 +94,11 @@ h1 { font-size: clamp(26px, 4vw, 40px); line-height: 1.13; letter-spacing: -.04e
 .progress { display: flex; flex-wrap: wrap; gap: 12px 24px; margin: 0 0 12px; padding: 14px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 9px; }
 .progress[hidden] { display: none; }
 .progress-item strong { display: block; font-size: 19px; font-variant-numeric: tabular-nums; }
-.progress-item span { color: var(--muted); font-size: 12px; }
+.progress-item > span { color: var(--muted); font-size: 12px; }
+.progress .mantine-Skeleton-root::before { background: none; }
+.progress > button { align-self: start; }
+.progress-placeholder { display: inline-block; max-width: 100%; height: .75em; }
+@media (prefers-reduced-motion: reduce) { .progress .mantine-Skeleton-root::after { animation: none; } }
 a { color: var(--link); text-underline-offset: 3px; }
 .muted { color: var(--muted); }
 .live-progress { width: 100%; }

@@ -2,7 +2,7 @@
 // from /api/v1 page by page, with server-computed summaries.
 import {Anchor, Badge, Button, Paper, Tabs} from '@mantine/core';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ReportBreadcrumb, ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
+import {PendingProgress, ReportBreadcrumb, ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
 import {Benchmark, Summary} from './Charts.jsx';
 import {PointProvider} from './PointDetails.jsx';
 import {API_VERSION, PAIRS_FORMAT, PLOTS_FORMAT, SUMMARY_FORMAT, canonicalScope} from './model.js';
@@ -369,7 +369,7 @@ function useSummary(runKey, manifest, polls, scope, onReplaced) {
       load();
     }
   }, [received, pending]);
-  return {summary: current, error: request.error, retry: load};
+  return {summary: current, received, error: request.error, retry: load};
 }
 
 // One page of series of a benchmark, following continuation cursors. After a
@@ -643,6 +643,7 @@ export function HostedReport({runKey}) {
   const scope = covered.length ? canonicalScope(covered, groups) : null;
   const {
     summary,
+    received,
     error: summaryError,
     retry: retrySummary,
   } = useSummary(runKey, manifest, polls, scope, refresh);
@@ -658,14 +659,15 @@ export function HostedReport({runKey}) {
     [summary],
   );
   // The newest point progress of this run seen in any scope's summary, so the
-  // progress card keeps it while another scope's summary loads.
+  // progress card keeps it while another scope's summary loads. It names no
+  // benchmarks, so it need not wait for the manifest as `summary` does.
   const pointProgress = useRef(null);
   if (
-    summary?.point_progress &&
-    (pointProgress.current?.rid !== summary.rid ||
-      pointProgress.current.revision <= summary.revision)
+    received?.point_progress &&
+    (pointProgress.current?.rid !== received.rid ||
+      pointProgress.current.revision <= received.revision)
   )
-    pointProgress.current = summary;
+    pointProgress.current = received;
   useEffect(() => {
     if (manifest) document.title = manifest.report.title;
   }, [manifest]);
@@ -685,8 +687,8 @@ export function HostedReport({runKey}) {
       </main>
     );
   const {report, progress} = manifest;
-  // Derived from the run's points (§5) when a summary has it; the stored
-  // progress, which counts configurations, until then.
+  // Derived from the run's points (§5) once a summary has it. The stored
+  // progress, which counts configurations, is never shown as counts.
   const derived =
     pointProgress.current?.rid === manifest.id
       ? pointProgress.current.point_progress
@@ -747,7 +749,13 @@ export function HostedReport({runKey}) {
             unit="points"
           />
         ) : (
-          <RunProgress progress={progress} live={report.live === true} />
+          <PendingProgress
+            loading={scope !== null && !received && !summaryError}
+            total={progress?.points ?? progress?.total ?? 0}
+            startedAt={progress?.started_at}
+            live={report.live === true}
+            retry={scope !== null && summaryError ? retrySummary : null}
+          />
         )}
         <Tabs
           value={JSON.stringify(group)}
