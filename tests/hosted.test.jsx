@@ -43,7 +43,7 @@ const rows = groups.flatMap(([, group], g) =>
   ),
 );
 const paramKeys = [['size', 'launch', '__proto__', 'constructor', '10', '2']];
-const manifest = (revision, state = 'running', completed = 12, updatedAt) => ({
+const manifest = (revision, state = 'running', updatedAt) => ({
   id: 7,
   revision,
   state,
@@ -53,7 +53,7 @@ const manifest = (revision, state = 'running', completed = 12, updatedAt) => ({
   group_order: ['a', 'b'],
   benchmark_keys: ['gemm'],
   param_keys: paramKeys,
-  progress: {total: 24, completed, running: 0},
+  progress: {total: 24, completed: 12, running: 0, started_at: '2026-11-24T15:00:00Z'},
   benchmarks,
   plots: {a: [[0, 2]], b: [[0, 2]]},
 });
@@ -180,11 +180,15 @@ function stubApi(state) {
       runs: [{key: 'demo', title: 'Hosted fixture', state: 'running', updated_at: new Date().toISOString()}],
     };
     else if (path === 'api/v1/runs/demo') {
-      body = manifest(state.revision, state.state, state.completed, state.updatedAt);
+      body = manifest(state.revision, state.state, state.updatedAt);
       body.project = {key: 'mgpusim', name: 'MGPUSim'};
       if (state.headline) body.report = {...report, groups: Object.fromEntries(
         Object.entries(report.groups).map(([key, group]) =>
           [key, state.headline.includes(key) ? {...group, headline: true} : group]))};
+      if (state.title) body.report = {...body.report, title: state.title};
+      if (state.finished) body.report = {...body.report, live: false};
+      if (state.noGroups)
+        Object.assign(body, {report: {...report, groups: {}}, group_ids: {}, group_order: [], plots: {}});
       if (state.deepLink) body.plots.b = [[0, 8]];
       if (state.launchGroup) {
         const gemm = body.benchmarks.gemm;
@@ -447,7 +451,7 @@ test('a live summary is re-requested only after new data and the interval', asyn
 
 test('a failed manifest poll is shown and polling continues', async () => {
   vi.useFakeTimers({shouldAdvanceTime: true});
-  const state = {revision: 1, completed: 12, computedAt: new Date().toISOString(), failures: []};
+  const state = {revision: 1, computedAt: new Date().toISOString(), failures: []};
   stubApi(state);
   mount(<HostedReport runKey="demo" />);
   await screen.findByText('Overview · Accuracy summary');
@@ -456,10 +460,10 @@ test('a failed manifest poll is shown and polling continues', async () => {
   expect(await screen.findByText('Update failed: Network down')).toBeTruthy();
   expect(screen.getByRole('button', {name: 'Retry'})).toBeTruthy();
   state.revision = 2;
-  state.completed = 18;
+  state.title = 'Run 18';
   await vi.advanceTimersByTimeAsync(10_000);
   await waitFor(() => expect(screen.queryByText(/Update failed/)).toBeNull());
-  expect(screen.getAllByText((_, el) => el?.textContent === '18').length).toBeGreaterThan(0);
+  expect(screen.getByRole('heading', {name: 'Run 18'})).toBeTruthy();
   vi.useRealTimers();
 });
 
@@ -540,13 +544,13 @@ test('a failed plot refresh keeps the older page, marked stale, until Retry', as
 
 test('hiding and resuming during a pending poll keeps one chain and never rolls back', async () => {
   vi.useFakeTimers({shouldAdvanceTime: true});
-  const state = {revision: 1, completed: 12, computedAt: new Date().toISOString(), holds: []};
+  const state = {revision: 1, computedAt: new Date().toISOString(), holds: []};
   const calls = stubApi(state);
   mount(<HostedReport runKey="demo" />);
   await screen.findByText('Overview · Accuracy summary');
   const polls = () => calls.filter((c) => c === 'api/v1/runs/demo').length;
   const gate = deferred();
-  state.holds.push({match: 'api/v1/runs/demo', promise: gate.promise, answer: {revision: 3, completed: 20}});
+  state.holds.push({match: 'api/v1/runs/demo', promise: gate.promise, answer: {revision: 3, title: 'Run 20'}});
   await advance(10);
   expect(polls()).toBe(2);
   setVisibility('hidden');
@@ -554,15 +558,15 @@ test('hiding and resuming during a pending poll keeps one chain and never rolls 
   await advance(1);
   expect(polls()).toBe(2); // the pending request is the only one
   gate.resolve();
-  await waitFor(() => expect(screen.getByText('20')).toBeTruthy());
+  await waitFor(() => expect(screen.getByRole('heading', {name: 'Run 20'})).toBeTruthy());
   // An older revision arriving later is ignored.
-  Object.assign(state, {revision: 2, completed: 16});
+  Object.assign(state, {revision: 2, title: 'Run 16'});
   await advance(10);
   expect(polls()).toBe(3);
   await advance(10);
   expect(polls()).toBe(4);
-  expect(screen.getByText('20')).toBeTruthy();
-  expect(screen.queryByText('16')).toBeNull();
+  expect(screen.getByRole('heading', {name: 'Run 20'})).toBeTruthy();
+  expect(screen.queryByText('Run 16')).toBeNull();
 });
 
 test('a summary behind the manifest is re-requested at most once per poll', async () => {
@@ -762,25 +766,105 @@ test('refreshed rows clear a pinned point; a failed refresh keeps it', async () 
   expect(details()).toBeNull();
 });
 
-test('the progress card shows the summary point progress, labelled in points', async () => {
-  const held = deferred();
-  stubApi({
-    revision: 1,
-    computedAt: new Date().toISOString(),
-    pointProgress: {total: 30, completed: 20, running: 3, failed: 2, queued: 5},
-    holds: [{match: 'api/v1/runs/demo/summary', promise: held.promise}],
+describe('the progress card', () => {
+  const pointProgress = {total: 30, completed: 20, running: 3, failed: 2, queued: 5};
+  const live = (extra) => ({revision: 1, computedAt: new Date().toISOString(), pointProgress, ...extra});
+  const held = (promise) => [{match: 'api/v1/runs/demo/summary', promise}];
+  const card = () => screen.getByRole('region', {name: 'Run progress'});
+  const skeletons = () => card().querySelectorAll('.mantine-Skeleton-root');
+  const loading = () => screen.queryByText('Loading run progress');
+  const retry = () => within(card()).queryByRole('button', {name: 'Retry run progress'});
+
+  test('is a placeholder until the summary gives the point progress', async () => {
+    const gate = deferred();
+    stubApi(live({holds: held(gate.promise)}));
+    mount(<HostedReport runKey="demo" />);
+    expect((await screen.findByText('Loading run progress')).getAttribute('role')).toBe('status');
+    expect(card().getAttribute('aria-busy')).toBe('true');
+    expect(loading().closest('[aria-busy]')).toBeNull();
+    expect(skeletons()).toHaveLength(6);
+    for (const skeleton of skeletons()) expect(skeleton.closest('[aria-hidden="true"]')).toBeTruthy();
+    // No count is shown, only the known start time.
+    const text = card().textContent;
+    expect(text).toBe('Run progressCompletedRunningFailedNot startedStarted ' +
+      new Date('2026-11-24T15:00:00Z').toLocaleString());
+    gate.resolve();
+    expect(await screen.findByText('30 points')).toBeTruthy();
+    expect(loading()).toBeNull();
+    expect(card().hasAttribute('aria-busy')).toBe(false);
+    expect(skeletons()).toHaveLength(0);
+    const count = (label) =>
+      within(card()).getByText(label).closest('li').querySelector('strong').textContent;
+    expect([count('Completed'), count('Running'), count('Failed'), count('Not started')]).toEqual(
+      ['20', '3', '2', '5'],
+    );
   });
-  mount(<HostedReport runKey="demo" />);
-  // The stored progress counts configurations until the summary arrives.
-  const card = await screen.findByRole('region', {name: 'Run progress'});
-  expect(within(card).getByText('24 configurations')).toBeTruthy();
-  held.resolve();
-  expect(await within(card).findByText('30 points')).toBeTruthy();
-  const count = (label) =>
-    within(card).getByText(label).closest('li').querySelector('strong').textContent;
-  expect([count('Completed'), count('Running'), count('Failed'), count('Not started')]).toEqual(
-    ['20', '3', '2', '5'],
-  );
+
+  test('of a finished run is a placeholder of the same items', async () => {
+    const gate = deferred();
+    stubApi(live({state: 'completed', finished: true, holds: held(gate.promise)}));
+    mount(<HostedReport runKey="demo" />);
+    await screen.findByText('Loading run progress');
+    const labels = () => [...card().querySelectorAll('.progress-item > span')].map((el) => el.textContent);
+    const pending = labels();
+    expect(skeletons()).toHaveLength(4);
+    expect(card().textContent).not.toMatch(/\b12\b|24 /);
+    gate.resolve();
+    expect(await screen.findByText('20 / 30 points')).toBeTruthy();
+    expect(labels()).toEqual(pending);
+    expect(skeletons()).toHaveLength(0);
+  });
+
+  test('says when the summary failed, until a retry succeeds', async () => {
+    stubApi(live({failures: [{match: '/summary'}]}));
+    mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText('Run progress unavailable')).toBeTruthy();
+    expect(loading()).toBeNull();
+    expect(skeletons()).toHaveLength(0);
+    fireEvent.click(retry());
+    expect(await screen.findByText('30 points')).toBeTruthy();
+    expect(screen.queryByText('Run progress unavailable')).toBeNull();
+  });
+
+  test('does not load without a scope or without point progress', async () => {
+    const gate = deferred();
+    stubApi(live({noGroups: true, holds: held(gate.promise)}));
+    const {unmount} = mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText('Run progress unavailable')).toBeTruthy();
+    expect([loading(), retry()]).toEqual([null, null]);
+    unmount();
+
+    stubApi(live({pointProgress: undefined}));
+    mount(<HostedReport runKey="demo" />);
+    await screen.findByText('Overview · Accuracy summary');
+    expect(screen.getByText('Run progress unavailable')).toBeTruthy();
+    expect([loading(), retry()]).toEqual([null, null]);
+  });
+
+  test('keeps the newest counts while another scope loads or fails', async () => {
+    const gate = deferred();
+    const state = live({failures: []});
+    stubApi(state);
+    mount(<HostedReport runKey="demo" />);
+    await screen.findByText('30 points');
+    state.holds = held(gate.promise);
+    fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
+    expect(screen.getByText('Loading summary')).toBeTruthy();
+    expect(screen.getByText('30 points')).toBeTruthy();
+    expect(loading()).toBeNull();
+    state.failures.push({match: '/summary'});
+    fireEvent.click(screen.getByRole('tab', {name: 'Device B'}));
+    expect((await screen.findByRole('alert')).textContent).toContain('Server busy');
+    expect(screen.getByText('30 points')).toBeTruthy();
+  });
+
+  test('does not wait for the manifest to reach the summary', async () => {
+    // A quiet run no longer polls, so its manifest may stay behind.
+    stubApi(live({summaryRevision: 2, updatedAt: new Date(Date.now() - 3600_000).toISOString()}));
+    mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText('30 points')).toBeTruthy();
+    expect(screen.getByText('Loading summary')).toBeTruthy();
+  });
 });
 
 test('Download CSV pages every plot and saves one file named after the run', async () => {
