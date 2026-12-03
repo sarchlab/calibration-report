@@ -131,12 +131,9 @@ function ChartFrame({
 }) {
   const [expanded, setExpanded] = useState(false);
   const collapse = useCallback(() => setExpanded(false), []);
-  // Following a report link (such as "Show in chart") leaves the overlay.
-  useEffect(() => {
-    if (!expanded) return;
-    window.addEventListener('hashchange', collapse);
-    return () => window.removeEventListener('hashchange', collapse);
-  }, [expanded, collapse]);
+  // Following "Show in chart" from the overlay leaves it.
+  const {onJump} = usePoints();
+  useEffect(() => (expanded && onJump ? onJump(collapse) : undefined), [expanded, onJump, collapse]);
   return (
     <>
       <div className="scale-controls" role="group" aria-label="Chart controls">

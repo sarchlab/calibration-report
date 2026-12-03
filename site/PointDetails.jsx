@@ -320,6 +320,12 @@ export function PointProvider({
   const pendingScroll = useRef(null),
     pendingFocus = useRef(null),
     focusDetails = useRef(false);
+  // Called when a "Show in chart" link is followed in this tab.
+  const jumpListeners = useRef(new Set());
+  const onJump = useCallback((listener) => {
+    jumpListeners.current.add(listener);
+    return () => jumpListeners.current.delete(listener);
+  }, []);
   // A new reset key (data revision, view or theme) drops the selection
   // before anything renders it against the new data.
   const [shownResetKey, setShownResetKey] = useState(resetKey);
@@ -495,6 +501,7 @@ export function PointProvider({
     benchmarks,
     groups,
     request,
+    onJump,
   };
   const description = selection?.points[selection.index]?.description;
   const href = selection?.linked && description && pointHref?.(description);
@@ -538,10 +545,19 @@ export function PointProvider({
           <a
             className="point-jump"
             href={href}
-            onClick={() => {
+            onClick={(event) => {
+              // A modified click opens the link elsewhere: this tab stays.
+              if (event.defaultPrevented || event.button !== 0 || event.metaKey ||
+                  event.ctrlKey || event.shiftKey || event.altKey)
+                return;
+              event.preventDefault();
               // Back then returns to this summary chart, in its view.
               if (selection.anchor)
                 window.history.replaceState(window.history.state, '', '#' + selection.anchor);
+              // Leaving the summary: its expanded chart and pin close.
+              for (const listener of jumpListeners.current) listener();
+              close();
+              window.location.hash = href;
             }}
           >
             Show in chart

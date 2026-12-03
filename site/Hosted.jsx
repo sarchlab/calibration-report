@@ -589,12 +589,15 @@ export function HostedReport({runKey}) {
   // A point target once its chart is located: {target, chartKey, anchor}.
   const [jump, setJump] = useState(null);
   const [notice, setNotice] = useState(null);
-  // The closest view to a point no longer in the report: its benchmark.
-  const fallBack = useCallback((point) => {
+  // The closest view to a point no longer in the report (or not located):
+  // its benchmark.
+  const fallBack = useCallback((point, located = true) => {
     const {group, name} = point;
     setJump(null);
     redirect(point, {id: benchmarkAnchor(group, name), kind: 'benchmark', group, name});
-    setNotice('The linked point is no longer in this report; showing its benchmark.');
+    setNotice(located
+      ? 'The linked point is no longer in this report; showing its benchmark.'
+      : 'Could not locate the linked point; showing its benchmark.');
   }, [redirect]);
   const [pages, setPages] = useState(() => new Map());
   const rid = manifest?.id;
@@ -634,13 +637,18 @@ export function HostedReport({runKey}) {
           setJump({target, chartKey, anchor: chartAnchor(group, name, chartKey, target.unit)});
       },
       (error) => {
-        if (controller.signal.aborted || (error.status !== 400 && error.status !== 404)) return;
-        if (!point) cancelTarget(target);
-        else fallBack(target);
+        if (controller.signal.aborted) return;
+        // A replaced run: the new manifest's rid locates the target again.
+        if (error instanceof ReplacedRun) refresh();
+        else if (error.status === 400 || error.status === 404) {
+          if (!point) cancelTarget(target);
+          else fallBack(target);
+        }
+        else if (point) fallBack(target, false);
       },
     );
     return () => controller.abort();
-  }, [target, cancelTarget, fallBack, rid, revision, completed, groupExists, targetBenchmark, runKey]);
+  }, [target, cancelTarget, fallBack, refresh, rid, revision, completed, groupExists, targetBenchmark, runKey]);
   const [preferences, setPreferences] = useState(() => new Map());
   const setPreference = useCallback(
     (key, value) =>

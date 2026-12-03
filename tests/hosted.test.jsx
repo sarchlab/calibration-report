@@ -278,6 +278,9 @@ function stubApi(state) {
     else if (path.includes('/plots') && state.launchOrdinal) body = ordinalPage(query.get('group'));
     else if (path.includes('/plots')) {
       body = plotPage(query.get('group'), state.bump, state.launchGroup, state.pageParams === 'same');
+      // With `pageDropX`, the page lacks the points at that x.
+      if (state.pageDropX !== undefined)
+        body.plots = body.plots.map((p) => ({...p, rows: p.rows.filter((row) => row.x !== state.pageDropX)}));
       // With `plotRevisions`, a page comes in two chunks, each answered at
       // the next listed revision.
       if (state.plotRevisions) {
@@ -439,6 +442,84 @@ describe('Show in chart', () => {
       expect(document.getElementById(benchmarkAnchor('a', 'gemm'))?.hasAttribute('data-current-permalink')).toBe(true));
     expect(screen.getByRole('tab', {selected: true}).textContent).toBe('Device A');
     expect(details()).toBeNull();
+  });
+
+  // Pins group A's largest error from its summary: plot 11 at x 1.
+  const pinGroupSummaryPoint = async () => {
+    fireEvent.click(await screen.findByRole('tab', {name: 'Device A'}));
+    await screen.findByText('Device A accuracy summary');
+    await pinSummaryPoint();
+    expect(document.body.classList.contains('point-details-open')).toBe(true);
+  };
+
+  test('a modified or cancelled click opens the link elsewhere and leaves this tab', async () => {
+    stubApi({revision: 1, pageParams: true, computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    await pinGroupSummaryPoint();
+    const replace = vi.spyOn(window.history, 'replaceState');
+    // Stands in for the browser, which opens these in another tab or window.
+    const stay = (event) => event.preventDefault();
+    document.addEventListener('click', stay);
+    try {
+      for (const init of [{ctrlKey: true}, {metaKey: true}, {shiftKey: true}, {altKey: true}, {button: 1}]) {
+        fireEvent.click(link(), init);
+        expect(replace).not.toHaveBeenCalled();
+        expect(link()).toBeTruthy();
+      }
+      document.removeEventListener('click', stay);
+      // A click another handler cancelled.
+      const cancel = (event) => event.preventDefault();
+      document.addEventListener('click', cancel, true);
+      fireEvent.click(link());
+      document.removeEventListener('click', cancel, true);
+      expect(replace).not.toHaveBeenCalled();
+      expect(link()).toBeTruthy();
+      expect(window.location.hash).toBe('');
+    } finally {
+      document.removeEventListener('click', stay);
+      replace.mockRestore();
+    }
+  });
+
+  test('a failed same-group jump closes the source pin and shows the summary', async () => {
+    stubApi({revision: 1, pageParams: true, locateMissing: true, computedAt: new Date().toISOString()});
+    const {unmount} = mount(<HostedReport runKey="demo" />);
+    await pinGroupSummaryPoint();
+    fireEvent.click(link());
+    expect(await screen.findByText(/no longer in this report; showing its benchmark/)).toBeTruthy();
+    expect(details()).toBeNull();
+    expect(document.body.classList.contains('point-details-open')).toBe(false);
+    unmount();
+
+    window.history.replaceState(null, '', window.location.pathname);
+    stubApi({revision: 1, pageParams: true, pageDropX: 1, computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    await pinGroupSummaryPoint();
+    fireEvent.click(link());
+    expect(await screen.findByText('The linked point is no longer in this chart.')).toBeTruthy();
+    expect(details()).toBeNull();
+    expect(document.body.classList.contains('point-details-open')).toBe(false);
+  });
+
+  test('a locator failure on a completed run falls back to the benchmark', async () => {
+    window.history.replaceState(null, '', '#' + pointAnchor('a', 'gemm', 10, 1, 'ns', 'sim'));
+    stubApi({revision: 1, state: 'completed', failures: [{match: 'point='}], computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText('Could not locate the linked point; showing its benchmark.')).toBeTruthy();
+    await waitFor(() =>
+      expect(document.getElementById(benchmarkAnchor('a', 'gemm'))?.hasAttribute('data-current-permalink')).toBe(true));
+    expect(details()).toBeNull();
+  });
+
+  test('other report links leave an expanded chart open', async () => {
+    stubApi({revision: 1, computedAt: new Date().toISOString()});
+    render(<MantineProvider env="test"><HostedReport runKey="demo" /></MantineProvider>);
+    fireEvent.click(await screen.findByRole('button', {name: /^Expand S-curve/}));
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    window.history.pushState(null, '', '#' + summaryAnchor(null, 'cdf'));
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getByRole('dialog')).toBeTruthy();
   });
 
   test('falls back to the benchmark when the chart no longer draws the linked unit', async () => {
