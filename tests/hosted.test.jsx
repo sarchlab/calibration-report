@@ -251,6 +251,13 @@ function stubApi(state) {
         state.pairsLimit,
       );
       body = pages.find((page) => page.offset === Number(query.get('offset') ?? 0));
+      // With `pairsRenumber`, other plots with the same parameters and
+      // measurements: each plot id plus 1000.
+      if (state.pairsRenumber && body) body = {
+        ...body,
+        plots: Object.fromEntries(Object.entries(body.plots).map(([id, plot]) => [Number(id) + 1000, plot])),
+        samples: {...body.samples, plot: body.samples.plot.map((id) => id + 1000)},
+      };
       if (state.pairsTooLarge)
         return {ok: false, status: 413, json: async () => ({error: 'Full data too large; the summary keeps its sample'})};
     }
@@ -1431,6 +1438,24 @@ describe('expanded summary charts across revisions and selections', () => {
     await waitFor(() => expect(screen.queryByText('Loading full data…')).toBeNull());
     expect(within(screen.getByRole('dialog')).getByRole('group', {name: 'Point details'}).textContent)
       .toContain('12 / 12');
+  });
+
+  test('a pin on a plot that full data draws as another plot closes', async () => {
+    const held = deferred();
+    stubApi({
+      revision: 1,
+      computedAt: new Date().toISOString(),
+      pairsRenumber: true,
+      holds: [{match: 'api/v1/runs/demo/pairs', promise: held.promise}],
+    });
+    testMount(<HostedReport runKey="demo" />);
+    const canvas = await overlay('S-curve');
+    zoomIn(canvas);
+    expect(lastPoint(canvas).textContent).toContain('12 / 12');
+    held.resolve();
+    await waitFor(() => expect(screen.queryByText('Loading full data…')).toBeNull());
+    // Same measurements and parameters, but other plot ids.
+    expect(within(screen.getByRole('dialog')).queryByRole('group', {name: 'Point details'})).toBeNull();
   });
 
   test('a pairs request finishing late leaves details pinned elsewhere alone', async () => {

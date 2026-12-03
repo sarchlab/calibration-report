@@ -188,11 +188,12 @@ const OVERLAY_TEXT_SCALE = 1.25;
 // Room under the overlay canvas for its hint line.
 const OVERLAY_HINT_HEIGHT = 24;
 // The same drawn row: the same object, or a summary comparison of the same
-// point, values and rank (the sample and the full data decode their own
-// objects), so a pin survives full data that draws the same points.
+// plot (its exact id, where decoded parameters may round), point, values and
+// rank (the sample and the full data decode their own objects), so a pin
+// survives full data that draws the same points.
 function sameRow(a, b) {
   if (a === b) return true;
-  if (!a?.point || !b?.point || a.id !== b.id) return false;
+  if (!a?.point || !b?.point || a.id !== b.id || a.plot !== b.plot) return false;
   return (
     a.actual === b.actual &&
     a.prediction === b.prediction &&
