@@ -330,6 +330,21 @@ function chartKeyText(params, ordinal) {
   return ordinal ? `jsonb_build_array(${exact}, x)::text` : `${exact}::text`;
 }
 
+// A `point` token: [plot id, x], a non-negative safe integer and a finite
+// number, else a 400.
+function parsePointToken(token) {
+  let point;
+  try {
+    point = JSON.parse(token);
+  } catch {
+    point = null;
+  }
+  if (!Array.isArray(point) || point.length !== 2 || !Number.isSafeInteger(point[0]) ||
+      point[0] < 0 || typeof point[1] !== 'number' || !Number.isFinite(point[1]))
+    throw new HttpError(400, 'Invalid point');
+  return point;
+}
+
 async function plotPage(pool, key, query) {
   const rid = query.get('rid');
   const groupKey = query.get('group');
@@ -380,14 +395,16 @@ async function plotPage(pool, key, query) {
            FROM cr.plots WHERE group_id = $1 AND benchmark_id = $2 AND visible`;
       if (ordinal) scope.push(drawnStates);
       const params = ordinal ? "params - 'launch'" : chartKey;
-      // `locate` names a chart by its chart_key; `point` by one of its points,
-      // [non_scaling_params, x], and also answers the chart_key. A plot's
-      // params are compared whole (JSONB equality ignores numeric scale, as
-      // chartKeyText does); x matters only where a chart is one x.
+      // `locate` names a chart by its chart_key; `point` by one of its
+      // points, [plot id, x] (the plot that a summary sample names), and also
+      // answers the chart_key. x matters only where a chart is one x. Plot
+      // ids are run-scoped: `visible` holds only this run's plots.
       const byPoint = !query.has('locate') && query.has('point');
       if (query.has('locate') || byPoint) {
+        const point = byPoint && parsePointToken(query.get('point'));
+        const first = scope.length + 1;
         const match = byPoint
-          ? `params = (token -> 0)` + (ordinal ? ` AND x = (token ->> 1)::float8` : '')
+          ? `id = $${first}::bigint` + (ordinal ? ` AND x = $${first + 1}::float8` : '')
           : ordinal
             ? `(${params}) = (token -> 0) AND x = (token ->> 1)::float8`
             : `(${params}) = token`;
@@ -398,11 +415,11 @@ async function plotPage(pool, key, query) {
             `WITH visible AS (${visible}), ranked AS (
                SELECT chart, (row_number() OVER (ORDER BY chart) - 1)::int AS index
                FROM visible GROUP BY chart),
-             wanted AS (SELECT $${scope.length + 1}::jsonb AS token),
+             wanted AS (SELECT ${byPoint ? 'NULL' : `$${first}`}::jsonb AS token),
              found AS (SELECT chart, params, x FROM visible CROSS JOIN wanted WHERE ${match} LIMIT 1)
              SELECT index${byPoint ? `, ${chartKeyText(params, ordinal)} AS chart_key` : ''}
              FROM ranked JOIN found USING (chart)`,
-            [...scope, query.get(byPoint ? 'point' : 'locate')],
+            [...scope, ...(byPoint ? (ordinal ? point : [point[0]]) : [query.get('locate')])],
           );
         } catch (error) {
           if (error.code?.startsWith('22')) throw new HttpError(400, 'Invalid chart');

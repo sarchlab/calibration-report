@@ -17,10 +17,11 @@ export const chartAnchor = (group, benchmark, parameters, unit) =>
   targetHash(['chart', group, benchmark, parameters, unit]);
 export const summaryAnchor = (scope, chart, unit = null) =>
   targetHash(['summary', scope, chart, unit]);
-// A point of a benchmark chart, by its group, benchmark, non_scaling_params
-// and x; `unit` and `series` name the plot and curve to select it in.
-export const pointAnchor = (group, benchmark, parameters, x, unit, series) =>
-  targetHash(['point', group, benchmark, parameters, x, unit, series]);
+// A point of a benchmark chart, by its group, benchmark, plot id (exact and
+// run-scoped) and x; `unit` and `series` name the plot and curve to select
+// it in.
+export const pointAnchor = (group, benchmark, plot, x, unit, series) =>
+  targetHash(['point', group, benchmark, plot, x, unit, series]);
 
 function readTarget() {
   const id = window.location.hash.slice(1);
@@ -32,9 +33,9 @@ function readTarget() {
       JSON.parse(new TextDecoder().decode(bytes));
     if (typeof name !== 'string') return null;
     if (kind === 'point' && typeof group === 'string' && Number.isFinite(x) &&
-        parameters && typeof parameters === 'object' && !Array.isArray(parameters) &&
+        Number.isSafeInteger(parameters) && parameters >= 0 &&
         typeof unit === 'string' && typeof series === 'string')
-      return {id, kind, group, name, parameters, x, unit, series};
+      return {id, kind, group, name, plot: parameters, x, unit, series};
     if (kind === 'summary' && (group === null || typeof group === 'string'))
       return {id, kind, group, name};
     if (typeof group === 'string' &&
@@ -67,16 +68,19 @@ export function useReportTarget() {
   }, []);
   useEffect(() => {
     if (!target || target.kind === 'point') return;
+    // A target hidden for now (the desktop summary under pinned details)
+    // is scrolled to once it shows.
     const find = () => {
       const heading = document.getElementById(target.id);
-      if (!heading) return;
+      if (!heading || heading.checkVisibility?.() === false) return;
       observer.disconnect();
       heading.setAttribute('data-current-permalink', '');
       heading.scrollIntoView?.({block: 'start'});
       cancelTarget(target);
     };
     const observer = new MutationObserver(find);
-    observer.observe(document.body, {childList: true, subtree: true});
+    // Classes too: the body's tell when pinned details close.
+    observer.observe(document.body, {childList: true, subtree: true, attributeFilter: ['class']});
     find();
     return () => observer.disconnect();
   }, [target, cancelTarget]);

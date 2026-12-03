@@ -297,10 +297,11 @@ export function PointDescription({description, benchmarks, groups}) {
   );
 }
 
-// `request` ({anchor, matches(row, series), done(found)}), when given, asks
-// the benchmark chart whose anchor is `anchor` to select its point that
+// `request` ({anchor, matches(row, series), done(found), ...}), when given,
+// asks the benchmark chart whose anchor is `anchor` to select its point that
 // `matches` and focus its details; `pointHref(description)` gives the
-// "Show in chart" link of a summary point, or null.
+// "Show in chart" link of a point of a `linked` (summary) plot, or null. A
+// new non-null `dismiss` (a restored summary target) closes the details.
 export function PointProvider({
   children,
   benchmarks,
@@ -309,6 +310,7 @@ export function PointProvider({
   resetKey,
   request = null,
   pointHref = null,
+  dismiss = null,
 }) {
   const [selection, setSelection] = useState(null);
   const [hover, setHover] = useState(null);
@@ -356,6 +358,10 @@ export function PointProvider({
     setSelection(null);
     setHover(null);
   }, []);
+  // Before the summary shows again (the desktop hides it under details).
+  useLayoutEffect(() => {
+    if (dismiss) close();
+  }, [dismiss, close]);
   const removePlot = useCallback(
     (id) => {
       if (selectedRef.current?.id === id) close();
@@ -491,7 +497,7 @@ export function PointProvider({
     request,
   };
   const description = selection?.points[selection.index]?.description;
-  const href = selection?.summary && description && pointHref?.(description);
+  const href = selection?.linked && description && pointHref?.(description);
   // A plot with a `detailsTarget` (an expanded chart) shows its pinned
   // details inside that element, within the chart's dialog.
   const detailsTarget = selection?.detailsTarget?.current;

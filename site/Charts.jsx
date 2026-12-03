@@ -152,7 +152,8 @@ function ChartFrame({
           <ExpandIcon />
         </ActionIcon>
       </div>
-      <PlotCanvas spec={spec} theme={theme} summary={summary} anchor={anchor ?? holder} />
+      <PlotCanvas spec={spec} theme={theme} summary={summary} linked={summary}
+        anchor={anchor ?? holder} />
       {/* Escape is handled by ChartOverlay; the page scroll lock is CSS, so
           the pinned point panel (z-index 10, outside the modal) still scrolls. */}
       <Modal
@@ -175,6 +176,8 @@ function ChartFrame({
           legend={legend}
           fullData={fullData}
           onClose={collapse}
+          linked={summary}
+          anchor={summary ? anchor ?? holder : null}
         />
       </Modal>
     </>
@@ -223,7 +226,8 @@ const STALE_PAIRS_RETRIES = [2000, 4000, 8000];
 // zoomed. Superseded results are ignored. The full data is drawn only when
 // its revision equals `revision`; otherwise, meanwhile, after a failure, and
 // at the reset view, the overlay draws `spec` (the sample).
-function ChartOverlay({spec, theme, controls, legend, fullData, onClose}) {
+// `linked` and `anchor`: those of the summary chart it expands, if any.
+function ChartOverlay({spec, theme, controls, legend, fullData, onClose, linked, anchor}) {
   const {selection, close} = usePoints();
   // A zoom belongs to the axis scales it was made on: changing a scale
   // discards it. Changing the view dismisses point details, as scales do.
@@ -346,6 +350,8 @@ function ChartOverlay({spec, theme, controls, legend, fullData, onClose}) {
           size={size}
           pixelRatio={pixelRatio}
           detailsTarget={detailsTarget}
+          linked={linked}
+          anchor={anchor}
         />
       </div>
       {legend}
@@ -363,6 +369,8 @@ export function PlotCanvas({
   spec,
   theme,
   summary = false,
+  // Whether its points link to their benchmark charts ("Show in chart").
+  linked = false,
   view = null,
   onViewChange,
   size = null,
@@ -501,7 +509,7 @@ export function PlotCanvas({
     node.addEventListener('wheel', wheel, {passive: false});
     return () => node.removeEventListener('wheel', wheel);
   }, [zoomable, allowed]);
-  const plot = {id, canvas, wrapper, points, summary, detailsTarget, anchor};
+  const plot = {id, canvas, wrapper, points, summary, linked, detailsTarget, anchor};
   // A requested point of this chart (PointProvider `request`): scroll to the
   // chart, select the point and focus its details, or report it missing.
   const latestPlot = useRef(plot);
@@ -898,6 +906,7 @@ export function Benchmark({
   setPagination,
 }) {
   const window = pageWindow(count, pagination, 6);
+  const {request} = usePoints();
   const benchmarkWide = useMemo(
     () =>
       paged
@@ -973,6 +982,13 @@ export function Benchmark({
       },
     );
   }, [sourceSeries, paged, window.start, window.end, meta, theme, id, parameterOrder]);
+  // A requested point whose chart this loaded page lacks, or draws without
+  // the requested unit (its plot gone): the request falls back.
+  useEffect(() => {
+    if (!paged || !request || request.group !== groupId || request.benchmark !== id) return;
+    const chart = series.find((group) => group.parameters === request.chartKey);
+    if (!chart?.plots.some((plot) => plot.unit === request.unit)) request.missing();
+  }, [paged, request, groupId, id, series]);
   const anchor = benchmarkAnchor(groupId, id);
   const axisUnit = meta.params[meta.scaling_param].unit;
   const xLabel =

@@ -100,7 +100,8 @@ function summary(scope, revision, computedAt, limits = summaryLimits, fft = fals
     ...buildSummary({
       rows: [...rows, ...(fft ? fftRows : [])].filter((row) => keys.includes(row.group)).map((row) =>
         pageParams && row.benchmark === 'gemm'
-          ? {...row, non_scaling_params: plotPage(row.group).plots[row.non_scaling_params.launch].non_scaling_params}
+          ? {...row, non_scaling_params: plotPage(row.group, 0, false, pageParams === 'same')
+            .plots[row.non_scaling_params.launch].non_scaling_params}
           : row),
       benchmarks: fft ? {...benchmarks, fft: fftMeta} : benchmarks,
       groups: scoped,
@@ -109,21 +110,25 @@ function summary(scope, revision, computedAt, limits = summaryLimits, fft = fals
   };
 }
 // With `launchGroup`, both launches belong to launch group `k`, one chart.
-function plotPage(group, bump = 0, launchGroup = false) {
+// With `sameParams`, both plots have parameters that decode alike, though
+// their exact chart keys differ (integers beyond 2^53).
+function plotPage(group, bump = 0, launchGroup = false, sameParams = false) {
+  const g = groups.findIndex(([, key]) => key === group);
   const plots = [0, 1].map((launch) => {
     const plotRows = rows
       .filter((row) => row.group === group && row.non_scaling_params.launch === launch)
       .filter(isVisibleRow)
       .map(({plot, ...point}) => ({...point, values: {...point.values, sim: point.values.sim + bump}}));
     // jsonb key order, and keys that object literals cannot hold.
-    const params = JSON.parse(
+    const exact = `{"10":900719925474099${2 + launch}}`;
+    const params = sameParams ? JSON.parse(exact) : JSON.parse(
       `{"2":"d","10":"c","constructor":"b","__proto__":"a","launch":${launch}` +
         (launchGroup ? ',"launch_group":"k"}' : '}'),
     );
     return {
-      id: 100 + launch,
+      id: 10 + 2 * g + launch,
       chart: launchGroup ? 100 : 100 + launch,
-      chart_key: JSON.stringify(chartParams(params)),
+      chart_key: sameParams ? exact : JSON.stringify(chartParams(params)),
       non_scaling_params: params,
       rows: plotRows.map((row) => ({...row, non_scaling_params: params})),
     };
@@ -201,6 +206,12 @@ function stubApi(state) {
         body.plots = {a: [[0, 1]], b: [[0, 1]]};
       }
       if (state.launchOrdinal) body.plots = {a: [[0, 3]], b: [[0, 3]]};
+      // A second unit, whose plots have no rows.
+      if (state.twoUnits) body.benchmarks = {gemm: {...body.benchmarks.gemm, values: {
+        ...body.benchmarks.gemm.values,
+        hw2: {name: 'Measured ms', unit: 'ms', role: 'hardware_measurement'},
+        sim2: {name: 'Simulated ms', unit: 'ms', role: 'simulator_output'},
+      }}};
       if (state.manifestFft) {
         body.benchmarks = {...body.benchmarks, fft: fftMeta};
         body.benchmark_keys = [...body.benchmark_keys, 'fft'];
@@ -244,12 +255,14 @@ function stubApi(state) {
         return {ok: false, status: 413, json: async () => ({error: 'Full data too large; the summary keeps its sample'})};
     }
     else if (path.includes('/plots') && query.has('point')) {
-      // The chart of a point: its index on the benchmark's only page.
+      // The chart of a point's plot: its index on the benchmark's only page.
       if (state.locateMissing)
         return {ok: false, status: 404, json: async () => ({error: 'Unknown chart'})};
-      const [params] = JSON.parse(query.get('point'));
-      const {plots} = plotPage(query.get('group'), 0, state.launchGroup);
-      const plot = plots.find((p) => JSON.stringify(p.non_scaling_params) === JSON.stringify(params));
+      const [id, x] = JSON.parse(query.get('point'));
+      if (!Number.isSafeInteger(id) || !Number.isFinite(x))
+        return {ok: false, status: 400, json: async () => ({error: 'Invalid point'})};
+      const {plots} = plotPage(query.get('group'), 0, state.launchGroup, state.pageParams === 'same');
+      const plot = plots.find((p) => p.id === id);
       if (!plot) return {ok: false, status: 404, json: async () => ({error: 'Unknown chart'})};
       const charts = [...new Set(plots.map((p) => p.chart))];
       body = {index: charts.indexOf(plot.chart), chart_key: plot.chart_key};
@@ -264,7 +277,7 @@ function stubApi(state) {
     }
     else if (path.includes('/plots') && state.launchOrdinal) body = ordinalPage(query.get('group'));
     else if (path.includes('/plots')) {
-      body = plotPage(query.get('group'), state.bump, state.launchGroup);
+      body = plotPage(query.get('group'), state.bump, state.launchGroup, state.pageParams === 'same');
       // With `plotRevisions`, a page comes in two chunks, each answered at
       // the next listed revision.
       if (state.plotRevisions) {
@@ -349,14 +362,15 @@ describe('Show in chart', () => {
   const configuration = () =>
     [...details().querySelectorAll('.point-kernel, .point-configuration')].map((el) => el.textContent);
   const pinSummaryPoint = async () => {
-    const [scurve] = await screen.findAllByRole('img');
+    await waitFor(() => expect(document.querySelector('#summary canvas')).toBeTruthy());
+    const scurve = document.querySelector('#summary canvas');
     scurve.focus();
     fireEvent.keyDown(scurve, {key: 'End'});
     return details();
   };
-  // gemm's parameters, with keys that plain objects mishandle.
-  const params = (launch, extra = '') => JSON.parse(
-    `{"2":"d","10":"c","constructor":"b","__proto__":"a","launch":${launch}${extra}}`);
+  const simulated = () =>
+    details().querySelector('.point-measurement[data-role="simulator_output"]').textContent;
+  // Plot ids: 10 + 2 × group index + launch.
 
   test('jumps from an Overview point to the same point of its benchmark chart', async () => {
     const calls = stubApi({revision: 1, pageParams: true, computedAt: new Date().toISOString()});
@@ -387,7 +401,7 @@ describe('Show in chart', () => {
   });
 
   test('round-trips the point through the hash and opens a group off in the Overview', async () => {
-    window.history.replaceState(null, '', '#' + pointAnchor('a', 'gemm', params(1), 4, 'ns', 'sim'));
+    window.history.replaceState(null, '', '#' + pointAnchor('a', 'gemm', 11, 4, 'ns', 'sim'));
     stubApi({revision: 1, headline: ['b'], computedAt: new Date().toISOString()});
     mount(<HostedReport runKey="demo" />);
     expect(await screen.findByText('Device A accuracy summary')).toBeTruthy();
@@ -398,8 +412,7 @@ describe('Show in chart', () => {
   });
 
   test('selects the launch-group median row that holds the launch', async () => {
-    const launch = params(1, ',"launch_group":"k"');
-    window.history.replaceState(null, '', '#' + pointAnchor('b', 'gemm', launch, 2, 'ns', 'sim'));
+    window.history.replaceState(null, '', '#' + pointAnchor('b', 'gemm', 13, 2, 'ns', 'sim'));
     stubApi({revision: 1, launchGroup: true, computedAt: new Date().toISOString()});
     mount(<HostedReport runKey="demo" />);
     await waitFor(() => expect(details()).toBeTruthy());
@@ -410,7 +423,7 @@ describe('Show in chart', () => {
   });
 
   test('falls back to the chart or the benchmark with a notice', async () => {
-    window.history.replaceState(null, '', '#' + pointAnchor('a', 'gemm', params(0), 999, 'ns', 'sim'));
+    window.history.replaceState(null, '', '#' + pointAnchor('a', 'gemm', 10, 999, 'ns', 'sim'));
     const state = {revision: 1, computedAt: new Date().toISOString()};
     stubApi(state);
     const {unmount} = mount(<HostedReport runKey="demo" />);
@@ -418,7 +431,7 @@ describe('Show in chart', () => {
     expect(details()).toBeNull();
     unmount();
 
-    window.history.replaceState(null, '', '#' + pointAnchor('a', 'gemm', params(0), 1, 'ns', 'sim'));
+    window.history.replaceState(null, '', '#' + pointAnchor('a', 'gemm', 10, 1, 'ns', 'sim'));
     stubApi({...state, locateMissing: true});
     mount(<HostedReport runKey="demo" />);
     expect(await screen.findByText(/no longer in this report; showing its benchmark/)).toBeTruthy();
@@ -426,6 +439,86 @@ describe('Show in chart', () => {
       expect(document.getElementById(benchmarkAnchor('a', 'gemm'))?.hasAttribute('data-current-permalink')).toBe(true));
     expect(screen.getByRole('tab', {selected: true}).textContent).toBe('Device A');
     expect(details()).toBeNull();
+  });
+
+  test('falls back to the benchmark when the chart no longer draws the linked unit', async () => {
+    // gemm declares ns and ms; the located chart draws only ns.
+    window.history.replaceState(null, '', '#' + pointAnchor('a', 'gemm', 10, 1, 'ms', 'sim2'));
+    const calls = stubApi({revision: 1, twoUnits: true, computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText(/no longer in this report; showing its benchmark/)).toBeTruthy();
+    expect(calls.some((url) => url.includes('point='))).toBe(true);
+    await waitFor(() =>
+      expect(document.getElementById(benchmarkAnchor('a', 'gemm'))?.hasAttribute('data-current-permalink')).toBe(true));
+    expect(document.querySelectorAll('.series canvas').length).toBeGreaterThan(0);
+    expect(details()).toBeNull();
+  });
+
+  test('opens the plot the summary point names, not one with equal decoded parameters', async () => {
+    // Both plots of a group decode to {10: 9007199254740992}.
+    stubApi({revision: 1, pageParams: 'same', computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    fireEvent.click(await screen.findByRole('tab', {name: 'Device A'}));
+    await screen.findByText('Device A accuracy summary');
+    // The largest error is plot 11 at x 1 (plot 10 there draws 0.00011),
+    // the smallest plot 10 at x 4 (plot 11 there draws 0.00042).
+    for (const [key, value] of [['End', '0.00012ms'], ['Home', '0.00041ms']]) {
+      const scurve = document.querySelector('#summary canvas');
+      scurve.focus();
+      fireEvent.keyDown(scurve, {key});
+      expect(simulated()).toContain(value);
+      fireEvent.click(link());
+      await waitFor(() => expect(link()).toBeNull());
+      await waitFor(() => expect(details()).toBeTruthy());
+      expect(simulated()).toContain(value);
+      window.history.back();
+      await waitFor(() => expect(details()).toBeNull());
+    }
+  });
+
+  test('links points pinned in an expanded summary chart', async () => {
+    stubApi({revision: 1, pageParams: true, computedAt: new Date().toISOString()});
+    render(<MantineProvider env="test"><HostedReport runKey="demo" /></MantineProvider>);
+    fireEvent.click(await screen.findByRole('button', {name: /^Expand S-curve/}));
+    const canvas = within(screen.getByRole('dialog')).getByRole('img');
+    canvas.focus();
+    fireEvent.keyDown(canvas, {key: 'End'});
+    const shown = simulated();
+    fireEvent.click(link());
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await waitFor(() => expect(link()).toBeNull());
+    await waitFor(() => expect(details()).toBeTruthy());
+    expect(simulated()).toBe(shown);
+    expect(document.activeElement.id).toBe('pinned-point-description');
+    window.history.back();
+    await waitFor(() => expect(screen.getByRole('tab', {selected: true}).textContent).toBe('Overview'));
+    await waitFor(() =>
+      expect(document.getElementById(summaryAnchor(null, 'scurve'))?.hasAttribute('data-current-permalink')).toBe(true));
+  });
+
+  test('Back from a jump in the same group shows its summary again, and Forward returns', async () => {
+    stubApi({revision: 1, pageParams: true, computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    fireEvent.click(await screen.findByRole('tab', {name: 'Device A'}));
+    await screen.findByText('Device A accuracy summary');
+    await pinSummaryPoint();
+    const shown = simulated();
+    fireEvent.click(link());
+    await waitFor(() => expect(link()).toBeNull());
+    await waitFor(() => expect(details()).toBeTruthy());
+    expect(simulated()).toBe(shown);
+    window.history.back();
+    // The benchmark pin closes so that the desktop shows the summary.
+    await waitFor(() => expect(details()).toBeNull());
+    expect(document.body.classList.contains('point-details-open')).toBe(false);
+    expect(screen.getByRole('tab', {selected: true}).textContent).toBe('Device A');
+    await waitFor(() =>
+      expect(document.getElementById(summaryAnchor('a', 'scurve'))?.hasAttribute('data-current-permalink')).toBe(true));
+    window.history.forward();
+    await waitFor(() => expect(details()).toBeTruthy());
+    expect(link()).toBeNull();
+    expect(simulated()).toBe(shown);
+    expect(document.activeElement.id).toBe('pinned-point-description');
   });
 
   test('is offered only for summary points', async () => {

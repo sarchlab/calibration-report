@@ -790,6 +790,8 @@ export function sampleDecoder(summary) {
     };
     return {
       point,
+      // The id of the point's plot, exact where decoded parameters are not.
+      plot: samples.plot[i],
       group: point.group,
       actual,
       prediction,
