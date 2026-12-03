@@ -1776,6 +1776,23 @@ describe('project card statistics', () => {
     expect(statsCalls(calls)).toHaveLength(1);
   });
 
+  test('gives up at the pending deadline even while a poll hangs', async () => {
+    vi.useFakeTimers({shouldAdvanceTime: true});
+    const state = {revision: 1, computedAt: new Date().toISOString(), pointProgress, statsPending: true};
+    const calls = stubApi(state);
+    const {unmount} = mount(<RunList projectKey="mgpusim" />);
+    await waitFor(() => expect(statsCalls(calls)).toHaveLength(1));
+    // The next poll never answers.
+    state.holds = [{match: 'api/v1/runs/demo/stats', promise: new Promise(() => {})}];
+    await advance(10);
+    expect(statsCalls(calls)).toHaveLength(2);
+    state.statsPending = false;
+    await advance(STATS_PENDING_MS / 1000 - 10);
+    expect(await screen.findByText('Statistics unavailable: still being computed; reload later')).toBeTruthy();
+    expect(statsCalls(calls)).toHaveLength(2);
+    unmount();
+  });
+
   test('gives up on statistics pending for about three minutes', async () => {
     vi.useFakeTimers({shouldAdvanceTime: true});
     const calls = stubApi({revision: 1, computedAt: new Date().toISOString(), pointProgress, statsPending: true});

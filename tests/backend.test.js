@@ -931,14 +931,21 @@ describe.skipIf(!dsn)('hosted backend', () => {
       const report = syntheticReport(300);
       const store = memoryStore();
       const clock = {now: 0};
-      const reads = {count: 0};
+      // `between` runs once after the stats endpoint's first query.
+      const reads = {count: 0, between: null};
       const counted = {
         connect: async () => {
           const client = await pool.connect();
           return {
-            query: (text, values) => {
+            query: async (text, values) => {
               if (/array_agg\(s\.key/.test(text)) reads.count++;
-              return client.query(text, values);
+              const result = await client.query(text, values);
+              if (/array_agg\(g\.key/.test(text) && reads.between) {
+                const between = reads.between;
+                reads.between = null;
+                await between();
+              }
+              return result;
             },
             release: () => client.release(),
           };
@@ -993,6 +1000,16 @@ describe.skipIf(!dsn)('hosted backend', () => {
         },
       });
       expect(Object.keys(answer.body.summary.scatter).length).toBeGreaterThan(1);
+    });
+
+    it('pairs a record that a write overtakes after the first query with the newer revision', async () => {
+      const {report, reads, api, overview, stats} = await setup('stats-race');
+      const first = (await api(overview)).body;
+      reads.between = () => put('stats-race', report.data.slice(150, 160));
+      const answer = (await api(stats)).body;
+      // The record is within its interval, so it answers, behind the run.
+      expect(answer.summary.revision).toBe(first.revision);
+      expect(answer.revision).toBeGreaterThan(first.revision);
     });
 
     it('checks an optional rid like the summary', async () => {

@@ -900,7 +900,9 @@ async function storeScope(store, key, target, value, cached) {
 // stored under the canonical scope only (resolveScope).
 // `compute(resolved, computedAt)` returns the value to store, which carries
 // its `revision`, `state` and `computed_at`, or null when `requested` no
-// longer resolves to `resolved`. Returns the value.
+// longer resolves to `resolved`. Returns `{value, run, groups}`: `run` and
+// `groups` are those of the snapshot the answer was decided on, or null when
+// a completed record answered without the database.
 // With `waitUntil` (the platform's way to finish work after the response),
 // a running run's record that is due for recomputation is returned at once
 // and recomputed in the background by the one holder of its lease; without
@@ -920,22 +922,25 @@ async function cachedScope({pool, store, key, rid, requested, interval, now, blo
   // A requested scope that has a completed entry is canonical (`overview`:
   // the run has no headline group), so it is served without the database.
   let cached = await lookup(requested);
-  if (final(cached)) return cached.data;
+  if (final(cached)) return {value: cached.data, run: null, groups: null};
 
   // Resolve the canonical scope and read its baseline entry before the
   // computing snapshot; if the scope changes meanwhile, start over.
-  let scope, value;
+  let scope, value, run, groups;
+  const answer = (data) => ({value: data, run, groups});
   for (let attempt = 0; !value; attempt++) {
     if (attempt === 3) throw new HttpError(503, 'The run is changing; retry');
     // One snapshot: the revision must be that of the groups.
-    const {run, resolved} = await read(
+    let resolved;
+    ({run, groups, resolved} = await read(
       pool,
       async (client) => {
         const current = await currentRun(client, key, rid);
-        return {run: current, resolved: resolveScope(requested, await runGroups(client, current.id))};
+        const all = await runGroups(client, current.id);
+        return {run: current, groups: all, resolved: resolveScope(requested, all)};
       },
       'REPEATABLE READ',
-    );
+    ));
     ({scope} = resolved);
     if (scope !== requested || attempt > 0) cached = await lookup(scope);
     // An entry newer than this snapshot, even a completed one, may cover
@@ -946,30 +951,30 @@ async function cachedScope({pool, store, key, rid, requested, interval, now, blo
     // can only replace the entry this computation saw.
     if (cached?.metadata.key === key) {
       const revision = Number(cached.metadata.revision);
-      if (revision === run.revision) return cached.data;
+      if (revision === run.revision) return answer(cached.data);
       const age = (now() - Date.parse(cached.metadata.computed_at)) / 1000;
       const usable =
         revision < run.revision &&
         run.state !== 'completed' &&
         (scope !== 'overview' || requested === 'overview');
-      if (usable && age < interval) return cached.data;
+      if (usable && age < interval) return answer(cached.data);
       const polled =
         run.state === 'running' &&
         now() - new Date(run.updated_at).getTime() <= STALE_MS - POLL_MARGIN_MS;
       if (usable && waitUntil && polled) {
         waitUntil(refreshScope(store, key, blobKey(scope), cached, () =>
           compute(resolved, new Date(now()).toISOString()), now));
-        return cached.data;
+        return answer(cached.data);
       }
     }
     if (pending && waitUntil) {
       waitUntil(refreshScope(store, key, blobKey(scope), cached, () =>
         compute(resolved, new Date(now()).toISOString()), now));
-      return null;
+      return answer(null);
     }
     value = await compute(resolved, new Date(now()).toISOString());
   }
-  return storeScope(store, key, blobKey(scope), value, cached);
+  return answer(await storeScope(store, key, blobKey(scope), value, cached));
 }
 
 // One background recomputation of the record `target`, which was `seen`
@@ -1001,7 +1006,7 @@ async function summaryResponse(pool, store, key, query, env, now, waitUntil) {
   const format = query.get('format');
   if (format !== null && format !== String(SUMMARY_FORMAT))
     throw new HttpError(400, 'Unsupported summary format; reload the page');
-  const body = await cachedScope(summaryCache({pool, store, key, rid, requested, env, now, waitUntil}));
+  const {value: body} = await cachedScope(summaryCache({pool, store, key, rid, requested, env, now, waitUntil}));
   return json(body, {immutable: body.state === 'completed'});
 }
 
@@ -1051,10 +1056,13 @@ export function projectStats(summary) {
   };
 }
 
-// A run card's statistics (§5 Stats): the run's current state and group
-// keys from one query, and the projection of its overview summary record,
-// or `pending: true` while that record is computed in the background. The
-// rid is optional; a stale one answers 409 like the summary.
+// A run card's statistics (§5 Stats): the projection of the run's overview
+// summary record, or `pending: true` while that record is computed in the
+// background, with the run's state, revision and group keys from the
+// snapshot the record was judged against, so a trailing record always comes
+// with a newer revision. A completed record answers without that snapshot;
+// the first query, which names the run id, then gives them. The rid is
+// optional; a stale one answers 409 like the summary.
 async function statsResponse(pool, store, key, query, env, now, waitUntil) {
   const given = query.get('rid');
   if (given !== null && !/^\d+$/.test(given)) throw new HttpError(400, 'Invalid rid');
@@ -1073,17 +1081,18 @@ async function statsResponse(pool, store, key, query, env, now, waitUntil) {
   const rid = String(run.id);
   if (given !== null && given !== rid)
     throw new HttpError(409, 'The run was replaced; reload its manifest');
-  const summary = await cachedScope({
+  const {value: summary, run: judged, groups} = await cachedScope({
     ...summaryCache({pool, store, key, rid, requested: 'overview', env, now, waitUntil}),
     pending: true,
   });
+  const current = judged ?? run;
   const body = {
     rid: Number(run.id),
     key,
-    state: run.state,
-    revision: Number(run.revision),
-    updated_at: run.updated_at,
-    group_keys: run.group_keys,
+    state: current.state,
+    revision: Number(current.revision),
+    updated_at: current.updated_at,
+    group_keys: groups ? groups.map((group) => group.key) : run.group_keys,
   };
   return json(summary ? {...body, summary: projectStats(summary)} : {...body, pending: true});
 }
@@ -1105,7 +1114,7 @@ async function pairsResponse(pool, store, key, query, env, now) {
   if (revision === null) {
     if (offset !== 0) throw new HttpError(400, 'A continuation needs its revision');
     const interval = Number(env.SUMMARY_MIN_INTERVAL ?? 60);
-    value = await cachedScope({
+    ({value} = await cachedScope({
       pool,
       store,
       key,
@@ -1125,7 +1134,7 @@ async function pairsResponse(pool, store, key, query, env, now) {
           interval,
           Number(env.PAIRS_MAX_BYTES ?? PAIRS_MAX_BYTES),
         ),
-    });
+    }));
   } else {
     if (!/^\d+$/.test(revision)) throw new HttpError(400, 'Invalid revision');
     const entry = await store.getWithMetadata(blobKey(requested), {type: 'json'});
