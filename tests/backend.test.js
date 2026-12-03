@@ -7,8 +7,8 @@ import {mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import pg from 'pg';
-import {afterAll, beforeAll, describe, expect, it} from 'vitest';
-import {handleApi} from '../netlify/lib/api.js';
+import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest';
+import {handleApi, LEASE_MS} from '../netlify/lib/api.js';
 import {runCsv} from '../site/csv.js';
 import {
   fdtdReport,
@@ -741,6 +741,148 @@ describe.skipIf(!dsn)('hosted backend', () => {
       const final = await api(`/live/summary?rid=${manifest.id}&scope=${scope}`);
       expect(final.state).toBe('completed');
       expect(final.revision).toBe(refreshed.revision + 1);
+    });
+  });
+
+  describe('stale summaries refreshed in the background', () => {
+    // A live run whose `scope` record is behind by one write and due.
+    const setup = async (runKey) => {
+      const report = syntheticReport(300);
+      const store = memoryStore();
+      const clock = {now: Date.parse('2026-11-25T12:00:00Z')};
+      // Summary computations: their points read, which `failing` can break.
+      const reads = {count: 0, failing: false};
+      const counted = {
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (text, values) => {
+              if (/array_agg\(s\.key/.test(text)) {
+                reads.count++;
+                if (reads.failing) return Promise.reject(new Error('database gone'));
+              }
+              return client.query(text, values);
+            },
+            release: () => client.release(),
+          };
+        },
+      };
+      const background = [];
+      const api = async (path, options = {}) => {
+        const response = await handleApi(new Request('http://localhost/api/v1/runs' + path), {
+          pool: counted, store, env: {SUMMARY_MIN_INTERVAL: '60'}, now: () => clock.now,
+          waitUntil: (promise) => background.push(promise), ...options,
+        });
+        return {status: response.status, body: await response.json()};
+      };
+      importReport({...report, data: report.data.slice(0, 150)}, runKey, true);
+      const manifest = (await api('/' + runKey)).body;
+      const path = `/${runKey}/summary?rid=${manifest.id}&scope=group:${manifest.group_ids.a}`;
+      const first = (await api(path)).body;
+      await put(runKey, report.data.slice(150));
+      clock.now += 61_000;
+      reads.count = 0;
+      const settle = async () => {
+        while (background.length) await background.shift();
+      };
+      const lease = () => store.entries.get(`v1/lease/v1/summary${SUMMARY_FORMAT}/${manifest.id}/` +
+        `group:${manifest.group_ids.a}`);
+      return {store, clock, reads, api, path, first, settle, background, lease, manifest};
+    };
+
+    it('answers with the stale record at once and refreshes it once', async () => {
+      const {store, reads, api, path, first, settle, background} = await setup('swr');
+      // Hold the background work at its lease until every request answered.
+      let open;
+      const gate = new Promise((resolve) => (open = resolve));
+      const get = store.getWithMetadata.bind(store);
+      store.getWithMetadata = async (key) => {
+        if (key.includes('/lease/')) await gate;
+        return get(key);
+      };
+      const answers = await Promise.all([api(path), api(path), api(path)]);
+      for (const {status, body} of answers) {
+        expect(status).toBe(200);
+        expect(body.revision).toBe(first.revision);
+        expect(body.computed_at).toBe(first.computed_at);
+      }
+      expect(background).toHaveLength(3);
+      expect(reads.count).toBe(0);
+      open();
+      await settle();
+      expect(reads.count).toBe(1);
+      const refreshed = (await api(path)).body;
+      expect(refreshed.revision).toBeGreaterThan(first.revision);
+      expect(background).toHaveLength(0);
+    });
+
+    it('leaves a held lease alone and takes over an expired one', async () => {
+      const {store, clock, reads, api, path, first, settle, lease} = await setup('swr-lease');
+      // Another instance holds the lease.
+      const key = [...store.entries.keys()].find((k) => k.startsWith('v1/summary'));
+      await store.setJSON('v1/lease/' + key, {expires: clock.now + LEASE_MS}, {onlyIfNew: true});
+      expect((await api(path)).body.revision).toBe(first.revision);
+      await settle();
+      expect(reads.count).toBe(0);
+      // Its holder crashed: once the lease expired, the next request takes over.
+      clock.now += LEASE_MS + 1;
+      expect((await api(path)).body.revision).toBe(first.revision);
+      await settle();
+      expect(reads.count).toBe(1);
+      expect(lease().data.expires).toBe(0);
+      expect((await api(path)).body.revision).toBeGreaterThan(first.revision);
+    });
+
+    it('logs a failed refresh, releases the lease and leaves the answer alone', async () => {
+      const {reads, api, path, first, settle, lease} = await setup('swr-fail');
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        reads.failing = true;
+        const answer = await api(path);
+        expect(answer.status).toBe(200);
+        expect(answer.body.revision).toBe(first.revision);
+        await settle();
+        expect(reads.count).toBe(1);
+        expect(error).toHaveBeenCalledWith('Background summary refresh failed', expect.any(String), expect.any(Error));
+        expect(lease().data.expires).toBe(0);
+      } finally {
+        error.mockRestore();
+      }
+      // The next request refreshes again.
+      reads.failing = false;
+      expect((await api(path)).body.revision).toBe(first.revision);
+      await settle();
+      expect((await api(path)).body.revision).toBeGreaterThan(first.revision);
+    });
+
+    it('computes a completed run\'s final summary before answering', async () => {
+      const {api, path, first, background} = await setup('swr-final');
+      await call('finish_run', 'swr-final', 'completed', null);
+      const final = (await api(path)).body;
+      expect(final.state).toBe('completed');
+      expect(final.revision).toBeGreaterThan(first.revision);
+      expect(background).toHaveLength(0);
+    });
+
+    it('without waitUntil, refreshes before answering as before', async () => {
+      const {api, path, first, background} = await setup('swr-none');
+      const refreshed = (await api(path, {waitUntil: null})).body;
+      expect(refreshed.revision).toBeGreaterThan(first.revision);
+      expect(background).toHaveLength(0);
+    });
+
+    it('keeps pairs synchronous, so continuations name the record they read', async () => {
+      const {api, clock, manifest, background} = await setup('swr-pairs');
+      const pairs = `/swr-pairs/pairs?rid=${manifest.id}&scope=overview&format=${PAIRS_FORMAT}`;
+      const first = await api(pairs);
+      expect(first.status).toBe(200);
+      // A rewrite, then a due pairs record: recomputed before answering.
+      await put('swr-pairs', syntheticReport(300).data.slice(150, 151));
+      clock.now += 61_000;
+      const refreshed = await api(pairs);
+      expect(refreshed.body.revision).toBeGreaterThan(first.body.revision);
+      expect(background).toHaveLength(0);
+      expect((await api(pairs + `&offset=0&revision=${refreshed.body.revision}`)).status).toBe(200);
     });
   });
 

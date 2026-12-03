@@ -833,14 +833,68 @@ function scopeQuery(query) {
   return {rid, requested};
 }
 
+// A background recomputation's claim on one record (§5): a Blobs entry
+// `{expires}` next to it. It lasts the synchronous Function limit, so a
+// holder cannot outlive its lease, and a crashed one is taken over after it.
+export const LEASE_MS = 60 * 1000;
+const leaseKey = (blobKey) => `${API_VERSION}/lease/${blobKey}`;
+
+// Takes the lease of `target` when it is free or expired; returns the lease,
+// or null when another holder has it. Conditional writes let one taker win.
+async function takeLease(store, target, now) {
+  const name = leaseKey(target);
+  const current = await store.getWithMetadata(name, {type: 'json'});
+  if (current && current.data?.expires > now()) return null;
+  const write = await store.setJSON(name, {expires: now() + LEASE_MS}, current
+    ? {onlyIfMatch: current.etag}
+    : {onlyIfNew: true});
+  return write.modified ? {name, etag: write.etag} : null;
+}
+
+// Frees a lease unless it expired and was taken over meanwhile.
+async function releaseLease(store, lease) {
+  if (lease.etag) await store.setJSON(lease.name, {expires: 0}, {onlyIfMatch: lease.etag});
+  else await store.delete(lease.name);
+}
+
+// Stores a computed `value` under `target`, conditionally on `cached` (the
+// entry the computation saw, or none). Returns the value to answer with.
+async function storeScope(store, key, target, value, cached) {
+  const final = (entry) =>
+    entry?.metadata.state === 'completed' && entry.metadata.key === key;
+  const metadata = {
+    key,
+    revision: value.revision,
+    state: value.state,
+    computed_at: value.computed_at,
+  };
+  const write = await store.setJSON(target, value, {
+    metadata,
+    ...(cached ? {onlyIfMatch: cached.etag} : {onlyIfNew: true}),
+  });
+  if (!write.modified && value.state === 'completed') {
+    // Another request wrote first: keep a final result, never an older one.
+    const stored = await store.getWithMetadata(target, {type: 'json'});
+    if (final(stored) && Number(stored.metadata.revision) === value.revision)
+      return stored.data;
+    if (stored && Number(stored.metadata.revision) < value.revision)
+      await store.setJSON(target, value, {metadata, onlyIfMatch: stored.etag});
+  }
+  return value;
+}
+
 // §5 summary cache, shared by summaries and pairs: compute only on request;
 // recompute only when the run's revision changed and the cached result is
-// older than the interval; a completed run's result is final. No locks.
-// Entries are stored under the canonical scope only (resolveScope).
+// older than the interval; a completed run's result is final. Entries are
+// stored under the canonical scope only (resolveScope).
 // `compute(resolved, computedAt)` returns the value to store, which carries
 // its `revision`, `state` and `computed_at`, or null when `requested` no
 // longer resolves to `resolved`. Returns the value.
-async function cachedScope({pool, store, key, rid, requested, interval, now, blobKey, compute}) {
+// With `waitUntil` (the platform's way to finish work after the response),
+// a live record that is due for recomputation is returned at once and
+// recomputed in the background by the one holder of its lease; without it,
+// such a record is recomputed before answering.
+async function cachedScope({pool, store, key, rid, requested, interval, now, blobKey, compute, waitUntil = null}) {
   const lookup = (scope) => store.getWithMetadata(blobKey(scope), {type: 'json'});
   const final = (entry) =>
     entry?.metadata.state === 'completed' && entry.metadata.key === key;
@@ -876,39 +930,44 @@ async function cachedScope({pool, store, key, rid, requested, interval, now, blo
       const revision = Number(cached.metadata.revision);
       if (revision === run.revision) return cached.data;
       const age = (now() - Date.parse(cached.metadata.computed_at)) / 1000;
-      if (
+      const usable =
         revision < run.revision &&
         run.state !== 'completed' &&
-        age < interval &&
-        (scope !== 'overview' || requested === 'overview')
-      )
+        (scope !== 'overview' || requested === 'overview');
+      if (usable && age < interval) return cached.data;
+      if (usable && waitUntil) {
+        waitUntil(refreshScope(store, key, blobKey(scope), cached, () =>
+          compute(resolved, new Date(now()).toISOString()), now));
         return cached.data;
+      }
     }
     value = await compute(resolved, new Date(now()).toISOString());
   }
-  const metadata = {
-    key,
-    revision: value.revision,
-    state: value.state,
-    computed_at: value.computed_at,
-  };
-  const target = blobKey(scope);
-  const write = await store.setJSON(target, value, {
-    metadata,
-    ...(cached ? {onlyIfMatch: cached.etag} : {onlyIfNew: true}),
-  });
-  if (!write.modified && value.state === 'completed') {
-    // Another request wrote first: keep a final result, never an older one.
-    const stored = await store.getWithMetadata(target, {type: 'json'});
-    if (final(stored) && Number(stored.metadata.revision) === value.revision)
-      return stored.data;
-    if (stored && Number(stored.metadata.revision) < value.revision)
-      await store.setJSON(target, value, {metadata, onlyIfMatch: stored.etag});
-  }
-  return value;
+  return storeScope(store, key, blobKey(scope), value, cached);
 }
 
-async function summaryResponse(pool, store, key, query, env, now) {
+// One background recomputation of the record `target`, which was `seen`:
+// only by the holder of its lease, and only if the record has not changed
+// since. Failures are logged; the response has already been sent.
+async function refreshScope(store, key, target, seen, compute, now) {
+  let lease = null;
+  try {
+    lease = await takeLease(store, target, now);
+    if (!lease) return;
+    // Another holder may have refreshed it between the read and the lease.
+    const cached = await store.getWithMetadata(target, {type: 'json'});
+    if (cached?.etag !== seen.etag) return;
+    const value = await compute();
+    if (value) await storeScope(store, key, target, value, cached);
+  } catch (error) {
+    console.error('Background summary refresh failed', target, error);
+  } finally {
+    if (lease) await releaseLease(store, lease).catch((error) =>
+      console.error('Could not release the lease', target, error));
+  }
+}
+
+async function summaryResponse(pool, store, key, query, env, now, waitUntil) {
   const {rid, requested} = scopeQuery(query);
   // A viewer built for another summary format must reload; one that names
   // none gets the current format.
@@ -925,6 +984,7 @@ async function summaryResponse(pool, store, key, query, env, now) {
     interval,
     now,
     blobKey: (scope) => `${API_VERSION}/summary${SUMMARY_FORMAT}/${rid}/${scope}`,
+    waitUntil,
     compute: (resolved, computedAt) =>
       computeSummary(pool, key, rid, requested, resolved, (current, summary) => ({
         rid: current.id,
@@ -994,7 +1054,7 @@ async function pairsResponse(pool, store, key, query, env, now) {
 
 export async function handleApi(
   request,
-  {pool, store, env = {}, now = () => Date.now()},
+  {pool, store, env = {}, now = () => Date.now(), waitUntil = null},
 ) {
   try {
     if (request.method !== 'GET') throw new HttpError(405, 'GET only');
@@ -1019,7 +1079,7 @@ export async function handleApi(
     const [key, resource, ...rest] = parts;
     if (resource === undefined) return await manifest(pool, key);
     if (resource === 'summary' && rest.length === 0)
-      return await summaryResponse(pool, store, key, query, env, now);
+      return await summaryResponse(pool, store, key, query, env, now, waitUntil);
     if (resource === 'pairs' && rest.length === 0)
       return await pairsResponse(pool, store, key, query, env, now);
     if (resource === 'plots' && rest.length === 0)
