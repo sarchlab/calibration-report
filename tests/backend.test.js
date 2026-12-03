@@ -864,6 +864,16 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect(background).toHaveLength(0);
     });
 
+    it('recomputes a failed run\'s due summary before answering', async () => {
+      // Its viewer stops polling, so a stale answer would never be replaced.
+      const {api, path, first, background} = await setup('swr-failed');
+      await call('finish_run', 'swr-failed', 'failed', null);
+      const refreshed = (await api(path)).body;
+      expect(refreshed.state).toBe('failed');
+      expect(refreshed.revision).toBeGreaterThan(first.revision);
+      expect(background).toHaveLength(0);
+    });
+
     it('without waitUntil, refreshes before answering as before', async () => {
       const {api, path, first, background} = await setup('swr-none');
       const refreshed = (await api(path, {waitUntil: null})).body;

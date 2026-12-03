@@ -848,13 +848,19 @@ async function takeLease(store, target, now) {
   const write = await store.setJSON(name, {expires: now() + LEASE_MS}, current
     ? {onlyIfMatch: current.etag}
     : {onlyIfNew: true});
-  return write.modified ? {name, etag: write.etag} : null;
+  if (!write.modified) return null;
+  // Without its ETag the lease could not be released safely: leave it to
+  // expire and do not compute.
+  if (!write.etag) {
+    console.error('Lease written without an ETag; leaving it to expire', name);
+    return null;
+  }
+  return {name, etag: write.etag};
 }
 
 // Frees a lease unless it expired and was taken over meanwhile.
 async function releaseLease(store, lease) {
-  if (lease.etag) await store.setJSON(lease.name, {expires: 0}, {onlyIfMatch: lease.etag});
-  else await store.delete(lease.name);
+  await store.setJSON(lease.name, {expires: 0}, {onlyIfMatch: lease.etag});
 }
 
 // Stores a computed `value` under `target`, conditionally on `cached` (the
@@ -891,9 +897,10 @@ async function storeScope(store, key, target, value, cached) {
 // its `revision`, `state` and `computed_at`, or null when `requested` no
 // longer resolves to `resolved`. Returns the value.
 // With `waitUntil` (the platform's way to finish work after the response),
-// a live record that is due for recomputation is returned at once and
-// recomputed in the background by the one holder of its lease; without it,
-// such a record is recomputed before answering.
+// a running run's record that is due for recomputation is returned at once
+// and recomputed in the background by the one holder of its lease; without
+// it, and for a failed run (whose viewer stops polling), such a record is
+// recomputed before answering.
 async function cachedScope({pool, store, key, rid, requested, interval, now, blobKey, compute, waitUntil = null}) {
   const lookup = (scope) => store.getWithMetadata(blobKey(scope), {type: 'json'});
   const final = (entry) =>
@@ -935,7 +942,7 @@ async function cachedScope({pool, store, key, rid, requested, interval, now, blo
         run.state !== 'completed' &&
         (scope !== 'overview' || requested === 'overview');
       if (usable && age < interval) return cached.data;
-      if (usable && waitUntil) {
+      if (usable && waitUntil && run.state === 'running') {
         waitUntil(refreshScope(store, key, blobKey(scope), cached, () =>
           compute(resolved, new Date(now()).toISOString()), now));
         return cached.data;
