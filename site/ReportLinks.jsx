@@ -17,6 +17,10 @@ export const chartAnchor = (group, benchmark, parameters, unit) =>
   targetHash(['chart', group, benchmark, parameters, unit]);
 export const summaryAnchor = (scope, chart, unit = null) =>
   targetHash(['summary', scope, chart, unit]);
+// A point of a benchmark chart, by its group, benchmark, non_scaling_params
+// and x; `unit` and `series` name the plot and curve to select it in.
+export const pointAnchor = (group, benchmark, parameters, x, unit, series) =>
+  targetHash(['point', group, benchmark, parameters, x, unit, series]);
 
 function readTarget() {
   const id = window.location.hash.slice(1);
@@ -24,8 +28,13 @@ function readTarget() {
   try {
     const binary = atob(id.slice(prefix.length).replaceAll('-', '+').replaceAll('_', '/'));
     const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-    const [kind, group, name, parameters] = JSON.parse(new TextDecoder().decode(bytes));
+    const [kind, group, name, parameters, x, unit, series] =
+      JSON.parse(new TextDecoder().decode(bytes));
     if (typeof name !== 'string') return null;
+    if (kind === 'point' && typeof group === 'string' && Number.isFinite(x) &&
+        parameters && typeof parameters === 'object' && !Array.isArray(parameters) &&
+        typeof unit === 'string' && typeof series === 'string')
+      return {id, kind, group, name, parameters, x, unit, series};
     if (kind === 'summary' && (group === null || typeof group === 'string'))
       return {id, kind, group, name};
     if (typeof group === 'string' &&
@@ -38,10 +47,15 @@ function readTarget() {
 }
 
 // A deep link may first need to select a tab, then load a page over the API.
+// The caller resolves a point target itself, or `redirect`s it to another
+// target (its benchmark, say) that this hook then scrolls to.
 export function useReportTarget() {
   const [target, setTarget] = useState(readTarget);
   const cancelTarget = useCallback((expected) => {
     setTarget((current) => expected && current !== expected ? current : null);
+  }, []);
+  const redirect = useCallback((expected, next) => {
+    setTarget((current) => (current === expected ? next : current));
   }, []);
   useEffect(() => {
     const changed = () => {
@@ -52,7 +66,7 @@ export function useReportTarget() {
     return () => window.removeEventListener('hashchange', changed);
   }, []);
   useEffect(() => {
-    if (!target) return;
+    if (!target || target.kind === 'point') return;
     const find = () => {
       const heading = document.getElementById(target.id);
       if (!heading) return;
@@ -66,7 +80,7 @@ export function useReportTarget() {
     find();
     return () => observer.disconnect();
   }, [target, cancelTarget]);
-  return [target, cancelTarget];
+  return [target, cancelTarget, redirect];
 }
 
 export function SectionLink({id, title}) {

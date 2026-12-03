@@ -510,6 +510,22 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect(await api('/synthetic/plots?' + query)).toMatchObject({status: 400});
     });
 
+    it('locates the chart of a point by its parameters and x', async () => {
+      const path = `/synthetic/plots?format=3&rid=${manifest.id}&group=${report.data[0].group}&benchmark=gemm`;
+      const {body} = await api(path + '&links=1&offset=1&limit=1');
+      const [plot] = body.plots;
+      const params = JSON.stringify(plot.non_scaling_params);
+      const point = (token) => api(path + '&point=' + encodeURIComponent(token));
+      expect(await point(`[${params},${plot.rows[0].x}]`))
+        .toMatchObject({status: 200, body: {index: 1, chart_key: plot.chart_key}});
+      expect(await point(JSON.stringify([{...plot.non_scaling_params, launch: 'missing'}, 1])))
+        .toMatchObject({status: 404});
+      expect(await point('[{')).toMatchObject({status: 400});
+      // `locate` keeps its meaning when both are sent.
+      expect(await api(path + '&locate=' + encodeURIComponent(plot.chart_key) + '&point=' +
+        encodeURIComponent(JSON.stringify([{}, 1])))).toMatchObject({status: 200, body: {index: 1}});
+    });
+
     it('returns a data.json-shaped manifest with ordered arrays', () => {
       expect(manifest.state).toBe('completed');
       expect(manifest.report).toEqual({...report.report, live: false});
@@ -1152,6 +1168,16 @@ describe.skipIf(!dsn)('hosted backend', () => {
           expect(chart.rows.sort(byLaunchThenX)).toEqual([...expected.rows].sort(byLaunchThenX));
         });
       }
+      // A dispatch locates its launch-group chart.
+      const fdtdPath = `/fdtd/plots?format=3&rid=${manifest.id}&group=gpu&benchmark=polybench_fdtd2d`;
+      const {body: seventh} = await api(fdtdPath + '&links=1&offset=7&limit=1');
+      const [dispatch] = seventh.plots;
+      expect(dispatch.non_scaling_params.launch_group).toEqual(expect.any(String));
+      // Numbers match whatever their scale.
+      const scaled = JSON.stringify(dispatch.non_scaling_params).replace(/"tmax":(\d+)/, '"tmax":$1.0');
+      expect(scaled).toContain('.0');
+      expect(await api(fdtdPath + '&point=' + encodeURIComponent(`[${scaled},16]`)))
+        .toMatchObject({status: 200, body: {index: 7, chart_key: dispatch.chart_key}});
       // Single points stay addressable by their dispatch plot.
       const {body: page} = await api(
         `/fdtd/plots?format=3&rid=${manifest.id}&group=gpu&benchmark=polybench_fdtd2d&limit=1`,
@@ -1265,6 +1291,14 @@ describe.skipIf(!dsn)('hosted backend', () => {
       const laterKey = later.plots[0].chart_key;
       expect(await api(gaussianPath + '&locate=' + encodeURIComponent(laterKey)))
         .toMatchObject({status: 200, body: {index: 1}});
+      // A point locates the chart of its x, one of its plot's charts.
+      const [laterPlot] = later.plots;
+      const locatePoint = (x) => api(gaussianPath + '&point=' +
+        encodeURIComponent(JSON.stringify([laterPlot.non_scaling_params, x])));
+      expect(await locatePoint(laterPlot.rows[0].x))
+        .toMatchObject({status: 200, body: {index: 1, chart_key: laterKey}});
+      expect(await locatePoint(3)).toMatchObject({status: 200, body: {index: 0}});
+      expect(await locatePoint(5)).toMatchObject({status: 404});
       // The CSV keeps one row per point, in plot and x order as before.
       const csv = await runCsv(manifest, async (query) => (await api(`/ordinal/plots?${query}`)).body);
       const visible = index.groups.get('gpu').benchmarks.flatMap((b) => b.series.flatMap((s) => s.rows));

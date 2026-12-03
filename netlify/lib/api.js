@@ -380,10 +380,17 @@ async function plotPage(pool, key, query) {
            FROM cr.plots WHERE group_id = $1 AND benchmark_id = $2 AND visible`;
       if (ordinal) scope.push(drawnStates);
       const params = ordinal ? "params - 'launch'" : chartKey;
-      if (query.has('locate')) {
-        const match = ordinal
-          ? `(${params}) = (token -> 0) AND x = (token ->> 1)::float8`
-          : `(${params}) = token`;
+      // `locate` names a chart by its chart_key; `point` by one of its points,
+      // [non_scaling_params, x], and also answers the chart_key. A plot's
+      // params are compared whole (JSONB equality ignores numeric scale, as
+      // chartKeyText does); x matters only where a chart is one x.
+      const byPoint = !query.has('locate') && query.has('point');
+      if (query.has('locate') || byPoint) {
+        const match = byPoint
+          ? `params = (token -> 0)` + (ordinal ? ` AND x = (token ->> 1)::float8` : '')
+          : ordinal
+            ? `(${params}) = (token -> 0) AND x = (token ->> 1)::float8`
+            : `(${params}) = token`;
         let chart;
         try {
           [chart] = await rows(
@@ -391,10 +398,11 @@ async function plotPage(pool, key, query) {
             `WITH visible AS (${visible}), ranked AS (
                SELECT chart, (row_number() OVER (ORDER BY chart) - 1)::int AS index
                FROM visible GROUP BY chart),
-             wanted AS (SELECT $${scope.length + 1}::jsonb AS token)
-             SELECT index FROM ranked WHERE chart = (
-               SELECT chart FROM visible CROSS JOIN wanted WHERE ${match} LIMIT 1)`,
-            [...scope, query.get('locate')],
+             wanted AS (SELECT $${scope.length + 1}::jsonb AS token),
+             found AS (SELECT chart, params, x FROM visible CROSS JOIN wanted WHERE ${match} LIMIT 1)
+             SELECT index${byPoint ? `, ${chartKeyText(params, ordinal)} AS chart_key` : ''}
+             FROM ranked JOIN found USING (chart)`,
+            [...scope, query.get(byPoint ? 'point' : 'locate')],
           );
         } catch (error) {
           if (error.code?.startsWith('22')) throw new HttpError(400, 'Invalid chart');

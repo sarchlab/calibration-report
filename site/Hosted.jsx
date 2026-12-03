@@ -10,7 +10,7 @@ import {OverviewGroups, useOverviewGroups} from './OverviewGroups.jsx';
 import {fullCharts} from './resample.js';
 import {runCsv} from './csv.js';
 import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
-import {projectHref, runHref, useReportTarget} from './ReportLinks.jsx';
+import {benchmarkAnchor, chartAnchor, pointAnchor, projectHref, runHref, useReportTarget} from './ReportLinks.jsx';
 import {RunCard, RunTrend, runStats, trendRuns} from './ProjectRuns.jsx';
 
 const POLL_MS = 10_000;
@@ -21,6 +21,13 @@ const benchmarkPageSizes = [5, 10, 20, 50];
 const PAGE_ATTEMPTS = 3;
 
 class ReplacedRun extends Error {}
+
+// The same parameters: the same keys, and values equal as JSON values.
+const sameParams = (a, b) => {
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length &&
+    keys.every((key) => Object.hasOwn(b, key) && a[key] === b[key]);
+};
 
 async function fetchJson(path, signal, resource = 'runs') {
   const response = await fetch(`api/${API_VERSION}/${resource}${path}`, {
@@ -580,7 +587,10 @@ export function HostedReport({runKey}) {
   const {manifest, error, polls, stale, refresh} = useManifest(runKey);
   const {scheme, theme} = useChartTheme();
   const [chosen, setChosen] = useState(null);
-  const [target, cancelTarget] = useReportTarget();
+  const [target, cancelTarget, redirect] = useReportTarget();
+  // A point target once its chart is located: {target, anchor}.
+  const [jump, setJump] = useState(null);
+  const [notice, setNotice] = useState(null);
   const [pages, setPages] = useState(() => new Map());
   const rid = manifest?.id;
   const revision = manifest?.revision;
@@ -593,29 +603,41 @@ export function HostedReport({runKey}) {
   useEffect(() => {
     if (!target || !rid) return;
     const {kind, group, name, parameters} = target;
+    const point = kind === 'point';
+    if (point) setNotice(null);
     if (!groupExists || (kind !== 'summary' && !(targetBenchmark >= 0))) {
-      if (completed) cancelTarget(target);
+      if (completed) {
+        cancelTarget(target);
+        if (point) setNotice('The linked point is not in this report.');
+      }
       return;
     }
     setChosen(group);
     if (kind === 'summary') return;
     setPages((current) => pageContaining(current, JSON.stringify([group]), targetBenchmark, 10));
-    if (kind !== 'chart') return;
+    if (kind !== 'chart' && !point) return;
 
     const controller = new AbortController();
-    const query = new URLSearchParams({rid, group, benchmark: name, format: PLOTS_FORMAT, locate: parameters});
+    const query = new URLSearchParams({rid, group, benchmark: name, format: PLOTS_FORMAT,
+      ...(point ? {point: JSON.stringify([parameters, target.x])} : {locate: parameters})});
     fetchJson(`${runPath(runKey)}/plots?${query}`, controller.signal).then(
-      ({index}) => {
-        if (!controller.signal.aborted)
-          setPages((current) => pageContaining(current, JSON.stringify([group, name]), index, 6));
+      ({index, chart_key: chartKey}) => {
+        if (controller.signal.aborted) return;
+        setPages((current) => pageContaining(current, JSON.stringify([group, name]), index, 6));
+        if (point) setJump({target, anchor: chartAnchor(group, name, chartKey, target.unit)});
       },
       (error) => {
-        if (!controller.signal.aborted && (error.status === 400 || error.status === 404))
-          cancelTarget(target);
+        if (controller.signal.aborted || (error.status !== 400 && error.status !== 404)) return;
+        if (!point) cancelTarget(target);
+        else {
+          // The closest view: the point's benchmark.
+          redirect(target, {id: benchmarkAnchor(group, name), kind: 'benchmark', group, name});
+          setNotice('The linked point is no longer in this report; showing its benchmark.');
+        }
       },
     );
     return () => controller.abort();
-  }, [target, cancelTarget, rid, revision, completed, groupExists, targetBenchmark, runKey]);
+  }, [target, cancelTarget, redirect, rid, revision, completed, groupExists, targetBenchmark, runKey]);
   const [preferences, setPreferences] = useState(() => new Map());
   const setPreference = useCallback(
     (key, value) =>
@@ -648,6 +670,37 @@ export function HostedReport({runKey}) {
     retry: retrySummary,
   } = useSummary(runKey, manifest, polls, scope, refresh);
   const loadPairs = usePairsLoader(runKey, summary);
+  // The located point's chart selects it once the summary of the new view
+  // has loaded, whose arrival would otherwise drop the selection.
+  const ready = summary !== null;
+  const request = useMemo(() => {
+    if (!jump || jump.target !== target || !ready) return null;
+    const {parameters, x, series} = target;
+    return {
+      anchor: jump.anchor,
+      // In a launch-group chart, the median row whose dispatches include it.
+      matches: (row, curve) =>
+        curve === series && row.x === x &&
+        (row.launches
+          ? row.launches.rows.some((dispatch) => sameParams(dispatch.non_scaling_params, parameters))
+          : sameParams(row.non_scaling_params, parameters)),
+      done: (found) => {
+        cancelTarget(target);
+        setJump(null);
+        if (!found) setNotice('The linked point is no longer in this chart.');
+      },
+    };
+  }, [jump, target, ready, cancelTarget]);
+  // The link of a summary point to the same point in its benchmark chart.
+  const pointHref = useCallback(({point, comparisons}) => {
+    const values = manifest?.benchmarks[point.benchmark]?.values;
+    const series = values && Object.keys(point.values).find(
+      (key) => Object.hasOwn(values, key) && values[key].role === 'simulator_output',
+    );
+    if (!series || !comparisons.length || !manifest.group_order.includes(point.group)) return null;
+    return '#' + pointAnchor(point.group, point.benchmark, point.non_scaling_params, point.x,
+      comparisons[0].unit, series);
+  }, [manifest]);
   const benchmarkStats = useMemo(
     () =>
       new Map(
@@ -710,6 +763,8 @@ export function HostedReport({runKey}) {
       groups={report.groups}
       overview={group === null}
       resetKey={JSON.stringify([summary?.revision, group, scope, scheme])}
+      request={request}
+      pointHref={pointHref}
     >
       <main>
         {manifest.project && <ReportBreadcrumb project={manifest.project} title={report.title} />}
@@ -761,6 +816,7 @@ export function HostedReport({runKey}) {
           value={JSON.stringify(group)}
           onChange={(value) => {
             cancelTarget();
+            setNotice(null);
             setChosen(JSON.parse(value));
           }}
           className="report-tabs"
@@ -775,6 +831,11 @@ export function HostedReport({runKey}) {
             </Tabs.List>
           )}
           <Tabs.Panel value={JSON.stringify(group)}>
+            {notice && (
+              <p role="status" className="summary-note jump-notice">
+                {notice}
+              </p>
+            )}
             {group === null && (
               <OverviewGroups
                 groups={groups}

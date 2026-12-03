@@ -126,9 +126,17 @@ function ChartFrame({
   legend = null,
   summary = false,
   fullData = null,
+  // The id of the element holding a chart without its own link (`anchor`).
+  holder = null,
 }) {
   const [expanded, setExpanded] = useState(false);
   const collapse = useCallback(() => setExpanded(false), []);
+  // Following a report link (such as "Show in chart") leaves the overlay.
+  useEffect(() => {
+    if (!expanded) return;
+    window.addEventListener('hashchange', collapse);
+    return () => window.removeEventListener('hashchange', collapse);
+  }, [expanded, collapse]);
   return (
     <>
       <div className="scale-controls" role="group" aria-label="Chart controls">
@@ -144,7 +152,7 @@ function ChartFrame({
           <ExpandIcon />
         </ActionIcon>
       </div>
-      <PlotCanvas spec={spec} theme={theme} summary={summary} />
+      <PlotCanvas spec={spec} theme={theme} summary={summary} anchor={anchor ?? holder} />
       {/* Escape is handled by ChartOverlay; the page scroll lock is CSS, so
           the pinned point panel (z-index 10, outside the modal) still scrolls. */}
       <Modal
@@ -360,6 +368,7 @@ export function PlotCanvas({
   size = null,
   pixelRatio = 2,
   detailsTarget,
+  anchor = null,
 }) {
   const interaction = usePoints();
   const {
@@ -373,6 +382,7 @@ export function PlotCanvas({
     browse,
     contentRef,
     removePlot,
+    request,
   } = interaction;
   const canvas = useRef(null),
     wrapper = useRef(null),
@@ -491,7 +501,21 @@ export function PlotCanvas({
     node.addEventListener('wheel', wheel, {passive: false});
     return () => node.removeEventListener('wheel', wheel);
   }, [zoomable, allowed]);
-  const plot = {id, canvas, wrapper, points, summary, detailsTarget};
+  const plot = {id, canvas, wrapper, points, summary, detailsTarget, anchor};
+  // A requested point of this chart (PointProvider `request`): scroll to the
+  // chart, select the point and focus its details, or report it missing.
+  const latestPlot = useRef(plot);
+  latestPlot.current = plot;
+  useEffect(() => {
+    if (!request || !anchor || request.anchor !== anchor || !drawing) return;
+    const current = latestPlot.current;
+    const index = current.points.findIndex(({description}) =>
+      request.matches(description.point, description.selectedSeries),
+    );
+    document.getElementById(anchor)?.scrollIntoView?.({block: 'start'});
+    if (index >= 0) select(current, index, true);
+    request.done(index >= 0);
+  }, [request, anchor, drawing, select]);
   const pinned = selection?.id === id;
   const active = pinned
     ? selection
@@ -1282,6 +1306,7 @@ export function Summary({
             spec={rankedSpec}
             theme={theme}
             title="S-curve"
+            holder={rankedAnchor}
             legend={legend}
             fullData={rankedFull}
             controls={
@@ -1323,6 +1348,7 @@ export function Summary({
           <SummaryChart
             spec={cdfSpec}
             theme={theme}
+            holder={cdfAnchor}
             title="Absolute error distribution (CDF)"
             fullData={cdfFull}
             controls={
