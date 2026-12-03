@@ -838,6 +838,10 @@ function scopeQuery(query) {
 // `{expires}` next to it. It lasts the synchronous Function limit, so a
 // holder cannot outlive its lease, and a crashed one is taken over after it.
 export const LEASE_MS = 60 * 1000;
+// Background refreshes stop this long before the viewer's STALE_MS cutoff:
+// the viewer needs at least one more poll (every 10 s) after the refresh
+// (about 10 s) lands, or it would keep the stale answer.
+export const POLL_MARGIN_MS = 5 * 60 * 1000;
 const leaseKey = (blobKey) => `${API_VERSION}/lease/${blobKey}`;
 
 // Takes the lease of `target` when it is free or expired; returns the lease,
@@ -901,8 +905,8 @@ async function storeScope(store, key, target, value, cached) {
 // a running run's record that is due for recomputation is returned at once
 // and recomputed in the background by the one holder of its lease; without
 // it, and for a run the viewer no longer polls (failed, or running but
-// quiet for STALE_MS), such a record is recomputed before answering, since
-// no later request would pick up the refreshed record.
+// quiet for STALE_MS less POLL_MARGIN_MS), such a record is recomputed before
+// answering, since no later request would pick up the refreshed record.
 async function cachedScope({pool, store, key, rid, requested, interval, now, blobKey, compute, waitUntil = null}) {
   const lookup = (scope) => store.getWithMetadata(blobKey(scope), {type: 'json'});
   const final = (entry) =>
@@ -945,7 +949,8 @@ async function cachedScope({pool, store, key, rid, requested, interval, now, blo
         (scope !== 'overview' || requested === 'overview');
       if (usable && age < interval) return cached.data;
       const polled =
-        run.state === 'running' && now() - new Date(run.updated_at).getTime() <= STALE_MS;
+        run.state === 'running' &&
+        now() - new Date(run.updated_at).getTime() <= STALE_MS - POLL_MARGIN_MS;
       if (usable && waitUntil && polled) {
         waitUntil(refreshScope(store, key, blobKey(scope), cached, () =>
           compute(resolved, new Date(now()).toISOString()), now));

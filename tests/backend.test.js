@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import pg from 'pg';
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest';
-import {handleApi, LEASE_MS} from '../netlify/lib/api.js';
+import {handleApi, LEASE_MS, POLL_MARGIN_MS} from '../netlify/lib/api.js';
 import {runCsv} from '../site/csv.js';
 import {
   fdtdReport,
@@ -27,6 +27,7 @@ import {
   PAIRS_FORMAT,
   rankingStats,
   relabelPairs,
+  STALE_MS,
   SUMMARY_FORMAT,
 } from '../site/model.js';
 
@@ -749,7 +750,8 @@ describe.skipIf(!dsn)('hosted backend', () => {
     const setup = async (runKey) => {
       const report = syntheticReport(300);
       const store = memoryStore();
-      const clock = {now: Date.parse('2026-11-25T12:00:00Z')};
+      // Set from the run's updated_at below: liveness compares the two.
+      const clock = {now: 0};
       // Summary computations: their points read, which `failing` can break.
       const reads = {count: 0, failing: false};
       const counted = {
@@ -777,6 +779,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       };
       importReport({...report, data: report.data.slice(0, 150)}, runKey, true);
       const manifest = (await api('/' + runKey)).body;
+      clock.now = Date.parse(manifest.updated_at);
       const path = `/${runKey}/summary?rid=${manifest.id}&scope=group:${manifest.group_ids.a}`;
       const first = (await api(path)).body;
       await put(runKey, report.data.slice(150));
@@ -875,15 +878,29 @@ describe.skipIf(!dsn)('hosted backend', () => {
     });
 
     it('recomputes a quiet running run\'s due summary before answering', async () => {
-      // Quiet for over 30 minutes: its viewer stops polling it.
-      const {api, clock, path, first, background, manifest} = await setup('swr-quiet');
-      const {updated_at: updatedAt} = (await api('/swr-quiet')).body;
-      clock.now = Date.parse(updatedAt) + 31 * 60_000;
-      const refreshed = (await api(path)).body;
-      expect(refreshed.state).toBe('running');
-      expect(refreshed.revision).toBeGreaterThan(first.revision);
-      expect(refreshed.revision).toBeGreaterThan(manifest.revision);
-      expect(background).toHaveLength(0);
+      // Within the margin before the viewer's 30-minute cutoff, or past it:
+      // the viewer may not poll again after a background refresh.
+      for (const quiet of [STALE_MS - POLL_MARGIN_MS + 1000, STALE_MS + 60_000]) {
+        const runKey = 'swr-quiet-' + quiet;
+        const {api, clock, path, first, background, manifest} = await setup(runKey);
+        const {updated_at: updatedAt} = (await api('/' + runKey)).body;
+        clock.now = Date.parse(updatedAt) + quiet;
+        const refreshed = (await api(path)).body;
+        expect(refreshed.state).toBe('running');
+        expect(refreshed.revision).toBeGreaterThan(first.revision);
+        expect(refreshed.revision).toBeGreaterThan(manifest.revision);
+        expect(background).toHaveLength(0);
+      }
+    });
+
+    it('refreshes in the background just before the margin', async () => {
+      const {api, clock, path, first, background, settle} = await setup('swr-margin');
+      const {updated_at: updatedAt} = (await api('/swr-margin')).body;
+      clock.now = Date.parse(updatedAt) + STALE_MS - POLL_MARGIN_MS - 1000;
+      expect((await api(path)).body.revision).toBe(first.revision);
+      expect(background).toHaveLength(1);
+      await settle();
+      expect((await api(path)).body.revision).toBeGreaterThan(first.revision);
     });
 
     it('without waitUntil, refreshes before answering as before', async () => {
