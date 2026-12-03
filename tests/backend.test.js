@@ -1012,6 +1012,19 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect(answer.revision).toBeGreaterThan(first.revision);
     });
 
+    it('pairs a completed record published after the first query with the completed run', async () => {
+      const {report, reads, api, overview, stats} = await setup('stats-final-race');
+      await api(overview);
+      reads.between = async () => {
+        await put('stats-final-race', report.data.slice(150));
+        await call('finish_run', 'stats-final-race', 'completed', null);
+        expect((await api(overview, {waitUntil: null})).body.state).toBe('completed');
+      };
+      const answer = (await api(stats)).body;
+      expect(answer.state).toBe('completed');
+      expect(answer.revision).toBe(answer.summary.revision);
+    });
+
     it('checks an optional rid like the summary', async () => {
       const {api, manifest, stats} = await setup('stats-rid');
       expect((await api(`${stats}?rid=${manifest.id}`)).status).toBe(200);

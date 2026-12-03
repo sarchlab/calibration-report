@@ -104,7 +104,8 @@ const isStale = (manifest) =>
 // open every request at once. A run is requested again every POLL_MS while
 // its statistics are pending (computed in the background; the card keeps
 // its loading placeholder; a timer armed on the first pending answer gives
-// up after STATS_PENDING_MS, even with a request in flight), or while they
+// up after STATS_PENDING_MS, aborting a request in flight, and failed
+// requests other than 404 and 409 are retried until then), or while they
 // trail a live run's revision (the card shows them meanwhile). Polling
 // stops when they catch up or the run stops or goes quiet.
 const STATS_CONCURRENCY = 4;
@@ -119,9 +120,9 @@ function useRunStats(runs) {
     const {signal} = controller;
     const timers = new Set();
     // One job per run: the rid of its first answer, which later requests
-    // name, its pending deadline timer, its last shown answer, and whether
-    // it is retired (no more requests; late answers are ignored).
-    const queue = runs.map((run) => ({key: run.key, rid: null, deadline: null, shown: null, retired: false}));
+    // name, its pending deadline timer, its request in flight, its last
+    // shown answer, and whether it is retired (no more requests).
+    const queue = runs.map((run) => ({key: run.key, rid: null, deadline: null, request: null, shown: null, retired: false}));
     let active = 0;
     const set = (key, value) => {
       if (!signal.aborted) setStats((previous) => new Map(previous).set(key, value));
@@ -146,10 +147,14 @@ function useRunStats(runs) {
       job.deadline = null;
     };
     const load = async (job) => {
+      const request = new AbortController();
+      const abort = () => request.abort();
+      signal.addEventListener('abort', abort);
+      job.request = request;
       try {
         const body = await fetchJson(
           `${runPath(job.key)}/stats${job.rid === null ? '' : '?rid=' + job.rid}`,
-          signal,
+          request.signal,
         );
         if (job.retired) return;
         job.rid = body.rid;
@@ -157,6 +162,7 @@ function useRunStats(runs) {
           job.deadline ??= later(STATS_PENDING_MS, () => {
             job.deadline = null;
             job.retired = true;
+            job.request?.abort();
             set(job.key, {error: 'still being computed; reload later'});
           });
           again(job);
@@ -168,6 +174,12 @@ function useRunStats(runs) {
         if (trails(body)) again(job);
       } catch (e) {
         if (signal.aborted || job.retired) return;
+        // While pending, a network error or 5xx is retried on the same
+        // cadence, under the same deadline.
+        if (job.deadline !== null && !(e instanceof ReplacedRun) && !(e.status < 500)) {
+          again(job);
+          return;
+        }
         settle(job);
         // A failed poll keeps the statistics shown, and polls on while the
         // run is live.
@@ -177,6 +189,9 @@ function useRunStats(runs) {
           set(job.key, {
             error: e instanceof ReplacedRun ? 'the run was replaced; reload' : e.message || 'request failed',
           });
+      } finally {
+        signal.removeEventListener('abort', abort);
+        job.request = null;
       }
     };
     const pump = () => {

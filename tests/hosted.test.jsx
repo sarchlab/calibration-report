@@ -159,7 +159,7 @@ function ordinalPage(group) {
 function stubApi(state) {
   state.updatedAt ??= new Date().toISOString();
   const calls = [];
-  vi.stubGlobal('fetch', async (url) => {
+  vi.stubGlobal('fetch', async (url, {signal} = {}) => {
     const path = String(url);
     calls.push(path);
     const failure = state.failures?.find((f) => path.includes(f.match));
@@ -175,7 +175,9 @@ function stubApi(state) {
     const snapshot = {...state};
     if (hold) {
       state.holds.splice(state.holds.indexOf(hold), 1);
-      await hold.promise;
+      // Like fetch, an aborted request rejects.
+      await Promise.race([hold.promise, new Promise((_, reject) => signal?.addEventListener('abort',
+        () => reject(new DOMException('Aborted', 'AbortError'))))]);
       Object.assign(snapshot, hold.answer ?? {});
     }
     return respond(path, snapshot);
@@ -186,7 +188,9 @@ function stubApi(state) {
     if (path === 'api/v1/projects') body = [{key: 'mgpusim', name: 'MGPUSim', runs: 1}];
     else if (path === 'api/v1/runs?project=mgpusim') body = {
       project: {key: 'mgpusim', name: 'MGPUSim'},
-      runs: [{key: 'demo', title: 'Hosted fixture', state: 'running', updated_at: new Date().toISOString()}],
+      runs: (state.runKeys ?? ['demo']).map((key) => ({
+        key, title: key === 'demo' ? 'Hosted fixture' : key, state: 'running', updated_at: new Date().toISOString(),
+      })),
     };
     else if (path === 'api/v1/runs/demo') {
       body = manifest(state.revision, state.state, state.updatedAt);
@@ -217,18 +221,21 @@ function stubApi(state) {
         body.benchmark_keys = [...body.benchmark_keys, 'fft'];
         body.param_keys = [...body.param_keys, ['n']];
       }
-    } else if (path.startsWith('api/v1/runs/demo/stats')) {
-      // A run card's statistics: pending while `statsPending`, else the
-      // overview summary at `summaryRevision`, projected.
+    } else if (/^api\/v1\/runs\/[^/?]+\/stats/.test(path)) {
+      // A run card's statistics: pending while `statsPending` (true, or the
+      // pending run keys), else the overview summary at `summaryRevision`,
+      // projected.
+      const key = path.split('/')[3];
       body = {
         rid: 7,
-        key: 'demo',
+        key,
         state: state.state ?? 'running',
         revision: state.revision,
         updated_at: state.updatedAt,
         group_keys: Object.keys(report.groups),
       };
-      if (state.statsPending) body.pending = true;
+      if (Array.isArray(state.statsPending) ? state.statsPending.includes(key) : state.statsPending)
+        body.pending = true;
       else {
         const full = summary('overview', state.summaryRevision ?? state.revision, state.computedAt,
           state.limits, false, state.headline);
@@ -1790,6 +1797,45 @@ describe('project card statistics', () => {
     await advance(STATS_PENDING_MS / 1000 - 10);
     expect(await screen.findByText('Statistics unavailable: still being computed; reload later')).toBeTruthy();
     expect(statsCalls(calls)).toHaveLength(2);
+    unmount();
+  });
+
+  test('frees the slots of hung polls at their deadline for a queued card', async () => {
+    vi.useFakeTimers({shouldAdvanceTime: true});
+    const hung = ['r1', 'r2', 'r3', 'r4'];
+    const first = minutesAgo(5);
+    // r5 trails a live run and polls; the others stay pending.
+    const state = {revision: 2, summaryRevision: 1, computedAt: first, pointProgress,
+      runKeys: [...hung, 'r5'], statsPending: hung};
+    const calls = stubApi(state);
+    const {unmount} = mount(<RunList projectKey="mgpusim" />);
+    expect(await screen.findByText(asOf(first))).toBeTruthy();
+    expect(statsCalls(calls)).toHaveLength(5);
+    // The pending runs' polls never answer, holding all four slots.
+    state.holds = hung.map((key) => ({match: `api/v1/runs/${key}/stats`, promise: new Promise(() => {})}));
+    await advance(20);
+    expect(statsCalls(calls).filter((path) => path.includes('/r5/'))).toHaveLength(1);
+    const second = new Date().toISOString();
+    Object.assign(state, {summaryRevision: 2, computedAt: second});
+    await advance(STATS_PENDING_MS / 1000);
+    expect(await screen.findByText(asOf(second))).toBeTruthy();
+    expect(screen.getAllByText('Statistics unavailable: still being computed; reload later')).toHaveLength(4);
+    unmount();
+  });
+
+  test('retries a failed poll while pending', async () => {
+    vi.useFakeTimers({shouldAdvanceTime: true});
+    const state = {revision: 1, computedAt: new Date().toISOString(), pointProgress, statsPending: true, failures: []};
+    const calls = stubApi(state);
+    const {unmount} = mount(<RunList projectKey="mgpusim" />);
+    await waitFor(() => expect(statsCalls(calls)).toHaveLength(1));
+    state.failures.push({match: '/stats'});
+    await advance(10);
+    expect(statsCalls(calls)).toHaveLength(2);
+    expect(screen.getByText('Loading statistics…')).toBeTruthy();
+    state.statsPending = false;
+    await advance(10);
+    expect(await screen.findByRole('heading', {name: 'Error'})).toBeTruthy();
     unmount();
   });
 

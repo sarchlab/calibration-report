@@ -901,8 +901,9 @@ async function storeScope(store, key, target, value, cached) {
 // `compute(resolved, computedAt)` returns the value to store, which carries
 // its `revision`, `state` and `computed_at`, or null when `requested` no
 // longer resolves to `resolved`. Returns `{value, run, groups}`: `run` and
-// `groups` are those of the snapshot the answer was decided on, or null when
-// a completed record answered without the database.
+// `groups` are those of the snapshot a record (or no record, null value) was
+// answered from, or null when the value comes from another snapshot (a
+// completed record answered without the database, or a computed value).
 // With `waitUntil` (the platform's way to finish work after the response),
 // a running run's record that is due for recomputation is returned at once
 // and recomputed in the background by the one holder of its lease; without
@@ -974,7 +975,7 @@ async function cachedScope({pool, store, key, rid, requested, interval, now, blo
     }
     value = await compute(resolved, new Date(now()).toISOString());
   }
-  return answer(await storeScope(store, key, blobKey(scope), value, cached));
+  return {value: await storeScope(store, key, blobKey(scope), value, cached), run: null, groups: null};
 }
 
 // One background recomputation of the record `target`, which was `seen`
@@ -1066,33 +1067,42 @@ export function projectStats(summary) {
 async function statsResponse(pool, store, key, query, env, now, waitUntil) {
   const given = query.get('rid');
   if (given !== null && !/^\d+$/.test(given)) throw new HttpError(400, 'Invalid rid');
-  const [run] = await read(pool, (client) =>
-    rows(
-      client,
-      `SELECT r.id, r.state, r.revision, r.updated_at,
-              coalesce(array_agg(g.key ORDER BY g.id) FILTER (WHERE g.id IS NOT NULL), '{}')
-                AS group_keys
-       FROM cr.runs r LEFT JOIN cr.groups g ON g.run_id = r.id
-       WHERE r.key = $1 GROUP BY r.id`,
-      [key],
-    ),
-  );
-  if (!run) throw new HttpError(404, 'Unknown run');
+  // The run row and its group keys; 409 once the key names another run.
+  const runRow = async (rid) => {
+    const [row] = await read(pool, (client) =>
+      rows(
+        client,
+        `SELECT r.id, r.state, r.revision, r.updated_at,
+                coalesce(array_agg(g.key ORDER BY g.id) FILTER (WHERE g.id IS NOT NULL), '{}')
+                  AS group_keys
+         FROM cr.runs r LEFT JOIN cr.groups g ON g.run_id = r.id
+         WHERE r.key = $1 GROUP BY r.id`,
+        [key],
+      ),
+    );
+    if (!row) throw new HttpError(404, 'Unknown run');
+    if (rid !== null && String(row.id) !== rid)
+      throw new HttpError(409, 'The run was replaced; reload its manifest');
+    return {...row, revision: Number(row.revision)};
+  };
+  const run = await runRow(given);
   const rid = String(run.id);
-  if (given !== null && given !== rid)
-    throw new HttpError(409, 'The run was replaced; reload its manifest');
   const {value: summary, run: judged, groups} = await cachedScope({
     ...summaryCache({pool, store, key, rid, requested: 'overview', env, now, waitUntil}),
     pending: true,
   });
-  const current = judged ?? run;
+  // A value from another snapshot is paired with a run no older than it:
+  // the first row if it is that value's, else the run read again.
+  let current = judged ? {...judged, group_keys: groups.map((group) => group.key)} : run;
+  if (!judged && (run.state !== summary.state || run.revision !== summary.revision))
+    current = await runRow(rid);
   const body = {
     rid: Number(run.id),
     key,
     state: current.state,
-    revision: Number(current.revision),
+    revision: current.revision,
     updated_at: current.updated_at,
-    group_keys: groups ? groups.map((group) => group.key) : run.group_keys,
+    group_keys: current.group_keys,
   };
   return json(summary ? {...body, summary: projectStats(summary)} : {...body, pending: true});
 }
