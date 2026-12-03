@@ -6,6 +6,7 @@ import {
   MAX_SELECTABLE_GROUPS,
   PAIRS_FORMAT,
   PLOTS_FORMAT,
+  STALE_MS,
   SUMMARY_FORMAT,
   buildPairs,
   buildSummary,
@@ -120,7 +121,7 @@ async function rows(client, text, values) {
 async function currentRun(client, key, rid) {
   const [run] = await rows(
     client,
-    'SELECT id, key, state, revision FROM cr.runs WHERE key = $1',
+    'SELECT id, key, state, revision, updated_at FROM cr.runs WHERE key = $1',
     [key],
   );
   if (!run) throw new HttpError(404, 'Unknown run');
@@ -899,8 +900,9 @@ async function storeScope(store, key, target, value, cached) {
 // With `waitUntil` (the platform's way to finish work after the response),
 // a running run's record that is due for recomputation is returned at once
 // and recomputed in the background by the one holder of its lease; without
-// it, and for a failed run (whose viewer stops polling), such a record is
-// recomputed before answering.
+// it, and for a run the viewer no longer polls (failed, or running but
+// quiet for STALE_MS), such a record is recomputed before answering, since
+// no later request would pick up the refreshed record.
 async function cachedScope({pool, store, key, rid, requested, interval, now, blobKey, compute, waitUntil = null}) {
   const lookup = (scope) => store.getWithMetadata(blobKey(scope), {type: 'json'});
   const final = (entry) =>
@@ -942,7 +944,9 @@ async function cachedScope({pool, store, key, rid, requested, interval, now, blo
         run.state !== 'completed' &&
         (scope !== 'overview' || requested === 'overview');
       if (usable && age < interval) return cached.data;
-      if (usable && waitUntil && run.state === 'running') {
+      const polled =
+        run.state === 'running' && now() - new Date(run.updated_at).getTime() <= STALE_MS;
+      if (usable && waitUntil && polled) {
         waitUntil(refreshScope(store, key, blobKey(scope), cached, () =>
           compute(resolved, new Date(now()).toISOString()), now));
         return cached.data;

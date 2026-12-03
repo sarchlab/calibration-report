@@ -5,7 +5,7 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {PendingProgress, ReportBreadcrumb, ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
 import {Benchmark, Summary} from './Charts.jsx';
 import {PointProvider} from './PointDetails.jsx';
-import {API_VERSION, PAIRS_FORMAT, PLOTS_FORMAT, SUMMARY_FORMAT, canonicalScope} from './model.js';
+import {API_VERSION, PAIRS_FORMAT, PLOTS_FORMAT, STALE_MS, SUMMARY_FORMAT, canonicalScope} from './model.js';
 import {OverviewGroups, useOverviewGroups} from './OverviewGroups.jsx';
 import {fullCharts} from './resample.js';
 import {runCsv} from './csv.js';
@@ -14,7 +14,6 @@ import {benchmarkAnchor, chartAnchor, pointAnchor, projectHref, runHref, useRepo
 import {RunCard, RunTrend, runStats, trendRuns} from './ProjectRuns.jsx';
 
 const POLL_MS = 10_000;
-const STALE_MS = 30 * 60_000;
 const benchmarkPageSizes = [5, 10, 20, 50];
 // Reads of one plot page (or of all pairs pages) before giving up on a run
 // that keeps changing.

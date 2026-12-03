@@ -874,6 +874,18 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect(background).toHaveLength(0);
     });
 
+    it('recomputes a quiet running run\'s due summary before answering', async () => {
+      // Quiet for over 30 minutes: its viewer stops polling it.
+      const {api, clock, path, first, background, manifest} = await setup('swr-quiet');
+      const {updated_at: updatedAt} = (await api('/swr-quiet')).body;
+      clock.now = Date.parse(updatedAt) + 31 * 60_000;
+      const refreshed = (await api(path)).body;
+      expect(refreshed.state).toBe('running');
+      expect(refreshed.revision).toBeGreaterThan(first.revision);
+      expect(refreshed.revision).toBeGreaterThan(manifest.revision);
+      expect(background).toHaveLength(0);
+    });
+
     it('without waitUntil, refreshes before answering as before', async () => {
       const {api, path, first, background} = await setup('swr-none');
       const refreshed = (await api(path, {waitUntil: null})).body;
