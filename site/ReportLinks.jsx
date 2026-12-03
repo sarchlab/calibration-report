@@ -17,6 +17,11 @@ export const chartAnchor = (group, benchmark, parameters, unit) =>
   targetHash(['chart', group, benchmark, parameters, unit]);
 export const summaryAnchor = (scope, chart, unit = null) =>
   targetHash(['summary', scope, chart, unit]);
+// A point of a benchmark chart, by its group, benchmark, plot id (exact and
+// run-scoped) and x; `unit` and `series` name the plot and curve to select
+// it in.
+export const pointAnchor = (group, benchmark, plot, x, unit, series) =>
+  targetHash(['point', group, benchmark, plot, x, unit, series]);
 
 function readTarget() {
   const id = window.location.hash.slice(1);
@@ -24,8 +29,13 @@ function readTarget() {
   try {
     const binary = atob(id.slice(prefix.length).replaceAll('-', '+').replaceAll('_', '/'));
     const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-    const [kind, group, name, parameters] = JSON.parse(new TextDecoder().decode(bytes));
+    const [kind, group, name, parameters, x, unit, series] =
+      JSON.parse(new TextDecoder().decode(bytes));
     if (typeof name !== 'string') return null;
+    if (kind === 'point' && typeof group === 'string' && Number.isFinite(x) &&
+        Number.isSafeInteger(parameters) && parameters >= 0 &&
+        typeof unit === 'string' && typeof series === 'string')
+      return {id, kind, group, name, plot: parameters, x, unit, series};
     if (kind === 'summary' && (group === null || typeof group === 'string'))
       return {id, kind, group, name};
     if (typeof group === 'string' &&
@@ -38,10 +48,15 @@ function readTarget() {
 }
 
 // A deep link may first need to select a tab, then load a page over the API.
+// The caller resolves a point target itself, or `redirect`s it to another
+// target (its benchmark, say) that this hook then scrolls to.
 export function useReportTarget() {
   const [target, setTarget] = useState(readTarget);
   const cancelTarget = useCallback((expected) => {
     setTarget((current) => expected && current !== expected ? current : null);
+  }, []);
+  const redirect = useCallback((expected, next) => {
+    setTarget((current) => (current === expected ? next : current));
   }, []);
   useEffect(() => {
     const changed = () => {
@@ -52,21 +67,24 @@ export function useReportTarget() {
     return () => window.removeEventListener('hashchange', changed);
   }, []);
   useEffect(() => {
-    if (!target) return;
+    if (!target || target.kind === 'point') return;
+    // A target hidden for now (the desktop summary under pinned details)
+    // is scrolled to once it shows.
     const find = () => {
       const heading = document.getElementById(target.id);
-      if (!heading) return;
+      if (!heading || heading.checkVisibility?.() === false) return;
       observer.disconnect();
       heading.setAttribute('data-current-permalink', '');
       heading.scrollIntoView?.({block: 'start'});
       cancelTarget(target);
     };
     const observer = new MutationObserver(find);
-    observer.observe(document.body, {childList: true, subtree: true});
+    // Classes too: the body's tell when pinned details close.
+    observer.observe(document.body, {childList: true, subtree: true, attributeFilter: ['class']});
     find();
     return () => observer.disconnect();
   }, [target, cancelTarget]);
-  return [target, cancelTarget];
+  return [target, cancelTarget, redirect];
 }
 
 export function SectionLink({id, title}) {

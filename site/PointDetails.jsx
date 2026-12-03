@@ -297,12 +297,20 @@ export function PointDescription({description, benchmarks, groups}) {
   );
 }
 
+// `request` ({anchor, matches(row, series), done(found), ...}), when given,
+// asks the benchmark chart whose anchor is `anchor` to select its point that
+// `matches` and focus its details; `pointHref(description)` gives the
+// "Show in chart" link of a point of a `linked` (summary) plot, or null. A
+// new non-null `dismiss` (a restored summary target) closes the details.
 export function PointProvider({
   children,
   benchmarks,
   groups,
   overview,
   resetKey,
+  request = null,
+  pointHref = null,
+  dismiss = null,
 }) {
   const [selection, setSelection] = useState(null);
   const [hover, setHover] = useState(null);
@@ -310,7 +318,14 @@ export function PointProvider({
   const contentRef = useRef(null),
     panelRef = useRef(null);
   const pendingScroll = useRef(null),
-    pendingFocus = useRef(null);
+    pendingFocus = useRef(null),
+    focusDetails = useRef(false);
+  // Called when a "Show in chart" link is followed in this tab.
+  const jumpListeners = useRef(new Set());
+  const onJump = useCallback((listener) => {
+    jumpListeners.current.add(listener);
+    return () => jumpListeners.current.delete(listener);
+  }, []);
   // A new reset key (data revision, view or theme) drops the selection
   // before anything renders it against the new data.
   const [shownResetKey, setShownResetKey] = useState(resetKey);
@@ -335,7 +350,10 @@ export function PointProvider({
   const attachContent = useCallback(
     (node) => {
       contentRef.current = node;
-      if (node && sourceHidden) node.focus({preventScroll: true});
+      if (node && (sourceHidden || focusDetails.current)) {
+        focusDetails.current = false;
+        node.focus({preventScroll: true});
+      }
     },
     [sourceHidden],
   );
@@ -346,6 +364,10 @@ export function PointProvider({
     setSelection(null);
     setHover(null);
   }, []);
+  // Before the summary shows again (the desktop hides it under details).
+  useLayoutEffect(() => {
+    if (dismiss) close();
+  }, [dismiss, close]);
   const removePlot = useCallback(
     (id) => {
       if (selectedRef.current?.id === id) close();
@@ -353,9 +375,11 @@ export function PointProvider({
     },
     [close],
   );
+  // With `focus`, the details take the focus once they show.
   const select = useCallback(
-    (plot, index) => {
-      if (!selectedRef.current && landscape)
+    (plot, index, focus = false) => {
+      if (focus) focusDetails.current = true;
+      else if (!selectedRef.current && landscape)
         pendingScroll.current = plot.canvas.current;
       const next = {...plot, index};
       selectedRef.current = next;
@@ -402,6 +426,13 @@ export function PointProvider({
   useLayoutEffect(() => {
     if (sourceHidden) contentRef.current?.focus({preventScroll: true});
   }, [sourceHidden, selection?.id]);
+  // A selection made with `focus` while the details already show.
+  useLayoutEffect(() => {
+    if (focusDetails.current && contentRef.current) {
+      focusDetails.current = false;
+      contentRef.current.focus({preventScroll: true});
+    }
+  }, [selection]);
   useLayoutEffect(
     () => () => {
       document.body.classList.remove('point-details-open', 'overview-view');
@@ -469,7 +500,11 @@ export function PointProvider({
     removePlot,
     benchmarks,
     groups,
+    request,
+    onJump,
   };
+  const description = selection?.points[selection.index]?.description;
+  const href = selection?.linked && description && pointHref?.(description);
   // A plot with a `detailsTarget` (an expanded chart) shows its pinned
   // details inside that element, within the chart's dialog.
   const detailsTarget = selection?.detailsTarget?.current;
@@ -502,10 +537,32 @@ export function PointProvider({
         }}
       >
         <PointDescription
-          description={selection.points[selection.index].description}
+          description={description}
           benchmarks={benchmarks}
           groups={groups}
         />
+        {href && (
+          <a
+            className="point-jump"
+            href={href}
+            onClick={(event) => {
+              // A modified click opens the link elsewhere: this tab stays.
+              if (event.defaultPrevented || event.button !== 0 || event.metaKey ||
+                  event.ctrlKey || event.shiftKey || event.altKey)
+                return;
+              event.preventDefault();
+              // Back then returns to this summary chart, in its view.
+              if (selection.anchor)
+                window.history.replaceState(window.history.state, '', '#' + selection.anchor);
+              // Leaving the summary: its expanded chart and pin close.
+              for (const listener of jumpListeners.current) listener();
+              close();
+              window.location.hash = href;
+            }}
+          >
+            Show in chart
+          </a>
+        )}
       </div>
       <div className="point-controls">
         {[

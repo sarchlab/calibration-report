@@ -4,7 +4,7 @@ import {afterEach, describe, expect, test, vi} from 'vitest';
 import {HostedReport, RunList} from '../site/Hosted.jsx';
 import {PointDescription} from '../site/PointDetails.jsx';
 import {RunProgress, SiteHeader} from '../site/Layout.jsx';
-import {chartAnchor, summaryAnchor} from '../site/ReportLinks.jsx';
+import {benchmarkAnchor, chartAnchor, pointAnchor, summaryAnchor} from '../site/ReportLinks.jsx';
 import {buildPairs, buildSummary, chartParams, isVisibleRow, summaryLimits} from '../site/model.js';
 import {pairPages} from '../netlify/lib/api.js';
 
@@ -85,7 +85,8 @@ function scopeGroups(scope, headline) {
   const ids = scope.split(':')[1]?.split(',').map(Number);
   return groups.filter(([id, key]) => (ids ? ids.includes(id) : !headline || headline.includes(key)));
 }
-function summary(scope, revision, computedAt, limits = summaryLimits, fft = false, headline = undefined) {
+// With `pageParams`, rows carry the parameters that plot pages give them.
+function summary(scope, revision, computedAt, limits = summaryLimits, fft = false, headline = undefined, pageParams = false) {
   const scoped = scopeGroups(scope, headline);
   const keys = scoped.map(([, key]) => key);
   return {
@@ -97,7 +98,11 @@ function summary(scope, revision, computedAt, limits = summaryLimits, fft = fals
     computed_at: computedAt,
     min_interval: 60,
     ...buildSummary({
-      rows: [...rows, ...(fft ? fftRows : [])].filter((row) => keys.includes(row.group)),
+      rows: [...rows, ...(fft ? fftRows : [])].filter((row) => keys.includes(row.group)).map((row) =>
+        pageParams && row.benchmark === 'gemm'
+          ? {...row, non_scaling_params: plotPage(row.group, 0, false, pageParams === 'same')
+            .plots[row.non_scaling_params.launch].non_scaling_params}
+          : row),
       benchmarks: fft ? {...benchmarks, fft: fftMeta} : benchmarks,
       groups: scoped,
       overview: scoped.length > 1,
@@ -105,21 +110,25 @@ function summary(scope, revision, computedAt, limits = summaryLimits, fft = fals
   };
 }
 // With `launchGroup`, both launches belong to launch group `k`, one chart.
-function plotPage(group, bump = 0, launchGroup = false) {
+// With `sameParams`, both plots have parameters that decode alike, though
+// their exact chart keys differ (integers beyond 2^53).
+function plotPage(group, bump = 0, launchGroup = false, sameParams = false) {
+  const g = groups.findIndex(([, key]) => key === group);
   const plots = [0, 1].map((launch) => {
     const plotRows = rows
       .filter((row) => row.group === group && row.non_scaling_params.launch === launch)
       .filter(isVisibleRow)
       .map(({plot, ...point}) => ({...point, values: {...point.values, sim: point.values.sim + bump}}));
     // jsonb key order, and keys that object literals cannot hold.
-    const params = JSON.parse(
+    const exact = `{"10":900719925474099${2 + launch}}`;
+    const params = sameParams ? JSON.parse(exact) : JSON.parse(
       `{"2":"d","10":"c","constructor":"b","__proto__":"a","launch":${launch}` +
         (launchGroup ? ',"launch_group":"k"}' : '}'),
     );
     return {
-      id: 100 + launch,
+      id: 10 + 2 * g + launch,
       chart: launchGroup ? 100 : 100 + launch,
-      chart_key: JSON.stringify(chartParams(params)),
+      chart_key: sameParams ? exact : JSON.stringify(chartParams(params)),
       non_scaling_params: params,
       rows: plotRows.map((row) => ({...row, non_scaling_params: params})),
     };
@@ -197,6 +206,12 @@ function stubApi(state) {
         body.plots = {a: [[0, 1]], b: [[0, 1]]};
       }
       if (state.launchOrdinal) body.plots = {a: [[0, 3]], b: [[0, 3]]};
+      // A second unit, whose plots have no rows.
+      if (state.twoUnits) body.benchmarks = {gemm: {...body.benchmarks.gemm, values: {
+        ...body.benchmarks.gemm.values,
+        hw2: {name: 'Measured ms', unit: 'ms', role: 'hardware_measurement'},
+        sim2: {name: 'Simulated ms', unit: 'ms', role: 'simulator_output'},
+      }}};
       if (state.manifestFft) {
         body.benchmarks = {...body.benchmarks, fft: fftMeta};
         body.benchmark_keys = [...body.benchmark_keys, 'fft'];
@@ -210,6 +225,7 @@ function stubApi(state) {
         state.limits,
         state.summaryFft,
         state.headline,
+        state.pageParams,
       );
       if (state.emptyScope === query.get('scope'))
         Object.assign(body, {count: 0, stats: [], percentiles: [], scatter: {}});
@@ -235,8 +251,28 @@ function stubApi(state) {
         state.pairsLimit,
       );
       body = pages.find((page) => page.offset === Number(query.get('offset') ?? 0));
+      // With `pairsRenumber`, other plots with the same parameters and
+      // measurements: each plot id plus 1000.
+      if (state.pairsRenumber && body) body = {
+        ...body,
+        plots: Object.fromEntries(Object.entries(body.plots).map(([id, plot]) => [Number(id) + 1000, plot])),
+        samples: {...body.samples, plot: body.samples.plot.map((id) => id + 1000)},
+      };
       if (state.pairsTooLarge)
         return {ok: false, status: 413, json: async () => ({error: 'Full data too large; the summary keeps its sample'})};
+    }
+    else if (path.includes('/plots') && query.has('point')) {
+      // The chart of a point's plot: its index on the benchmark's only page.
+      if (state.locateMissing)
+        return {ok: false, status: 404, json: async () => ({error: 'Unknown chart'})};
+      const [id, x] = JSON.parse(query.get('point'));
+      if (!Number.isSafeInteger(id) || !Number.isFinite(x))
+        return {ok: false, status: 400, json: async () => ({error: 'Invalid point'})};
+      const {plots} = plotPage(query.get('group'), 0, state.launchGroup, state.pageParams === 'same');
+      const plot = plots.find((p) => p.id === id);
+      if (!plot) return {ok: false, status: 404, json: async () => ({error: 'Unknown chart'})};
+      const charts = [...new Set(plots.map((p) => p.chart))];
+      body = {index: charts.indexOf(plot.chart), chart_key: plot.chart_key};
     }
     else if (path.includes('/plots') && query.has('locate')) {
       if (state.locateMissing)
@@ -248,7 +284,10 @@ function stubApi(state) {
     }
     else if (path.includes('/plots') && state.launchOrdinal) body = ordinalPage(query.get('group'));
     else if (path.includes('/plots')) {
-      body = plotPage(query.get('group'), state.bump, state.launchGroup);
+      body = plotPage(query.get('group'), state.bump, state.launchGroup, state.pageParams === 'same');
+      // With `pageDropX`, the page lacks the points at that x.
+      if (state.pageDropX !== undefined)
+        body.plots = body.plots.map((p) => ({...p, rows: p.rows.filter((row) => row.x !== state.pageDropX)}));
       // With `plotRevisions`, a page comes in two chunks, each answered at
       // the next listed revision.
       if (state.plotRevisions) {
@@ -325,6 +364,263 @@ test('a hosted chart link selects the device and locates the server-side series 
   expect(calls.some((url) => url.includes('group=b') && url.includes('offset=6') && url.includes('links=1'))).toBe(true);
   expect(screen.getByRole('link', {name: 'MGPUSim'}).getAttribute('href')).toBe('?project=mgpusim');
   expect(document.querySelector('[href="#' + summaryAnchor('b', 'scurve') + '"]')).toBeTruthy();
+});
+
+describe('Show in chart', () => {
+  const details = () => screen.queryByRole('group', {name: 'Point details'});
+  const link = () => details() && within(details()).queryByRole('link', {name: 'Show in chart'});
+  const configuration = () =>
+    [...details().querySelectorAll('.point-kernel, .point-configuration')].map((el) => el.textContent);
+  const pinSummaryPoint = async () => {
+    await waitFor(() => expect(document.querySelector('#summary canvas')).toBeTruthy());
+    const scurve = document.querySelector('#summary canvas');
+    scurve.focus();
+    fireEvent.keyDown(scurve, {key: 'End'});
+    return details();
+  };
+  const simulated = () =>
+    details().querySelector('.point-measurement[data-role="simulator_output"]').textContent;
+  // Plot ids: 10 + 2 × group index + launch.
+
+  test('jumps from an Overview point to the same point of its benchmark chart', async () => {
+    const calls = stubApi({revision: 1, pageParams: true, computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    await screen.findByText('12 paired measurements');
+    await pinSummaryPoint();
+    const shown = configuration();
+    const anchor = link();
+    expect(anchor.getAttribute('href')).toMatch(/^#report-/);
+    fireEvent.click(anchor);
+    await waitFor(() => expect(link()).toBeNull());
+    await waitFor(() => expect(details()).toBeTruthy());
+    expect(screen.getByRole('tab', {selected: true}).textContent).toMatch(/^Device [AB]$/);
+    // The same point, in a benchmark chart: no link, and the focus is on it.
+    expect(configuration()).toEqual(shown);
+    expect(document.activeElement.id).toBe('pinned-point-description');
+    expect(calls.some((url) => url.includes('point='))).toBe(true);
+    // Arrow keys continue along the chart's points.
+    const position = () => within(details()).getByText(/^\d+ \/ \d+$/).textContent;
+    const before = position();
+    fireEvent.keyDown(document.activeElement, {key: 'ArrowRight'});
+    expect(position()).not.toBe(before);
+    // Back returns to the summary chart the point came from.
+    window.history.back();
+    await waitFor(() => expect(screen.getByRole('tab', {selected: true}).textContent).toBe('Overview'));
+    await waitFor(() =>
+      expect(document.getElementById(summaryAnchor(null, 'scurve'))?.hasAttribute('data-current-permalink')).toBe(true));
+  });
+
+  test('round-trips the point through the hash and opens a group off in the Overview', async () => {
+    window.history.replaceState(null, '', '#' + pointAnchor('a', 'gemm', 11, 4, 'ns', 'sim'));
+    stubApi({revision: 1, headline: ['b'], computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText('Device A accuracy summary')).toBeTruthy();
+    await waitFor(() => expect(details()).toBeTruthy());
+    expect(configuration()).toEqual(['1', 'Configuration2d10cSize4Constructorb  proto  a']);
+    expect(details().querySelector('.point-measurement-selected').dataset.role).toBe('simulator_output');
+    expect(link()).toBeNull();
+  });
+
+  test('selects the launch-group median row that holds the launch', async () => {
+    window.history.replaceState(null, '', '#' + pointAnchor('b', 'gemm', 13, 2, 'ns', 'sim'));
+    stubApi({revision: 1, launchGroup: true, computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    await waitFor(() => expect(details()).toBeTruthy());
+    expect(within(details()).getByText('Launch group')).toBeTruthy();
+    expect(within(details()).getByText('Dispatches at this X').nextSibling.textContent).toBe('2');
+    expect(details().querySelector('.point-kernel').textContent).toBe('k');
+    expect(details().textContent).toContain('Size2');
+  });
+
+  test('falls back to the chart or the benchmark with a notice', async () => {
+    window.history.replaceState(null, '', '#' + pointAnchor('a', 'gemm', 10, 999, 'ns', 'sim'));
+    const state = {revision: 1, computedAt: new Date().toISOString()};
+    stubApi(state);
+    const {unmount} = mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText('The linked point is no longer in this chart.')).toBeTruthy();
+    expect(details()).toBeNull();
+    unmount();
+
+    window.history.replaceState(null, '', '#' + pointAnchor('a', 'gemm', 10, 1, 'ns', 'sim'));
+    stubApi({...state, locateMissing: true});
+    mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText(/no longer in this report; showing its benchmark/)).toBeTruthy();
+    await waitFor(() =>
+      expect(document.getElementById(benchmarkAnchor('a', 'gemm'))?.hasAttribute('data-current-permalink')).toBe(true));
+    expect(screen.getByRole('tab', {selected: true}).textContent).toBe('Device A');
+    expect(details()).toBeNull();
+  });
+
+  // Pins group A's largest error from its summary: plot 11 at x 1.
+  const pinGroupSummaryPoint = async () => {
+    fireEvent.click(await screen.findByRole('tab', {name: 'Device A'}));
+    await screen.findByText('Device A accuracy summary');
+    await pinSummaryPoint();
+    expect(document.body.classList.contains('point-details-open')).toBe(true);
+  };
+
+  test('a modified or cancelled click opens the link elsewhere and leaves this tab', async () => {
+    stubApi({revision: 1, pageParams: true, computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    await pinGroupSummaryPoint();
+    const replace = vi.spyOn(window.history, 'replaceState');
+    // Stands in for the browser, which opens these in another tab or window.
+    const stay = (event) => event.preventDefault();
+    document.addEventListener('click', stay);
+    try {
+      for (const init of [{ctrlKey: true}, {metaKey: true}, {shiftKey: true}, {altKey: true}, {button: 1}]) {
+        fireEvent.click(link(), init);
+        expect(replace).not.toHaveBeenCalled();
+        expect(link()).toBeTruthy();
+      }
+      document.removeEventListener('click', stay);
+      // A click another handler cancelled.
+      const cancel = (event) => event.preventDefault();
+      document.addEventListener('click', cancel, true);
+      fireEvent.click(link());
+      document.removeEventListener('click', cancel, true);
+      expect(replace).not.toHaveBeenCalled();
+      expect(link()).toBeTruthy();
+      expect(window.location.hash).toBe('');
+    } finally {
+      document.removeEventListener('click', stay);
+      replace.mockRestore();
+    }
+  });
+
+  test('a failed same-group jump closes the source pin and shows the summary', async () => {
+    stubApi({revision: 1, pageParams: true, locateMissing: true, computedAt: new Date().toISOString()});
+    const {unmount} = mount(<HostedReport runKey="demo" />);
+    await pinGroupSummaryPoint();
+    fireEvent.click(link());
+    expect(await screen.findByText(/no longer in this report; showing its benchmark/)).toBeTruthy();
+    expect(details()).toBeNull();
+    expect(document.body.classList.contains('point-details-open')).toBe(false);
+    unmount();
+
+    window.history.replaceState(null, '', window.location.pathname);
+    stubApi({revision: 1, pageParams: true, pageDropX: 1, computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    await pinGroupSummaryPoint();
+    fireEvent.click(link());
+    expect(await screen.findByText('The linked point is no longer in this chart.')).toBeTruthy();
+    expect(details()).toBeNull();
+    expect(document.body.classList.contains('point-details-open')).toBe(false);
+  });
+
+  test('a locator failure on a completed run falls back to the benchmark', async () => {
+    window.history.replaceState(null, '', '#' + pointAnchor('a', 'gemm', 10, 1, 'ns', 'sim'));
+    stubApi({revision: 1, state: 'completed', failures: [{match: 'point='}], computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText('Could not locate the linked point; showing its benchmark.')).toBeTruthy();
+    await waitFor(() =>
+      expect(document.getElementById(benchmarkAnchor('a', 'gemm'))?.hasAttribute('data-current-permalink')).toBe(true));
+    expect(details()).toBeNull();
+  });
+
+  test('other report links leave an expanded chart open', async () => {
+    stubApi({revision: 1, computedAt: new Date().toISOString()});
+    render(<MantineProvider env="test"><HostedReport runKey="demo" /></MantineProvider>);
+    fireEvent.click(await screen.findByRole('button', {name: /^Expand S-curve/}));
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    window.history.pushState(null, '', '#' + summaryAnchor(null, 'cdf'));
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getByRole('dialog')).toBeTruthy();
+  });
+
+  test('falls back to the benchmark when the chart no longer draws the linked unit', async () => {
+    // gemm declares ns and ms; the located chart draws only ns.
+    window.history.replaceState(null, '', '#' + pointAnchor('a', 'gemm', 10, 1, 'ms', 'sim2'));
+    const calls = stubApi({revision: 1, twoUnits: true, computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    expect(await screen.findByText(/no longer in this report; showing its benchmark/)).toBeTruthy();
+    expect(calls.some((url) => url.includes('point='))).toBe(true);
+    await waitFor(() =>
+      expect(document.getElementById(benchmarkAnchor('a', 'gemm'))?.hasAttribute('data-current-permalink')).toBe(true));
+    expect(document.querySelectorAll('.series canvas').length).toBeGreaterThan(0);
+    expect(details()).toBeNull();
+  });
+
+  test('opens the plot the summary point names, not one with equal decoded parameters', async () => {
+    // Both plots of a group decode to {10: 9007199254740992}.
+    stubApi({revision: 1, pageParams: 'same', computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    fireEvent.click(await screen.findByRole('tab', {name: 'Device A'}));
+    await screen.findByText('Device A accuracy summary');
+    // The largest error is plot 11 at x 1 (plot 10 there draws 0.00011),
+    // the smallest plot 10 at x 4 (plot 11 there draws 0.00042).
+    for (const [key, value] of [['End', '0.00012ms'], ['Home', '0.00041ms']]) {
+      const scurve = document.querySelector('#summary canvas');
+      scurve.focus();
+      fireEvent.keyDown(scurve, {key});
+      expect(simulated()).toContain(value);
+      fireEvent.click(link());
+      await waitFor(() => expect(link()).toBeNull());
+      await waitFor(() => expect(details()).toBeTruthy());
+      expect(simulated()).toContain(value);
+      window.history.back();
+      await waitFor(() => expect(details()).toBeNull());
+    }
+  });
+
+  test('links points pinned in an expanded summary chart', async () => {
+    stubApi({revision: 1, pageParams: true, computedAt: new Date().toISOString()});
+    render(<MantineProvider env="test"><HostedReport runKey="demo" /></MantineProvider>);
+    fireEvent.click(await screen.findByRole('button', {name: /^Expand S-curve/}));
+    const canvas = within(screen.getByRole('dialog')).getByRole('img');
+    canvas.focus();
+    fireEvent.keyDown(canvas, {key: 'End'});
+    const shown = simulated();
+    fireEvent.click(link());
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await waitFor(() => expect(link()).toBeNull());
+    await waitFor(() => expect(details()).toBeTruthy());
+    expect(simulated()).toBe(shown);
+    expect(document.activeElement.id).toBe('pinned-point-description');
+    window.history.back();
+    await waitFor(() => expect(screen.getByRole('tab', {selected: true}).textContent).toBe('Overview'));
+    await waitFor(() =>
+      expect(document.getElementById(summaryAnchor(null, 'scurve'))?.hasAttribute('data-current-permalink')).toBe(true));
+  });
+
+  test('Back from a jump in the same group shows its summary again, and Forward returns', async () => {
+    stubApi({revision: 1, pageParams: true, computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    fireEvent.click(await screen.findByRole('tab', {name: 'Device A'}));
+    await screen.findByText('Device A accuracy summary');
+    await pinSummaryPoint();
+    const shown = simulated();
+    fireEvent.click(link());
+    await waitFor(() => expect(link()).toBeNull());
+    await waitFor(() => expect(details()).toBeTruthy());
+    expect(simulated()).toBe(shown);
+    window.history.back();
+    // The benchmark pin closes so that the desktop shows the summary.
+    await waitFor(() => expect(details()).toBeNull());
+    expect(document.body.classList.contains('point-details-open')).toBe(false);
+    expect(screen.getByRole('tab', {selected: true}).textContent).toBe('Device A');
+    await waitFor(() =>
+      expect(document.getElementById(summaryAnchor('a', 'scurve'))?.hasAttribute('data-current-permalink')).toBe(true));
+    window.history.forward();
+    await waitFor(() => expect(details()).toBeTruthy());
+    expect(link()).toBeNull();
+    expect(simulated()).toBe(shown);
+    expect(document.activeElement.id).toBe('pinned-point-description');
+  });
+
+  test('is offered only for summary points', async () => {
+    stubApi({revision: 1, computedAt: new Date().toISOString()});
+    mount(<HostedReport runKey="demo" />);
+    await screen.findByText('12 paired measurements');
+    fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
+    await waitFor(() => expect(document.querySelectorAll('.series canvas')).toHaveLength(2));
+    const canvas = document.querySelector('.series canvas');
+    canvas.focus();
+    fireEvent.keyDown(canvas, {key: 'End'});
+    expect(details()).toBeTruthy();
+    expect(link()).toBeNull();
+  });
 });
 
 test('an unavailable hosted chart stops resolving across live revisions', async () => {
@@ -1142,6 +1438,24 @@ describe('expanded summary charts across revisions and selections', () => {
     await waitFor(() => expect(screen.queryByText('Loading full data…')).toBeNull());
     expect(within(screen.getByRole('dialog')).getByRole('group', {name: 'Point details'}).textContent)
       .toContain('12 / 12');
+  });
+
+  test('a pin on a plot that full data draws as another plot closes', async () => {
+    const held = deferred();
+    stubApi({
+      revision: 1,
+      computedAt: new Date().toISOString(),
+      pairsRenumber: true,
+      holds: [{match: 'api/v1/runs/demo/pairs', promise: held.promise}],
+    });
+    testMount(<HostedReport runKey="demo" />);
+    const canvas = await overlay('S-curve');
+    zoomIn(canvas);
+    expect(lastPoint(canvas).textContent).toContain('12 / 12');
+    held.resolve();
+    await waitFor(() => expect(screen.queryByText('Loading full data…')).toBeNull());
+    // Same measurements and parameters, but other plot ids.
+    expect(within(screen.getByRole('dialog')).queryByRole('group', {name: 'Point details'})).toBeNull();
   });
 
   test('a pairs request finishing late leaves details pinned elsewhere alone', async () => {

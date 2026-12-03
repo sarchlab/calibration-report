@@ -303,7 +303,7 @@ figure.run-trend { margin: 18px 0 0; }
 .point-detail:not(.point-detail-pinned) .point-launch-spread,
 .point-detail:not(.point-detail-pinned) .point-measurement-reason { display: none; }
 .point-detail-pinned { position: fixed; top: 16px; right: 16px; bottom: auto; left: auto; z-index: 10; display: flex; flex-direction: column; box-sizing: border-box; width: var(--point-panel-width); max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); margin: 0; overflow: hidden; }
-.point-detail-pinned .point-description { min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; }
+.point-detail-pinned .point-description { min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; margin: -6px; padding: 6px; border-radius: 6px; }
 .point-detail-pinned .point-controls { flex: none; }
 .point-description:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .point-detail[hidden], .point-highlight[hidden], .point-controls[hidden], .point-preview-hint[hidden] { display: none; }
@@ -403,6 +403,7 @@ body.point-details-open .chart-overlay-content { box-sizing: border-box; padding
 .report-breadcrumb a:hover { text-decoration: underline; }
 .report-breadcrumb [aria-current] { color: var(--text); font-weight: 600; }
 .report-anchor { scroll-margin-top: 65px; }
+.point-jump { display: inline-block; margin-top: 10px; font-size: 12px; font-weight: 650; }
 .linked-heading { display: flex; align-items: center; gap: 6px; }
 .section-link { color: var(--link); flex: none; }
 .report-anchor:target, .report-anchor[data-current-permalink] { outline: 2px solid var(--link); outline-offset: 3px; }

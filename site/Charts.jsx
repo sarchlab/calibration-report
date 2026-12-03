@@ -126,9 +126,14 @@ function ChartFrame({
   legend = null,
   summary = false,
   fullData = null,
+  // The id of the element holding a chart without its own link (`anchor`).
+  holder = null,
 }) {
   const [expanded, setExpanded] = useState(false);
   const collapse = useCallback(() => setExpanded(false), []);
+  // Following "Show in chart" from the overlay leaves it.
+  const {onJump} = usePoints();
+  useEffect(() => (expanded && onJump ? onJump(collapse) : undefined), [expanded, onJump, collapse]);
   return (
     <>
       <div className="scale-controls" role="group" aria-label="Chart controls">
@@ -144,7 +149,8 @@ function ChartFrame({
           <ExpandIcon />
         </ActionIcon>
       </div>
-      <PlotCanvas spec={spec} theme={theme} summary={summary} />
+      <PlotCanvas spec={spec} theme={theme} summary={summary} linked={summary}
+        anchor={anchor ?? holder} />
       {/* Escape is handled by ChartOverlay; the page scroll lock is CSS, so
           the pinned point panel (z-index 10, outside the modal) still scrolls. */}
       <Modal
@@ -167,6 +173,8 @@ function ChartFrame({
           legend={legend}
           fullData={fullData}
           onClose={collapse}
+          linked={summary}
+          anchor={summary ? anchor ?? holder : null}
         />
       </Modal>
     </>
@@ -180,11 +188,12 @@ const OVERLAY_TEXT_SCALE = 1.25;
 // Room under the overlay canvas for its hint line.
 const OVERLAY_HINT_HEIGHT = 24;
 // The same drawn row: the same object, or a summary comparison of the same
-// point, values and rank (the sample and the full data decode their own
-// objects), so a pin survives full data that draws the same points.
+// plot (its exact id, where decoded parameters may round), point, values and
+// rank (the sample and the full data decode their own objects), so a pin
+// survives full data that draws the same points.
 function sameRow(a, b) {
   if (a === b) return true;
-  if (!a?.point || !b?.point || a.id !== b.id) return false;
+  if (!a?.point || !b?.point || a.id !== b.id || a.plot !== b.plot) return false;
   return (
     a.actual === b.actual &&
     a.prediction === b.prediction &&
@@ -215,7 +224,8 @@ const STALE_PAIRS_RETRIES = [2000, 4000, 8000];
 // zoomed. Superseded results are ignored. The full data is drawn only when
 // its revision equals `revision`; otherwise, meanwhile, after a failure, and
 // at the reset view, the overlay draws `spec` (the sample).
-function ChartOverlay({spec, theme, controls, legend, fullData, onClose}) {
+// `linked` and `anchor`: those of the summary chart it expands, if any.
+function ChartOverlay({spec, theme, controls, legend, fullData, onClose, linked, anchor}) {
   const {selection, close} = usePoints();
   // A zoom belongs to the axis scales it was made on: changing a scale
   // discards it. Changing the view dismisses point details, as scales do.
@@ -338,6 +348,8 @@ function ChartOverlay({spec, theme, controls, legend, fullData, onClose}) {
           size={size}
           pixelRatio={pixelRatio}
           detailsTarget={detailsTarget}
+          linked={linked}
+          anchor={anchor}
         />
       </div>
       {legend}
@@ -355,11 +367,14 @@ export function PlotCanvas({
   spec,
   theme,
   summary = false,
+  // Whether its points link to their benchmark charts ("Show in chart").
+  linked = false,
   view = null,
   onViewChange,
   size = null,
   pixelRatio = 2,
   detailsTarget,
+  anchor = null,
 }) {
   const interaction = usePoints();
   const {
@@ -373,6 +388,7 @@ export function PlotCanvas({
     browse,
     contentRef,
     removePlot,
+    request,
   } = interaction;
   const canvas = useRef(null),
     wrapper = useRef(null),
@@ -491,7 +507,21 @@ export function PlotCanvas({
     node.addEventListener('wheel', wheel, {passive: false});
     return () => node.removeEventListener('wheel', wheel);
   }, [zoomable, allowed]);
-  const plot = {id, canvas, wrapper, points, summary, detailsTarget};
+  const plot = {id, canvas, wrapper, points, summary, linked, detailsTarget, anchor};
+  // A requested point of this chart (PointProvider `request`): scroll to the
+  // chart, select the point and focus its details, or report it missing.
+  const latestPlot = useRef(plot);
+  latestPlot.current = plot;
+  useEffect(() => {
+    if (!request || !anchor || request.anchor !== anchor || !drawing) return;
+    const current = latestPlot.current;
+    const index = current.points.findIndex(({description}) =>
+      request.matches(description.point, description.selectedSeries),
+    );
+    document.getElementById(anchor)?.scrollIntoView?.({block: 'start'});
+    if (index >= 0) select(current, index, true);
+    request.done(index >= 0);
+  }, [request, anchor, drawing, select]);
   const pinned = selection?.id === id;
   const active = pinned
     ? selection
@@ -874,6 +904,7 @@ export function Benchmark({
   setPagination,
 }) {
   const window = pageWindow(count, pagination, 6);
+  const {request} = usePoints();
   const benchmarkWide = useMemo(
     () =>
       paged
@@ -949,6 +980,13 @@ export function Benchmark({
       },
     );
   }, [sourceSeries, paged, window.start, window.end, meta, theme, id, parameterOrder]);
+  // A requested point whose chart this loaded page lacks, or draws without
+  // the requested unit (its plot gone): the request falls back.
+  useEffect(() => {
+    if (!paged || !request || request.group !== groupId || request.benchmark !== id) return;
+    const chart = series.find((group) => group.parameters === request.chartKey);
+    if (!chart?.plots.some((plot) => plot.unit === request.unit)) request.missing();
+  }, [paged, request, groupId, id, series]);
   const anchor = benchmarkAnchor(groupId, id);
   const axisUnit = meta.params[meta.scaling_param].unit;
   const xLabel =
@@ -1282,6 +1320,7 @@ export function Summary({
             spec={rankedSpec}
             theme={theme}
             title="S-curve"
+            holder={rankedAnchor}
             legend={legend}
             fullData={rankedFull}
             controls={
@@ -1323,6 +1362,7 @@ export function Summary({
           <SummaryChart
             spec={cdfSpec}
             theme={theme}
+            holder={cdfAnchor}
             title="Absolute error distribution (CDF)"
             fullData={cdfFull}
             controls={
