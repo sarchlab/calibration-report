@@ -461,6 +461,10 @@ export function valueBounds(values) {
 // (a summary-only change bumps SUMMARY_FORMAT instead); part of the API path
 // and of summary cache keys.
 export const API_VERSION = 'v1';
+// A running run whose manifest `updated_at` is older than this looks stale:
+// the hosted viewer stops polling it (site/Hosted.jsx), so the API refreshes
+// its summary before answering rather than in the background.
+export const STALE_MS = 30 * 60_000;
 // Version of the summary response within API_VERSION, bumped when only the
 // summary changes (2: point_progress; 3: the CDF's log choice ignores exact
 // matches); part of the summary URL (`format=`)
