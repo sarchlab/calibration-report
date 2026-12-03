@@ -109,6 +109,8 @@ const isStale = (manifest) =>
 // trail a live run's revision (the card shows them meanwhile). Polling
 // stops when they catch up or the run stops or goes quiet.
 const STATS_CONCURRENCY = 4;
+// A request that has not answered by then is aborted and counts as failed.
+export const STATS_REQUEST_MS = 30_000;
 export const STATS_PENDING_MS = 3 * 60_000;
 const trails = (body) =>
   body.summary.revision < body.revision && body.state === 'running' && !isStale(body);
@@ -140,10 +142,13 @@ function useRunStats(runs) {
       queue.push(job);
       pump();
     });
+    const cancel = (timer) => {
+      clearTimeout(timer);
+      timers.delete(timer);
+    };
     const settle = (job) => {
       if (job.deadline === null) return;
-      clearTimeout(job.deadline);
-      timers.delete(job.deadline);
+      cancel(job.deadline);
       job.deadline = null;
     };
     const load = async (job) => {
@@ -151,6 +156,11 @@ function useRunStats(runs) {
       const abort = () => request.abort();
       signal.addEventListener('abort', abort);
       job.request = request;
+      let timedOut = false;
+      const timeout = later(STATS_REQUEST_MS, () => {
+        timedOut = true;
+        request.abort();
+      });
       try {
         const body = await fetchJson(
           `${runPath(job.key)}/stats${job.rid === null ? '' : '?rid=' + job.rid}`,
@@ -172,24 +182,30 @@ function useRunStats(runs) {
         job.shown = body;
         set(job.key, runStats(body.summary, body.group_keys));
         if (trails(body)) again(job);
-      } catch (e) {
+      } catch (caught) {
         if (signal.aborted || job.retired) return;
-        // While pending, a network error or 5xx is retried on the same
-        // cadence, under the same deadline.
-        if (job.deadline !== null && !(e instanceof ReplacedRun) && !(e.status < 500)) {
+        const e = timedOut ? new Error('request timed out') : caught;
+        // A deleted or replaced run ends the job in any state.
+        if (e instanceof ReplacedRun || e.status === 404) {
+          settle(job);
+          job.retired = true;
+          set(job.key, {error: e instanceof ReplacedRun ? 'the run was replaced; reload' : e.message});
+          return;
+        }
+        // While pending, a timeout, network error or 5xx is retried on the
+        // same cadence, under the same deadline.
+        if (job.deadline !== null && !(e.status < 500)) {
           again(job);
           return;
         }
         settle(job);
         // A failed poll keeps the statistics shown, and polls on while the
         // run is live.
-        if (job.shown && !(e instanceof ReplacedRun)) {
+        if (job.shown) {
           if (trails(job.shown)) again(job);
-        } else
-          set(job.key, {
-            error: e instanceof ReplacedRun ? 'the run was replaced; reload' : e.message || 'request failed',
-          });
+        } else set(job.key, {error: e.message || 'request failed'});
       } finally {
+        cancel(timeout);
         signal.removeEventListener('abort', abort);
         job.request = null;
       }
