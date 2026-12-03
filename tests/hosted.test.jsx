@@ -1,12 +1,12 @@
 import {MantineProvider} from '@mantine/core';
 import {fireEvent, render, screen, waitFor, within} from '@testing-library/react';
 import {afterEach, describe, expect, test, vi} from 'vitest';
-import {HostedReport, RunList} from '../site/Hosted.jsx';
+import {HostedReport, RunList, STATS_PENDING_MS} from '../site/Hosted.jsx';
 import {PointDescription} from '../site/PointDetails.jsx';
 import {RunProgress, SiteHeader} from '../site/Layout.jsx';
 import {benchmarkAnchor, chartAnchor, pointAnchor, summaryAnchor} from '../site/ReportLinks.jsx';
 import {buildPairs, buildSummary, chartParams, isVisibleRow, summaryLimits} from '../site/model.js';
-import {pairPages} from '../netlify/lib/api.js';
+import {pairPages, projectStats} from '../netlify/lib/api.js';
 
 const benchmarks = {
   gemm: {
@@ -216,6 +216,24 @@ function stubApi(state) {
         body.benchmarks = {...body.benchmarks, fft: fftMeta};
         body.benchmark_keys = [...body.benchmark_keys, 'fft'];
         body.param_keys = [...body.param_keys, ['n']];
+      }
+    } else if (path.startsWith('api/v1/runs/demo/stats')) {
+      // A run card's statistics: pending while `statsPending`, else the
+      // overview summary at `summaryRevision`, projected.
+      body = {
+        rid: 7,
+        key: 'demo',
+        state: state.state ?? 'running',
+        revision: state.revision,
+        updated_at: state.updatedAt,
+        group_keys: Object.keys(report.groups),
+      };
+      if (state.statsPending) body.pending = true;
+      else {
+        const full = summary('overview', state.summaryRevision ?? state.revision, state.computedAt,
+          state.limits, false, state.headline);
+        if (state.pointProgress) full.point_progress = state.pointProgress;
+        body.summary = projectStats(full);
       }
     } else if (path.includes('/summary')) {
       body = summary(
@@ -1669,7 +1687,7 @@ describe('Overview group toggles', () => {
     const calls = stubApi(live({headline: ['b'], pointProgress}));
     mount(<RunList projectKey="mgpusim" />);
     expect(await screen.findByText('Error and ranking cover Device B only.')).toBeTruthy();
-    expect(scopes(calls)).toEqual(['overview']);
+    expect(calls.filter((path) => path.includes('/stats'))).toEqual(['api/v1/runs/demo/stats']);
     // The points bar stays the whole run's.
     expect(screen.getByText('/ 24')).toBeTruthy();
     // Launch 1 of x=1 is 20% off and launch 0 10%, and so on by 1/x.
@@ -1681,5 +1699,94 @@ describe('Overview group toggles', () => {
     mount(<RunList projectKey="mgpusim" />);
     await screen.findByRole('heading', {name: 'Error'});
     expect(screen.queryByText(/Error and ranking cover/)).toBeNull();
+  });
+});
+
+describe('project card statistics', () => {
+  const statsCalls = (calls) => calls.filter((path) => path.includes('/stats'));
+  const asOf = (iso) => `Statistics as of ${new Date(iso).toLocaleString()}`;
+  const pointProgress = {total: 24, completed: 12, running: 0, failed: 0, queued: 12};
+  const minutesAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
+
+  test('one small request per card, none again once caught up', async () => {
+    vi.useFakeTimers({shouldAdvanceTime: true});
+    const calls = stubApi({revision: 1, computedAt: new Date().toISOString(), pointProgress});
+    const {unmount} = mount(<RunList projectKey="mgpusim" />);
+    await screen.findByRole('heading', {name: 'Error'});
+    await advance(30);
+    expect(statsCalls(calls)).toEqual(['api/v1/runs/demo/stats']);
+    expect(calls.some((path) => path === 'api/v1/runs/demo' || path.includes('/summary'))).toBe(false);
+    unmount();
+  });
+
+  test('shows trailing statistics at once and polls a live run until they catch up', async () => {
+    vi.useFakeTimers({shouldAdvanceTime: true});
+    const first = minutesAgo(5);
+    const state = {revision: 2, summaryRevision: 1, computedAt: first, pointProgress};
+    const calls = stubApi(state);
+    const {unmount} = mount(<RunList projectKey="mgpusim" />);
+    expect(await screen.findByText(asOf(first))).toBeTruthy();
+    await advance(10);
+    expect(statsCalls(calls)).toEqual(['api/v1/runs/demo/stats', 'api/v1/runs/demo/stats?rid=7']);
+    expect(screen.getByText(asOf(first))).toBeTruthy();
+    const second = new Date().toISOString();
+    Object.assign(state, {summaryRevision: 2, computedAt: second});
+    await advance(10);
+    expect(await screen.findByText(asOf(second))).toBeTruthy();
+    await advance(30);
+    expect(statsCalls(calls)).toHaveLength(3);
+    unmount();
+  });
+
+  test('a pending card keeps its placeholder, then shows the statistics', async () => {
+    vi.useFakeTimers({shouldAdvanceTime: true});
+    const state = {revision: 1, computedAt: new Date().toISOString(), pointProgress, statsPending: true};
+    const calls = stubApi(state);
+    const {unmount} = mount(<RunList projectKey="mgpusim" />);
+    await waitFor(() => expect(statsCalls(calls)).toHaveLength(1));
+    await advance(1);
+    expect(screen.getByText('Loading statistics…')).toBeTruthy();
+    await advance(10);
+    expect(statsCalls(calls)).toHaveLength(2);
+    expect(screen.getByText('Loading statistics…')).toBeTruthy();
+    state.statsPending = false;
+    await advance(10);
+    expect(await screen.findByRole('heading', {name: 'Error'})).toBeTruthy();
+    expect(screen.queryByText('Loading statistics…')).toBeNull();
+    await advance(30);
+    expect(statsCalls(calls)).toHaveLength(3);
+    unmount();
+  });
+
+  test('stops polling a quiet or stopped run, and on unmount', async () => {
+    vi.useFakeTimers({shouldAdvanceTime: true});
+    for (const extra of [{updatedAt: minutesAgo(31)}, {state: 'failed'}]) {
+      const calls = stubApi({revision: 2, summaryRevision: 1, computedAt: minutesAgo(40), pointProgress, ...extra});
+      const {unmount} = mount(<RunList projectKey="mgpusim" />);
+      await screen.findByRole('heading', {name: 'Error'});
+      await advance(30);
+      expect(statsCalls(calls)).toHaveLength(1);
+      unmount();
+    }
+    const calls = stubApi({revision: 2, summaryRevision: 1, computedAt: minutesAgo(1), pointProgress});
+    const {unmount} = mount(<RunList projectKey="mgpusim" />);
+    await screen.findByRole('heading', {name: 'Error'});
+    unmount();
+    await advance(30);
+    expect(statsCalls(calls)).toHaveLength(1);
+  });
+
+  test('gives up on statistics pending for about three minutes', async () => {
+    vi.useFakeTimers({shouldAdvanceTime: true});
+    const calls = stubApi({revision: 1, computedAt: new Date().toISOString(), pointProgress, statsPending: true});
+    const {unmount} = mount(<RunList projectKey="mgpusim" />);
+    await waitFor(() => expect(statsCalls(calls)).toHaveLength(1));
+    await advance(STATS_PENDING_MS / 1000 + 10);
+    expect(await screen.findByText('Statistics unavailable: still being computed; reload later')).toBeTruthy();
+    const count = statsCalls(calls).length;
+    expect(count).toBeGreaterThan(15);
+    await advance(30);
+    expect(statsCalls(calls)).toHaveLength(count);
+    unmount();
   });
 });

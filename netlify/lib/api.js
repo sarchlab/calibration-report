@@ -907,7 +907,12 @@ async function storeScope(store, key, target, value, cached) {
 // it, and for a run the viewer no longer polls (failed, or running but
 // quiet for STALE_MS less POLL_MARGIN_MS), such a record is recomputed before
 // answering, since no later request would pick up the refreshed record.
-async function cachedScope({pool, store, key, rid, requested, interval, now, blobKey, compute, waitUntil = null}) {
+// With `pending` (the stats endpoint) and `waitUntil`, nothing is computed
+// before answering: where the record would be computed first (none yet, or
+// one the viewer would not poll past), the computation starts in the
+// background under the same lease and the result is null, which the caller
+// answers as pending; the viewer polls until the record is stored.
+async function cachedScope({pool, store, key, rid, requested, interval, now, blobKey, compute, waitUntil = null, pending = false}) {
   const lookup = (scope) => store.getWithMetadata(blobKey(scope), {type: 'json'});
   const final = (entry) =>
     entry?.metadata.state === 'completed' && entry.metadata.key === key;
@@ -957,14 +962,20 @@ async function cachedScope({pool, store, key, rid, requested, interval, now, blo
         return cached.data;
       }
     }
+    if (pending && waitUntil) {
+      waitUntil(refreshScope(store, key, blobKey(scope), cached, () =>
+        compute(resolved, new Date(now()).toISOString()), now));
+      return null;
+    }
     value = await compute(resolved, new Date(now()).toISOString());
   }
   return storeScope(store, key, blobKey(scope), value, cached);
 }
 
-// One background recomputation of the record `target`, which was `seen`:
-// only by the holder of its lease, and only if the record has not changed
-// since. Failures are logged; the response has already been sent.
+// One background recomputation of the record `target`, which was `seen`
+// (null: there was none): only by the holder of its lease, and only if the
+// record has not changed since. Failures are logged; the response has
+// already been sent.
 async function refreshScope(store, key, target, seen, compute, now) {
   let lease = null;
   try {
@@ -972,7 +983,7 @@ async function refreshScope(store, key, target, seen, compute, now) {
     if (!lease) return;
     // Another holder may have refreshed it between the read and the lease.
     const cached = await store.getWithMetadata(target, {type: 'json'});
-    if (cached?.etag !== seen.etag) return;
+    if (cached?.etag !== seen?.etag) return;
     const value = await compute();
     if (value) await storeScope(store, key, target, value, cached);
   } catch (error) {
@@ -990,8 +1001,15 @@ async function summaryResponse(pool, store, key, query, env, now, waitUntil) {
   const format = query.get('format');
   if (format !== null && format !== String(SUMMARY_FORMAT))
     throw new HttpError(400, 'Unsupported summary format; reload the page');
+  const body = await cachedScope(summaryCache({pool, store, key, rid, requested, env, now, waitUntil}));
+  return json(body, {immutable: body.state === 'completed'});
+}
+
+// The cachedScope arguments of the summary record of one requested scope,
+// shared by the summary and stats endpoints.
+function summaryCache({pool, store, key, rid, requested, env, now, waitUntil}) {
   const interval = Number(env.SUMMARY_MIN_INTERVAL ?? 60);
-  const body = await cachedScope({
+  return {
     pool,
     store,
     key,
@@ -1012,8 +1030,62 @@ async function summaryResponse(pool, store, key, query, env, now, waitUntil) {
         min_interval: interval,
         ...summary,
       })),
+  };
+}
+
+// The part of an overview summary a project page's run card shows
+// (runStats): the exact statistics, each unit's ranking statistics without
+// its sample, the groups covered and the point progress.
+export function projectStats(summary) {
+  return {
+    revision: summary.revision,
+    computed_at: summary.computed_at,
+    count: summary.count,
+    stats: summary.stats,
+    percentiles: summary.percentiles,
+    scatter: Object.fromEntries(
+      Object.entries(summary.scatter ?? {}).map(([unit, {stats}]) => [unit, {stats}]),
+    ),
+    groups: summary.groups,
+    point_progress: summary.point_progress,
+  };
+}
+
+// A run card's statistics (§5 Stats): the run's current state and group
+// keys from one query, and the projection of its overview summary record,
+// or `pending: true` while that record is computed in the background. The
+// rid is optional; a stale one answers 409 like the summary.
+async function statsResponse(pool, store, key, query, env, now, waitUntil) {
+  const given = query.get('rid');
+  if (given !== null && !/^\d+$/.test(given)) throw new HttpError(400, 'Invalid rid');
+  const [run] = await read(pool, (client) =>
+    rows(
+      client,
+      `SELECT r.id, r.state, r.revision, r.updated_at,
+              coalesce(array_agg(g.key ORDER BY g.id) FILTER (WHERE g.id IS NOT NULL), '{}')
+                AS group_keys
+       FROM cr.runs r LEFT JOIN cr.groups g ON g.run_id = r.id
+       WHERE r.key = $1 GROUP BY r.id`,
+      [key],
+    ),
+  );
+  if (!run) throw new HttpError(404, 'Unknown run');
+  const rid = String(run.id);
+  if (given !== null && given !== rid)
+    throw new HttpError(409, 'The run was replaced; reload its manifest');
+  const summary = await cachedScope({
+    ...summaryCache({pool, store, key, rid, requested: 'overview', env, now, waitUntil}),
+    pending: true,
   });
-  return json(body, {immutable: body.state === 'completed'});
+  const body = {
+    rid: Number(run.id),
+    key,
+    state: run.state,
+    revision: Number(run.revision),
+    updated_at: run.updated_at,
+    group_keys: run.group_keys,
+  };
+  return json(summary ? {...body, summary: projectStats(summary)} : {...body, pending: true});
 }
 
 // Every comparison of a scope for zoomed summary charts, paged (§5 Pairs).
@@ -1096,6 +1168,8 @@ export async function handleApi(
     if (resource === undefined) return await manifest(pool, key);
     if (resource === 'summary' && rest.length === 0)
       return await summaryResponse(pool, store, key, query, env, now, waitUntil);
+    if (resource === 'stats' && rest.length === 0)
+      return await statsResponse(pool, store, key, query, env, now, waitUntil);
     if (resource === 'pairs' && rest.length === 0)
       return await pairsResponse(pool, store, key, query, env, now);
     if (resource === 'plots' && rest.length === 0)
