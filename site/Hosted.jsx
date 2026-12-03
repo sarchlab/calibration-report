@@ -99,36 +99,133 @@ const runPath = (key) => '/' + encodeURIComponent(key);
 const isStale = (manifest) =>
   Date.now() - Date.parse(manifest.updated_at) > STALE_MS;
 
-// Each run's card statistics (runStats), by run key: its manifest gives the
-// run id, then its cached overview summary the numbers. A few at a time, so a
-// long project does not open every request at once.
+// Each run's card statistics (runStats), by run key, from one small /stats
+// request per run (§5 Stats), a few at a time so a long project does not
+// open every request at once. A run is requested again every POLL_MS while
+// its statistics are pending (computed in the background; the card keeps
+// its loading placeholder; a timer armed on the first pending answer gives
+// up after STATS_PENDING_MS, aborting a request in flight, and failed
+// requests other than 404 and 409 are retried until then), or while they
+// trail a live run's revision (the card shows them meanwhile). Polling
+// stops when they catch up or the run stops or goes quiet.
 const STATS_CONCURRENCY = 4;
+// A request that has not answered by then is aborted and counts as failed.
+export const STATS_REQUEST_MS = 30_000;
+export const STATS_PENDING_MS = 3 * 60_000;
+const trails = (body) =>
+  body.summary.revision < body.revision && body.state === 'running' && !isStale(body);
 function useRunStats(runs) {
   const [stats, setStats] = useState(() => new Map());
   useEffect(() => {
     if (!runs) return;
     const controller = new AbortController();
     const {signal} = controller;
-    const queue = [...runs];
+    const timers = new Set();
+    // One job per run: the rid of its first answer, which later requests
+    // name, its pending deadline timer, its request in flight, its last
+    // shown answer, and whether it is retired (no more requests).
+    const queue = runs.map((run) => ({key: run.key, rid: null, deadline: null, request: null, shown: null, retired: false}));
+    let active = 0;
     const set = (key, value) => {
       if (!signal.aborted) setStats((previous) => new Map(previous).set(key, value));
     };
-    const worker = async () => {
-      for (let run; (run = queue.shift()); ) {
-        try {
-          const {id, report} = await fetchJson(runPath(run.key), signal);
-          const summary = await fetchJson(
-            `${runPath(run.key)}/summary?rid=${id}&scope=overview&format=${SUMMARY_FORMAT}`,
-            signal,
-          );
-          set(run.key, runStats(summary, Object.keys(report.groups)));
-        } catch (e) {
-          if (e.name !== 'AbortError') set(run.key, {error: e.message || 'request failed'});
+    const later = (ms, fn) => {
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        fn();
+      }, ms);
+      timers.add(timer);
+      return timer;
+    };
+    const again = (job) => later(POLL_MS, () => {
+      if (job.retired) return;
+      queue.push(job);
+      pump();
+    });
+    const cancel = (timer) => {
+      clearTimeout(timer);
+      timers.delete(timer);
+    };
+    const settle = (job) => {
+      if (job.deadline === null) return;
+      cancel(job.deadline);
+      job.deadline = null;
+    };
+    const load = async (job) => {
+      const request = new AbortController();
+      const abort = () => request.abort();
+      signal.addEventListener('abort', abort);
+      job.request = request;
+      let timedOut = false;
+      const timeout = later(STATS_REQUEST_MS, () => {
+        timedOut = true;
+        request.abort();
+      });
+      try {
+        const body = await fetchJson(
+          `${runPath(job.key)}/stats${job.rid === null ? '' : '?rid=' + job.rid}`,
+          request.signal,
+        );
+        if (job.retired) return;
+        job.rid = body.rid;
+        if (body.pending) {
+          job.deadline ??= later(STATS_PENDING_MS, () => {
+            job.deadline = null;
+            job.retired = true;
+            job.request?.abort();
+            set(job.key, {error: 'still being computed; reload later'});
+          });
+          again(job);
+          return;
         }
+        settle(job);
+        job.shown = body;
+        set(job.key, runStats(body.summary, body.group_keys));
+        if (trails(body)) again(job);
+      } catch (caught) {
+        if (signal.aborted || job.retired) return;
+        const e = timedOut ? new Error('request timed out') : caught;
+        // A deleted or replaced run ends the job in any state.
+        if (e instanceof ReplacedRun || e.status === 404) {
+          settle(job);
+          job.retired = true;
+          set(job.key, {error: e instanceof ReplacedRun ? 'the run was replaced; reload' : e.message});
+          return;
+        }
+        // While pending, a timeout, network error or 5xx is retried on the
+        // same cadence, under the same deadline.
+        if (job.deadline !== null && !(e.status < 500)) {
+          again(job);
+          return;
+        }
+        settle(job);
+        // A failed poll keeps the statistics shown, and polls on while the
+        // run is live.
+        if (job.shown) {
+          if (trails(job.shown)) again(job);
+        } else set(job.key, {error: e.message || 'request failed'});
+      } finally {
+        cancel(timeout);
+        signal.removeEventListener('abort', abort);
+        job.request = null;
       }
     };
-    for (let i = 0; i < STATS_CONCURRENCY; i++) worker();
-    return () => controller.abort();
+    const pump = () => {
+      while (!signal.aborted && active < STATS_CONCURRENCY && queue.length) {
+        const job = queue.shift();
+        if (job.retired) continue;
+        active++;
+        load(job).finally(() => {
+          active--;
+          pump();
+        });
+      }
+    };
+    pump();
+    return () => {
+      controller.abort();
+      for (const timer of timers) clearTimeout(timer);
+    };
   }, [runs]);
   return stats;
 }

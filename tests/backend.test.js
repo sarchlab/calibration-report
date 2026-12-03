@@ -925,6 +925,197 @@ describe.skipIf(!dsn)('hosted backend', () => {
     });
   });
 
+  describe('project card stats', () => {
+    // A live run with half its points and no summary record yet.
+    const setup = async (runKey) => {
+      const report = syntheticReport(300);
+      const store = memoryStore();
+      const clock = {now: 0};
+      // `between` runs once after the stats endpoint's first query.
+      const reads = {count: 0, between: null};
+      const counted = {
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: async (text, values) => {
+              if (/array_agg\(s\.key/.test(text)) reads.count++;
+              const result = await client.query(text, values);
+              if (/array_agg\(g\.key/.test(text) && reads.between) {
+                const between = reads.between;
+                reads.between = null;
+                await between();
+              }
+              return result;
+            },
+            release: () => client.release(),
+          };
+        },
+      };
+      const background = [];
+      const api = async (path, options = {}) => {
+        const response = await handleApi(new Request('http://localhost/api/v1/runs' + path), {
+          pool: counted, store, env: {SUMMARY_MIN_INTERVAL: '60'}, now: () => clock.now,
+          waitUntil: (promise) => background.push(promise), ...options,
+        });
+        const text = await response.text();
+        return {status: response.status, body: JSON.parse(text), bytes: text.length};
+      };
+      importReport({...report, data: report.data.slice(0, 150)}, runKey, true);
+      const manifest = (await api('/' + runKey)).body;
+      clock.now = Date.parse(manifest.updated_at);
+      const settle = async () => {
+        while (background.length) await background.shift();
+      };
+      const overview = `/${runKey}/summary?rid=${manifest.id}&scope=overview`;
+      const record = () =>
+        [...store.entries.entries()].find(([k]) => k.startsWith(`v1/summary${SUMMARY_FORMAT}/${manifest.id}/`))?.[1];
+      return {report, store, clock, reads, api, background, settle, manifest, overview, record,
+        stats: `/${runKey}/stats`};
+    };
+
+    it('projects the overview summary to about a kilobyte with the run state and group keys', async () => {
+      const {api, manifest, overview, stats} = await setup('stats-shape');
+      const summary = (await api(overview, {waitUntil: null})).body;
+      const answer = await api(stats);
+      expect(answer.status).toBe(200);
+      expect(answer.bytes).toBeLessThan(2048);
+      expect(answer.body).toEqual({
+        rid: manifest.id,
+        key: 'stats-shape',
+        state: 'running',
+        revision: manifest.revision,
+        updated_at: manifest.updated_at,
+        group_keys: Object.keys(manifest.report.groups),
+        summary: {
+          revision: summary.revision,
+          computed_at: summary.computed_at,
+          count: summary.count,
+          stats: summary.stats,
+          percentiles: summary.percentiles,
+          scatter: Object.fromEntries(
+            Object.entries(summary.scatter).map(([unit, {stats: s}]) => [unit, {stats: s}]),
+          ),
+          groups: summary.groups,
+          point_progress: summary.point_progress,
+        },
+      });
+      expect(Object.keys(answer.body.summary.scatter).length).toBeGreaterThan(1);
+    });
+
+    it('pairs a record that a write overtakes after the first query with the newer revision', async () => {
+      const {report, reads, api, overview, stats} = await setup('stats-race');
+      const first = (await api(overview)).body;
+      reads.between = () => put('stats-race', report.data.slice(150, 160));
+      const answer = (await api(stats)).body;
+      // The record is within its interval, so it answers, behind the run.
+      expect(answer.summary.revision).toBe(first.revision);
+      expect(answer.revision).toBeGreaterThan(first.revision);
+    });
+
+    it('pairs a completed record published after the first query with the completed run', async () => {
+      const {report, reads, api, overview, stats} = await setup('stats-final-race');
+      await api(overview);
+      reads.between = async () => {
+        await put('stats-final-race', report.data.slice(150));
+        await call('finish_run', 'stats-final-race', 'completed', null);
+        expect((await api(overview, {waitUntil: null})).body.state).toBe('completed');
+      };
+      const answer = (await api(stats)).body;
+      expect(answer.state).toBe('completed');
+      expect(answer.revision).toBe(answer.summary.revision);
+    });
+
+    it('checks an optional rid like the summary', async () => {
+      const {api, manifest, stats} = await setup('stats-rid');
+      expect((await api(`${stats}?rid=${manifest.id}`)).status).toBe(200);
+      expect((await api(`${stats}?rid=${manifest.id + 1000}`)).status).toBe(409);
+      expect((await api(`${stats}?rid=x`)).status).toBe(400);
+      expect((await api('/stats-unknown/stats')).status).toBe(404);
+    });
+
+    it('answers a cold run pending at once and computes its record once in the background', async () => {
+      const {store, reads, api, background, settle, manifest, stats} = await setup('stats-cold');
+      let open;
+      const gate = new Promise((resolve) => (open = resolve));
+      const get = store.getWithMetadata.bind(store);
+      store.getWithMetadata = async (key) => {
+        if (key.includes('/lease/')) await gate;
+        return get(key);
+      };
+      const answers = await Promise.all([api(stats), api(stats), api(stats)]);
+      for (const {status, body} of answers) {
+        expect(status).toBe(200);
+        expect(body).toMatchObject({pending: true, state: 'running', revision: manifest.revision});
+        expect(body.summary).toBeUndefined();
+      }
+      expect(background).toHaveLength(3);
+      expect(reads.count).toBe(0);
+      open();
+      await settle();
+      expect(reads.count).toBe(1);
+      const ready = (await api(stats)).body;
+      expect(ready.pending).toBeUndefined();
+      expect(ready.summary.revision).toBe(manifest.revision);
+      expect(background).toHaveLength(0);
+    });
+
+    it('answers a live run\'s due record stale and refreshes it in the background', async () => {
+      const {report, clock, reads, api, background, settle, overview, stats} = await setup('stats-live');
+      const first = (await api(overview)).body;
+      await put('stats-live', report.data.slice(150));
+      clock.now += 61_000;
+      reads.count = 0;
+      const stale = (await api(stats)).body;
+      expect(stale.summary.revision).toBe(first.revision);
+      expect(stale.revision).toBeGreaterThan(first.revision);
+      expect(background).toHaveLength(1);
+      expect(reads.count).toBe(0);
+      await settle();
+      const fresh = (await api(stats)).body;
+      expect(fresh.summary.revision).toBe(fresh.revision);
+    });
+
+    it('computes a completed run\'s final record in the background, with or without an older one', async () => {
+      for (const older of [false, true]) {
+        const runKey = 'stats-final-' + older;
+        const {report, clock, api, settle, overview, record, stats} = await setup(runKey);
+        if (older) await api(overview);
+        await put(runKey, report.data.slice(150));
+        await call('finish_run', runKey, 'completed', null);
+        clock.now += 61_000;
+        expect((await api(stats)).body).toMatchObject({pending: true, state: 'completed'});
+        await settle();
+        const final = (await api(stats)).body;
+        expect(final.state).toBe('completed');
+        expect(final.summary.revision).toBe(final.revision);
+        expect(record().metadata.state).toBe('completed');
+      }
+    });
+
+    it('answers a failed or quiet run\'s due record pending, since its card stops polling', async () => {
+      for (const [runKey, quiet] of [['stats-failed', 0], ['stats-quiet', STALE_MS]]) {
+        const {report, clock, api, settle, overview, stats} = await setup(runKey);
+        await api(overview);
+        await put(runKey, report.data.slice(150));
+        if (!quiet) await call('finish_run', runKey, 'failed', null);
+        const {updated_at: updatedAt} = (await api('/' + runKey)).body;
+        clock.now = Date.parse(updatedAt) + 61_000 + quiet;
+        expect((await api(stats)).body.pending).toBe(true);
+        await settle();
+        const fresh = (await api(stats)).body;
+        expect(fresh.summary.revision).toBe(fresh.revision);
+      }
+    });
+
+    it('without waitUntil, computes before answering', async () => {
+      const {api, background, manifest, stats} = await setup('stats-sync');
+      const answer = (await api(stats, {waitUntil: null})).body;
+      expect(answer.pending).toBeUndefined();
+      expect(answer.summary.revision).toBe(manifest.revision);
+      expect(background).toHaveLength(0);
+    });
+  });
+
   describe('live pairs', () => {
     it('follows the summary interval and restarts continuations after a newer revision', async () => {
       const report = syntheticReport(300);
