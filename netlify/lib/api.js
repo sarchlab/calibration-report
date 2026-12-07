@@ -159,7 +159,7 @@ async function listRuns(pool, project) {
     if (project !== null && !item) throw new HttpError(404, 'Unknown project');
     const runs = await rows(
       client,
-      `SELECT key, title, state, progress, updated_at FROM cr.runs
+      `SELECT key, title, short_label, state, progress, updated_at FROM cr.runs
        WHERE ($1::text IS NULL OR project_key = $1)
        ORDER BY created_at DESC, id DESC`,
       [project],

@@ -205,6 +205,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
     await sql(pointsMigration);
     await open('mgpusim.pre-headline');
     await sql(headlineMigration);
+    await sql(readFileSync(new URL('../netlify/database/migrations/0005_run_short_label.sql', import.meta.url), 'utf8'));
   });
   afterAll(() => pool?.end());
 

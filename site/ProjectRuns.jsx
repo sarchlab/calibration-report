@@ -184,6 +184,7 @@ export function trendRuns(runs, stats) {
     .map((run) => ({
       key: run.key,
       title: run.title,
+      shortLabel: run.short_label,
       started: run.progress?.started_at ?? null,
       numbers: stats.get(run.key)?.numbers ?? NO_NUMBERS,
       points: stats.get(run.key)?.points ?? null,
@@ -231,7 +232,8 @@ export function RunTrend({runs}) {
   const {theme} = useChartTheme();
   const [hover, setHover] = useState(null);
   if (runs.length < 2) return null;
-  const labels = shortLabels(runs.map((run) => run.key));
+  const labels = shortLabels(runs.map((run) => run.key))
+    .map((fallback, i) => runs[i].shortLabel || fallback);
   const colors = theme.palette;
   const panels = [
     {
