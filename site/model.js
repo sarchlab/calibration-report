@@ -699,10 +699,12 @@ export const API_VERSION = 'v1';
 export const STALE_MS = 30 * 60_000;
 // Version of the summary response within API_VERSION, bumped when only the
 // summary changes (2: point_progress; 3: the CDF's log choice ignores exact
-// matches; 4: samples name a launch, plots their kernel; 5: `weighted`);
+// matches; 4: samples name a launch, plots their kernel; 5: `weighted`;
+// 6: benchmarks of `weighted` by decreasing error, scatter statistics
+// without the error average and maximum, which the S-curve shows);
 // part of the summary URL (`format=`) and of its cache key, so cached
 // old-format summaries are never served.
-export const SUMMARY_FORMAT = 5;
+export const SUMMARY_FORMAT = 6;
 // Version of the plots response within API_VERSION (2: pages charts, plots
 // carry `chart`; 3: launch-ordinal charts; 4: plots carry `kernel` and
 // error totals, rows are launch sums unless `raw=1`, charts may be
@@ -793,7 +795,8 @@ export function orderedMean(values) {
 // Only valid comparisons (comparisonPairs) count, so an x, series or
 // benchmark without one is left out. Returns, for each group of
 // `groupOrder` that has comparisons, {group, error, benchmarks}: each
-// benchmark {benchmark, error, count, series}, by error and then name, and
+// benchmark {benchmark, error, count, series}, by decreasing error and then
+// name, and
 // each series {error, pair}, by error, `pair` being its first comparison.
 // Every error is exact over all series, but a benchmark lists at most
 // seriesDots(columns) of its `count` series (a rank sample, seriesSample),
@@ -827,7 +830,7 @@ export function weightedAccuracy(pairs, seriesOf, groupOrder) {
         count: list.length,
         series: seriesSample(list.length, dots).map((i) => list[i]),
       };
-    }).sort((a, b) => a.error - b.error || (a.benchmark < b.benchmark ? -1 : 1));
+    }).sort((a, b) => b.error - a.error || (a.benchmark < b.benchmark ? -1 : 1));
     return {group, error: orderedMean(benchmarks.map((b) => b.error)), benchmarks};
   });
 }
@@ -1079,7 +1082,7 @@ export function buildSummary(input) {
         unitPairs.flatMap((pair) => [pair.actual, pair.prediction]),
       ),
       count: unitPairs.length,
-      stats: [...rankingStats(unitPairs), ...errorStats(unitPairs)],
+      stats: rankingStats(unitPairs),
     },
   ]);
   const benchmarkStats = overview

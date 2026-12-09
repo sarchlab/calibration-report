@@ -1,15 +1,15 @@
 // The weighted benchmark-error chart of an accuracy summary (README,
-// "Weighted accuracy"): one column per benchmark, ordered by its error, with
-// a large dot for the benchmark and a strip of small dots for its parameter
-// series, and a line at the group's weighted error. The Overview draws its
-// selected groups in one chart, a section per group.
+// "Weighted accuracy"): one column per benchmark, from the largest error to
+// the smallest, with a large dot for the benchmark and a strip of small dots
+// for its parameter series, and a line at the weighted error. The Overview
+// ranks its selected groups' benchmarks together, as one suite.
 import {Paper} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {niceStep, tickLabel} from './ProjectRuns.jsx';
 import {benchmarkAnchor, chartAnchor, SectionLink, summaryAnchor} from './ReportLinks.jsx';
 import {displayName, orderedMean, plotKey, preferErrorLog, promotedParam} from './model.js';
-import {PlotDetails} from './Charts.jsx';
+import {ChartModal, ExpandButton, PlotDetails, useEscapeClose} from './Charts.jsx';
 
 const H = 284,
   AXIS = 46,
@@ -131,22 +131,22 @@ function errorAxis(data) {
 const MAX_CHARS = 16;
 
 // The groups `data` as one suite: every benchmark (with its `group`) in one
-// list by error, ties by group order and then benchmark, and the suite's
+// list by decreasing error, ties by group order and then benchmark, and the suite's
 // weighted error, the mean of all its benchmarks' errors (exact, as each
 // benchmark's error counts all its series, drawn or not). One group's is
 // its own.
 export function weightedSuite(data) {
   const columns = data
     .flatMap(({group, benchmarks}, order) => benchmarks.map((column) => ({...column, group, order})))
-    .sort((a, b) => a.error - b.error || a.order - b.order || (a.benchmark < b.benchmark ? -1 : a.benchmark > b.benchmark ? 1 : 0));
+    .sort((a, b) => b.error - a.error || a.order - b.order || (a.benchmark < b.benchmark ? -1 : a.benchmark > b.benchmark ? 1 : 0));
   const error = data.length === 1 ? data[0].error : orderedMean(columns.map((column) => column.error));
   return {error, columns};
 }
 
 // Where everything of the groups `data` sits in a plot `width` wide (0
-// before it is measured): the axis, the suite's columns and their labels,
-// and the dots' centers.
-function layout(data, width) {
+// before it is measured) and `height` high: the axis, the suite's columns
+// and their labels, and the dots' centers.
+function layout(data, width, height) {
   const axis = errorAxis(data);
   const {error, columns} = weightedSuite(data);
   const labels = columns.map(({benchmark}) => {
@@ -160,7 +160,7 @@ function layout(data, width) {
   const left = Math.max(AXIS, slant - (widthFor(AXIS) - AXIS - RIGHT) / columns.length / 2 + 4);
   const W = widthFor(left);
   const band = (W - left - RIGHT) / columns.length;
-  const plotHeight = H - TOP - BOTTOM;
+  const plotHeight = height - TOP - BOTTOM;
   const y = (value) => TOP + plotHeight * (1 - axis.share(value));
   // Series dots sit beside their benchmark's dot, alternately left and
   // right, spread by the golden ratio so a strip sorted by error scatters
@@ -180,24 +180,21 @@ function layout(data, width) {
   return {axis, error, columns, labels, left, W, band, plotHeight, y, marks};
 }
 
-// The weighted chart of the groups `data` ([{group, error, benchmarks}],
-// see weightedCharts), drawn as one suite (weightedSuite); `count` is the
-// comparisons it covers. `groupName(key)` names a group, and `named` (an
-// Overview of several selected groups, even when only one of them has
-// comparisons) names each benchmark's group in its tooltip and label, as
-// groups may share benchmark names. `benchmarks` holds the declarations. The
-// hosted viewer passes `locateSeries(group, benchmark, series, signal)`,
-// which resolves to the key of the chart of the series' plot (only the
-// server knows it); without it a series links by its file-viewer chart key.
-export function WeightedChart({data, count, groupName, named = false, scope, benchmarks, theme, locateSeries = null}) {
-  const {ref, width} = useElementSize();
+// The plot of the weighted chart (WeightedChart): in the card, `H` high
+// and scrolling sideways when its columns need more than its width; with
+// `fill`, as large as the expanded overlay's plot area. `onNavigate` runs
+// when a click shows a benchmark or series.
+function WeightedPlot({data, groupName, named, benchmarks, theme, locateSeries, fill = false, onNavigate = null}) {
+  const {ref, width, height: room} = useElementSize();
+  // The overlay leaves room for a sideways scrollbar.
+  const height = fill ? Math.max(H, room - 16) : H;
   // The hovered mark, {data, i, j}: column i, and its series j or null for
   // the benchmark. It belongs to the data it was hovered in, so new data
   // (a live update may reorder or drop columns) shows none.
   const [hovered, setHover] = useState(null);
   const {axis, error, columns, labels, left, W, band, plotHeight, y, marks} = useMemo(
-    () => layout(data, width),
-    [data, width],
+    () => layout(data, width, height),
+    [data, width, height],
   );
   const live = hovered?.data === data ? hovered : null;
   const shown = live && columns[live.i];
@@ -212,6 +209,7 @@ export function WeightedChart({data, count, groupName, named = false, scope, ben
     pending.current?.abort();
     pending.current = null;
     if (!locateSeries) {
+      onNavigate?.();
       openChart(column.group, column.benchmark, seriesChartKey(series, meta(column)), series.unit);
       return;
     }
@@ -228,6 +226,7 @@ export function WeightedChart({data, count, groupName, named = false, scope, ben
       if (pending.current !== controller || controller.signal.aborted || window.location.hash !== hash) return;
       pending.current = null;
     }
+    onNavigate?.();
     openChart(column.group, column.benchmark, chartKey, series.unit);
   };
   const leave = () => setHover(null);
@@ -238,17 +237,181 @@ export function WeightedChart({data, count, groupName, named = false, scope, ben
   if (hover && hover.j !== null)
     for (const [j, other] of shown.series.entries())
       if (j !== hover.j && other.error === shown.series[hover.j].error) tied++;
-  const anchor = summaryAnchor(scope, 'weighted');
-  const sampled = columns.some((column) => column.series.length < column.count);
   const color = theme.palette[0];
   const prefix = (column) => (named ? groupName(column.group) + ' · ' : '');
   return (
-    <Paper component="figure" className="card report-anchor weighted-chart" id={anchor} withBorder radius="md" p="md">
-      <figcaption className="linked-heading">
-        Benchmark error (weighted)
-        <SectionLink id={anchor} title="Benchmark error (weighted)" />
-      </figcaption>
-      <ul className="weighted-legend">
+    <div className={'weighted-scroll' + (fill ? ' chart-overlay-plot' : '')} ref={ref}>
+      <div className="weighted-plot" style={{width: W}}>
+        <svg
+          width={W}
+          height={height}
+          viewBox={`0 0 ${W} ${height}`}
+          role="img"
+          aria-label={
+            'Benchmark error (weighted) ' + formatError(error) + ': ' +
+            columns.map((b) => prefix(b) + displayName(b.benchmark) + ' ' + formatError(b.error)).join(', ')
+          }
+          onMouseLeave={leave}
+        >
+          {axis.ticks.map((tick) => (
+            <g key={tick}>
+              <line x1={left} x2={W - RIGHT} y1={y(tick)} y2={y(tick)} stroke={theme.grid} />
+              <text x={left - 6} y={y(tick) + 3.5} textAnchor="end" className="weighted-tick" fill={theme.label}>
+                {axis.label(tick)}
+              </text>
+            </g>
+          ))}
+          {hover && (
+            <rect
+              x={marks[hover.i].cx - band / 2}
+              y={TOP}
+              width={band}
+              height={plotHeight}
+              className="weighted-hover"
+              pointerEvents="none"
+            />
+          )}
+          {columns.map((column, i) => (
+            <text
+              key={column.group + ' ' + column.benchmark}
+              transform={`translate(${marks[i].cx + 3.5},${height - BOTTOM + 8}) rotate(-50)`}
+              textAnchor="end"
+              className={'weighted-tick' + (hover?.i === i ? ' active' : '')}
+              fill={theme.label}
+            >
+              {labels[i]}
+            </text>
+          ))}
+          <line
+            x1={left}
+            x2={W - RIGHT}
+            y1={y(error)}
+            y2={y(error)}
+            stroke={theme.reference}
+            strokeWidth={1.5}
+            strokeDasharray="5 3"
+            pointerEvents="none"
+          />
+          {/* Series dots under benchmark dots: where they overlap, the
+              benchmark dot, painted last, takes the pointer. A
+              transparent stroke widens each dot's target. */}
+          {columns.map((column, i) => (
+            <g key={column.group + ' ' + column.benchmark}>
+              {column.series.map((series, j) => (
+                <circle
+                  key={j}
+                  className="weighted-series"
+                  cx={marks[i].series[j].cx}
+                  cy={marks[i].series[j].cy}
+                  r={SMALL}
+                  fill={color}
+                  fillOpacity={0.35}
+                  stroke="transparent"
+                  strokeWidth={3}
+                  onMouseEnter={enter(i, j)}
+                  onMouseLeave={leave}
+                  onClick={() => open(column, series)}
+                />
+              ))}
+            </g>
+          ))}
+          {columns.map((column, i) => (
+            <a
+              key={column.group + ' ' + column.benchmark}
+              href={'#' + benchmarkAnchor(column.group, column.benchmark)}
+              aria-label={
+                prefix(column) +
+                displayName(column.benchmark) + ': ' + formatError(column.error) + ' over ' +
+                column.count + ' series'
+              }
+              onClick={(event) => {
+                // Leaving the overlay unmounts the link before it would be
+                // followed, so the overlay follows it here.
+                if (!onNavigate) return;
+                event.preventDefault();
+                window.location.hash = '#' + benchmarkAnchor(column.group, column.benchmark);
+                onNavigate();
+              }}
+              onMouseEnter={enter(i, null)}
+              onMouseLeave={leave}
+              onFocus={enter(i, null)}
+              onBlur={leave}
+            >
+              <circle
+                cx={marks[i].cx}
+                cy={marks[i].cy}
+                r={hover?.i === i && hover.j === null ? BIG + 1 : BIG}
+                fill={color}
+                stroke="var(--surface)"
+                strokeWidth={2}
+              />
+            </a>
+          ))}
+          {hover && hover.j !== null && (
+            <circle
+              cx={hoverMark.cx}
+              cy={hoverMark.cy}
+              r={SMALL + 1.5}
+              fill={color}
+              stroke="var(--surface)"
+              strokeWidth={1.5}
+              pointerEvents="none"
+            />
+          )}
+        </svg>
+        {hover && (
+          <div
+            className={'run-trend-tooltip weighted-tooltip' + (hoverMark.cx > W / 2 ? ' left' : '')}
+            style={{left: hoverMark.cx}}
+            role="status"
+          >
+            <strong>
+              {prefix(shown) + displayName(shown.benchmark)}
+            </strong>
+            {hover.j === null ? (
+              <>
+                <span>Series<b>{shown.count.toLocaleString()}</b></span>
+                {shown.series.length < shown.count && (
+                  <span>
+                    Drawn<b>{shown.series.length.toLocaleString()} of {shown.count.toLocaleString()}</b>
+                  </span>
+                )}
+                <span>Error<b>{formatError(shown.error)}</b></span>
+              </>
+            ) : (
+              <>
+                <span>{seriesLabel(shown.series[hover.j].params, meta(shown))}</span>
+                <span>Error<b>{formatError(shown.series[hover.j].error)}</b></span>
+                {tied > 0 && <span>+{tied.toLocaleString()} more series with the same error</span>}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// The weighted chart of the groups `data` ([{group, error, benchmarks}],
+// see weightedCharts), drawn as one suite (weightedSuite); `count` is the
+// comparisons it covers. `groupName(key)` names a group, and `named` (an
+// Overview of several selected groups, even when only one of them has
+// comparisons) names each benchmark's group in its tooltip and label, as
+// groups may share benchmark names. `benchmarks` holds the declarations. The
+// hosted viewer passes `locateSeries(group, benchmark, series, signal)`,
+// which resolves to the key of the chart of the series' plot (only the
+// server knows it); without it a series links by its file-viewer chart key.
+// Like the other summary charts, it expands to a full-screen overlay.
+export function WeightedChart({data, count, groupName, named = false, scope, benchmarks, theme, locateSeries = null}) {
+  const [expanded, setExpanded] = useState(false);
+  const collapse = useCallback(() => setExpanded(false), []);
+  const {error, columns} = useMemo(() => weightedSuite(data), [data]);
+  const anchor = summaryAnchor(scope, 'weighted');
+  const title = 'Benchmark error (weighted)';
+  const sampled = columns.some((column) => column.series.length < column.count);
+  const color = theme.palette[0];
+  const legend = (
+    <ul className="weighted-legend">
         <li>
           <svg className="key" viewBox="0 0 12 12" aria-hidden="true">
             <circle cx={6} cy={6} r={BIG} fill={color} />
@@ -267,148 +430,25 @@ export function WeightedChart({data, count, groupName, named = false, scope, ben
           </svg>
           Weighted error
         </li>
-      </ul>
-      <div className="weighted-scroll" ref={ref}>
-        <div className="weighted-plot" style={{width: W}}>
-          <svg
-            width={W}
-            height={H}
-            viewBox={`0 0 ${W} ${H}`}
-            role="img"
-            aria-label={
-              'Benchmark error (weighted) ' + formatError(error) + ': ' +
-              columns.map((b) => prefix(b) + displayName(b.benchmark) + ' ' + formatError(b.error)).join(', ')
-            }
-            onMouseLeave={leave}
-          >
-            {axis.ticks.map((tick) => (
-              <g key={tick}>
-                <line x1={left} x2={W - RIGHT} y1={y(tick)} y2={y(tick)} stroke={theme.grid} />
-                <text x={left - 6} y={y(tick) + 3.5} textAnchor="end" className="weighted-tick" fill={theme.label}>
-                  {axis.label(tick)}
-                </text>
-              </g>
-            ))}
-            {hover && (
-              <rect
-                x={marks[hover.i].cx - band / 2}
-                y={TOP}
-                width={band}
-                height={plotHeight}
-                className="weighted-hover"
-                pointerEvents="none"
-              />
-            )}
-            {columns.map((column, i) => (
-              <text
-                key={column.group + ' ' + column.benchmark}
-                transform={`translate(${marks[i].cx + 3.5},${H - BOTTOM + 8}) rotate(-50)`}
-                textAnchor="end"
-                className={'weighted-tick' + (hover?.i === i ? ' active' : '')}
-                fill={theme.label}
-              >
-                {labels[i]}
-              </text>
-            ))}
-            <line
-              x1={left}
-              x2={W - RIGHT}
-              y1={y(error)}
-              y2={y(error)}
-              stroke={theme.reference}
-              strokeWidth={1.5}
-              strokeDasharray="5 3"
-              pointerEvents="none"
-            />
-            {/* Series dots under benchmark dots: where they overlap, the
-                benchmark dot, painted last, takes the pointer. A
-                transparent stroke widens each dot's target. */}
-            {columns.map((column, i) => (
-              <g key={column.group + ' ' + column.benchmark}>
-                {column.series.map((series, j) => (
-                  <circle
-                    key={j}
-                    className="weighted-series"
-                    cx={marks[i].series[j].cx}
-                    cy={marks[i].series[j].cy}
-                    r={SMALL}
-                    fill={color}
-                    fillOpacity={0.35}
-                    stroke="transparent"
-                    strokeWidth={3}
-                    onMouseEnter={enter(i, j)}
-                    onMouseLeave={leave}
-                    onClick={() => open(column, series)}
-                  />
-                ))}
-              </g>
-            ))}
-            {columns.map((column, i) => (
-              <a
-                key={column.group + ' ' + column.benchmark}
-                href={'#' + benchmarkAnchor(column.group, column.benchmark)}
-                aria-label={
-                  prefix(column) +
-                  displayName(column.benchmark) + ': ' + formatError(column.error) + ' over ' +
-                  column.count + ' series'
-                }
-                onMouseEnter={enter(i, null)}
-                onMouseLeave={leave}
-                onFocus={enter(i, null)}
-                onBlur={leave}
-              >
-                <circle
-                  cx={marks[i].cx}
-                  cy={marks[i].cy}
-                  r={hover?.i === i && hover.j === null ? BIG + 1 : BIG}
-                  fill={color}
-                  stroke="var(--surface)"
-                  strokeWidth={2}
-                />
-              </a>
-            ))}
-            {hover && hover.j !== null && (
-              <circle
-                cx={hoverMark.cx}
-                cy={hoverMark.cy}
-                r={SMALL + 1.5}
-                fill={color}
-                stroke="var(--surface)"
-                strokeWidth={1.5}
-                pointerEvents="none"
-              />
-            )}
-          </svg>
-          {hover && (
-            <div
-              className={'run-trend-tooltip weighted-tooltip' + (hoverMark.cx > W / 2 ? ' left' : '')}
-              style={{left: hoverMark.cx}}
-              role="status"
-            >
-              <strong>
-                {prefix(shown) + displayName(shown.benchmark)}
-              </strong>
-              {hover.j === null ? (
-                <>
-                  <span>Series<b>{shown.count.toLocaleString()}</b></span>
-                  {shown.series.length < shown.count && (
-                    <span>
-                      Drawn<b>{shown.series.length.toLocaleString()} of {shown.count.toLocaleString()}</b>
-                    </span>
-                  )}
-                  <span>Error<b>{formatError(shown.error)}</b></span>
-                </>
-              ) : (
-                <>
-                  <span>{seriesLabel(shown.series[hover.j].params, meta(shown))}</span>
-                  <span>Error<b>{formatError(shown.series[hover.j].error)}</b></span>
-                  {tied > 0 && <span>+{tied.toLocaleString()} more series with the same error</span>}
-                </>
-              )}
-            </div>
-          )}
-        </div>
+    </ul>
+  );
+  const plot = {data, groupName, named, benchmarks, theme, locateSeries};
+  return (
+    <Paper component="figure" className="card report-anchor weighted-chart" id={anchor} withBorder radius="md" p="md">
+      <figcaption className="linked-heading">
+        {title}
+        <SectionLink id={anchor} title={title} />
+      </figcaption>
+      <div className="scale-controls" role="group" aria-label="Chart controls">
+        <ExpandButton title={title} onClick={() => setExpanded(true)} />
       </div>
+      {legend}
+      <WeightedPlot {...plot} />
+      <ChartModal opened={expanded} onClose={collapse} title={title}>
+        <WeightedOverlay legend={legend} onClose={collapse}>
+          <WeightedPlot {...plot} fill onNavigate={collapse} />
+        </WeightedOverlay>
+      </ChartModal>
       <PlotDetails entries={[['Weighted error', formatError(error)]]} count={count}>
         <p className="summary-note">
           Each benchmark counts equally{named ? ', across the selected groups' : ''}, each parameter
@@ -420,5 +460,16 @@ export function WeightedChart({data, count, groupName, named = false, scope, ben
         </p>
       </PlotDetails>
     </Paper>
+  );
+}
+
+// The expanded weighted chart: its legend and plot; Escape closes it.
+function WeightedOverlay({legend, onClose, children}) {
+  useEscapeClose(onClose);
+  return (
+    <>
+      {legend}
+      {children}
+    </>
   );
 }

@@ -626,10 +626,8 @@ describe.skipIf(!dsn)('hosted backend', () => {
         expect(body.stats).toEqual(errorStats(pairs));
         expect(body.percentiles).toEqual(errorPercentiles(pairs));
         for (const [unit, unitPairs] of Map.groupBy(pairs, (p) => p.unit))
-          expect(body.scatter[unit].stats).toEqual([
-            ...rankingStats(unitPairs),
-            ...errorStats(unitPairs),
-          ]);
+          // The average and maximum error are the S-curve's alone.
+          expect(body.scatter[unit].stats).toEqual(rankingStats(unitPairs));
         expect(body.relabeled).toBe(overview);
         expect(body.scurve.sample.length).toBeLessThanOrEqual(1500);
         expect(body.scurve.sample.length).toBeLessThan(pairs.length);

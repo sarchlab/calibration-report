@@ -51,8 +51,8 @@ test('nests launches in x, x in series, series in benchmarks and benchmarks in t
   expect(a.error).toBe(20);
   expect(b.error).toBe(100);
   expect(group.error).toBe(60);
-  // Benchmarks by error.
-  expect(group.benchmarks.map((x) => x.benchmark)).toEqual(['a', 'b']);
+  // Benchmarks by decreasing error.
+  expect(group.benchmarks.map((x) => x.benchmark)).toEqual(['b', 'a']);
 });
 
 test('removes the launch-count bias across x', () => {

@@ -119,6 +119,57 @@ function ExpandIcon() {
     </svg>
   );
 }
+// The button that expands the chart `title` (ChartFrame, WeightedChart).
+export function ExpandButton({title, onClick}) {
+  return (
+    <ActionIcon
+      size={22}
+      variant="default"
+      aria-label={'Expand ' + title}
+      title="Expand chart"
+      onClick={onClick}
+    >
+      <ExpandIcon />
+    </ActionIcon>
+  );
+}
+// The full-screen overlay of an expanded chart `title`. Its content handles
+// Escape (so that pinned point details close first); the page scroll lock
+// is CSS, so the pinned point panel (z-index 10, outside the modal) still
+// scrolls.
+export function ChartModal({opened, onClose, title, children}) {
+  return (
+    <Modal
+      opened={opened}
+      onClose={onClose}
+      title={title}
+      fullScreen
+      zIndex={9}
+      lockScroll={false}
+      closeOnEscape={false}
+      transitionProps={{transition: 'fade'}}
+      className="chart-overlay"
+      classNames={{content: 'chart-overlay-content', body: 'chart-overlay-body'}}
+      closeButtonProps={{'aria-label': 'Close expanded chart'}}
+    >
+      {children}
+    </Modal>
+  );
+}
+// Calls `onClose` on Escape, unless point details are pinned (PointProvider
+// dismisses those first).
+export function useEscapeClose(onClose) {
+  const {selection} = usePoints();
+  const pinned = useRef(selection);
+  pinned.current = selection;
+  useEffect(() => {
+    const keydown = (event) => {
+      if (event.key === 'Escape' && !event.isComposing && !pinned.current) onClose();
+    };
+    window.addEventListener('keydown', keydown, true);
+    return () => window.removeEventListener('keydown', keydown, true);
+  }, [onClose]);
+}
 // A chart with its `controls`, plus an expand button that opens the same
 // spec in a full-screen overlay, where it can be zoomed and panned. The
 // overlay repeats the controls and shows `legend` below the chart. A hosted
@@ -145,33 +196,11 @@ function ChartFrame({
       <div className="scale-controls" role="group" aria-label="Chart controls">
         {controls}
         {anchor && <SectionLink id={anchor} title={title} />}
-        <ActionIcon
-          size={22}
-          variant="default"
-          aria-label={'Expand ' + title}
-          title="Expand chart"
-          onClick={() => setExpanded(true)}
-        >
-          <ExpandIcon />
-        </ActionIcon>
+        <ExpandButton title={title} onClick={() => setExpanded(true)} />
       </div>
       <PlotCanvas spec={spec} theme={theme} summary={summary} linked={summary}
         anchor={anchor ?? holder} />
-      {/* Escape is handled by ChartOverlay; the page scroll lock is CSS, so
-          the pinned point panel (z-index 10, outside the modal) still scrolls. */}
-      <Modal
-        opened={expanded}
-        onClose={collapse}
-        title={title}
-        fullScreen
-        zIndex={9}
-        lockScroll={false}
-        closeOnEscape={false}
-        transitionProps={{transition: 'fade'}}
-        className="chart-overlay"
-        classNames={{content: 'chart-overlay-content', body: 'chart-overlay-body'}}
-        closeButtonProps={{'aria-label': 'Close expanded chart'}}
-      >
+      <ChartModal opened={expanded} onClose={collapse} title={title}>
         <ChartOverlay
           spec={spec}
           theme={theme}
@@ -182,7 +211,7 @@ function ChartFrame({
           linked={summary}
           anchor={summary ? anchor ?? holder : null}
         />
-      </Modal>
+      </ChartModal>
     </>
   );
 }
@@ -234,7 +263,7 @@ const STALE_PAIRS_RETRIES = [2000, 4000, 8000];
 // at the reset view, the overlay draws `spec` (the sample).
 // `linked` and `anchor`: those of the summary chart it expands, if any.
 function ChartOverlay({spec, theme, controls, legend, fullData, onClose, linked, anchor}) {
-  const {selection, close} = usePoints();
+  const {close} = usePoints();
   // A zoom belongs to the axis scales it was made on: changing a scale
   // discards it. Changing the view dismisses point details, as scales do.
   const scales = scaleKey(spec);
@@ -305,17 +334,8 @@ function ChartOverlay({spec, theme, controls, legend, fullData, onClose, linked,
     [view, usable, fullData, spec],
   );
   const detailsTarget = useRef(null);
-  // Escape dismisses pinned point details first (PointProvider handles
-  // that), then the overlay.
-  const pinned = useRef(selection);
-  pinned.current = selection;
-  useEffect(() => {
-    const keydown = (event) => {
-      if (event.key === 'Escape' && !event.isComposing && !pinned.current) onClose();
-    };
-    window.addEventListener('keydown', keydown, true);
-    return () => window.removeEventListener('keydown', keydown, true);
-  }, [onClose]);
+  // Escape dismisses pinned point details first, then the overlay.
+  useEscapeClose(onClose);
   const {ref, width, height} = useElementSize();
   const size = useMemo(
     () =>
@@ -1136,7 +1156,7 @@ function Scatter({
   );
   const fullData = useFullData(loadPairs, revision, spec, scatterShown);
   const stats = useMemo(
-    () => exact?.stats ?? [...rankingStats(pairs), ...errorStats(pairs)],
+    () => exact?.stats ?? rankingStats(pairs),
     [pairs, exact],
   );
   const count = exact?.count ?? pairs.length;
@@ -1437,7 +1457,6 @@ export function Summary({
           <PlotDetails entries={percentiles} count={count}>
             <p>|simulated − measured| / min(simulated, measured)</p>
           </PlotDetails>
-          <Stats entries={stats} count={count} />
         </Paper>
         <Paper
           component="figure"

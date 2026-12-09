@@ -60,21 +60,22 @@ test('the Overview draws one weighted chart ranking the selected groups as one s
   const lines = [...svg.querySelectorAll('line[stroke-dasharray="5 3"]')];
   expect(lines).toHaveLength(1);
   const links = within(chart).getAllByRole('link', {name: /over \d+ series$/});
+  // From the largest error to the smallest.
   expect(links.map((link) => link.getAttribute('aria-label'))).toEqual([
-    'Device B · narrow: 5% over 1 series',
-    'Device A · narrow: 20% over 1 series',
-    'Device B · wide: 30% over 1 series',
     'Device A · wide: 50% over 2 series',
+    'Device B · wide: 30% over 1 series',
+    'Device A · narrow: 20% over 1 series',
+    'Device B · narrow: 5% over 1 series',
   ]);
-  // The line sits at the mean, between the 20% and 30% dots.
+  // The line sits at the mean, between the 30% and 20% dots.
   const height = (link) => Number(link.querySelector('circle').getAttribute('cy'));
   const line = Number(lines[0].getAttribute('y1'));
-  expect(line).toBeLessThan(height(links[1]));
-  expect(line).toBeGreaterThan(height(links[2]));
+  expect(line).toBeGreaterThan(height(links[1]));
+  expect(line).toBeLessThan(height(links[2]));
   // Each column links in its own group; its tooltip names the group.
-  expect(links[2].getAttribute('href')).toBe('#' + benchmarkAnchor('b', 'wide'));
-  expect(links[3].getAttribute('href')).toBe('#' + benchmarkAnchor('a', 'wide'));
-  fireEvent.mouseEnter(links[2]);
+  expect(links[0].getAttribute('href')).toBe('#' + benchmarkAnchor('a', 'wide'));
+  expect(links[1].getAttribute('href')).toBe('#' + benchmarkAnchor('b', 'wide'));
+  fireEvent.mouseEnter(links[1]);
   expect(within(chart).getByRole('status').textContent).toBe('Device B · wideSeries1Error30%');
   // One group selected: its own error, no group names, the same title.
   fireEvent.click(within(screen.getByRole('group', {name: 'Groups in the summary'})).getByRole('button', {name: 'Device B'}));
@@ -82,7 +83,7 @@ test('the Overview draws one weighted chart ranking the selected groups as one s
   const one = figure('Benchmark error (weighted)');
   expect(weightedStats(one)).toEqual([['Weighted error', '35%']]);
   expect(within(one).getAllByRole('link', {name: /over \d+ series$/})[0].getAttribute('aria-label')).toBe(
-    'narrow: 20% over 1 series',
+    'wide: 50% over 2 series',
   );
   // A group tab has its own.
   fireEvent.click(screen.getByRole('tab', {name: 'Device B'}));
@@ -96,20 +97,53 @@ test('an Overview of several groups names its one group with comparisons', () =>
   const chart = figure('Benchmark error (weighted)');
   expect(weightedStats(chart)).toEqual([['Weighted error', '35%']]);
   const links = within(chart).getAllByRole('link', {name: /over \d+ series$/});
-  expect(links[0].getAttribute('aria-label')).toBe('Device A · narrow: 20% over 1 series');
-  fireEvent.mouseEnter(links[0]);
+  expect(links[1].getAttribute('aria-label')).toBe('Device A · narrow: 20% over 1 series');
+  fireEvent.mouseEnter(links[1]);
   expect(within(chart).getByRole('status').textContent).toBe('Device A · narrowSeries1Error20%');
 });
 
-test('a suite ranks equal errors by group order, then benchmark', () => {
+test('the average and maximum error are in the S-curve card only', () => {
+  mount();
+  const card = (name) => screen.getByText(name, {selector: 'figcaption'}).closest('figure');
+  expect(within(card('S-curve')).getByText('Average error')).toBeTruthy();
+  expect(within(card('S-curve')).getByText('Max error')).toBeTruthy();
+  for (const name of ['Absolute error distribution (CDF)', 'Measured vs. simulated'])
+    expect(within(card(name)).queryByText(/^(Average|Max) error$/)).toBeNull();
+  expect(within(card('Measured vs. simulated')).getByText('Kendall’s τ-b')).toBeTruthy();
+});
+
+test('the weighted chart expands to a full-screen overlay like the other summary charts', () => {
+  // Mantine's test environment renders modals without transitions.
+  render(<MantineProvider env="test"><Report snapshot={snapshot} /></MantineProvider>);
+  fireEvent.click(screen.getByRole('button', {name: 'Expand Benchmark error (weighted)'}));
+  const dialog = () => screen.getByRole('dialog');
+  expect(within(dialog()).getByText('Benchmark error (weighted)')).toBeTruthy();
+  expect(within(dialog()).getByText('Parameter series')).toBeTruthy();
+  const plot = within(dialog()).getByRole('img');
+  expect(plot.closest('.chart-overlay-plot')).toBeTruthy();
+  fireEvent.keyDown(document.activeElement ?? document.body, {key: 'Escape'});
+  expect(screen.queryByRole('dialog')).toBeNull();
+  // Following a benchmark from the overlay leaves it.
+  fireEvent.click(screen.getByRole('button', {name: 'Expand Benchmark error (weighted)'}));
+  const link = within(dialog()).getAllByRole('link', {name: /over \d+ series$/})[0];
+  fireEvent.click(link);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(window.location.hash).toBe(link.getAttribute('href'));
+  fireEvent.click(screen.getByRole('button', {name: 'Expand Benchmark error (weighted)'}));
+  fireEvent.click(within(dialog()).getByRole('button', {name: 'Close expanded chart'}));
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+test('a suite ranks by decreasing error, equal errors by group order, then benchmark', () => {
   const group = (key, names) => ({
     group: key,
     error: 10,
     benchmarks: names.map((benchmark) => ({benchmark, error: 10, count: 1, series: []})),
   });
-  const {error, columns} = weightedSuite([group('z', ['b', 'a']), group('y', ['a'])]);
-  expect(columns.map((column) => column.group + ' ' + column.benchmark)).toEqual(['z a', 'z b', 'y a']);
-  expect(error).toBe(10);
+  const top = {group: 'x', error: 50, benchmarks: [{benchmark: 'c', error: 50, count: 1, series: []}]};
+  const {error, columns} = weightedSuite([group('z', ['b', 'a']), group('y', ['a']), top]);
+  expect(columns.map((column) => column.group + ' ' + column.benchmark)).toEqual(['x c', 'z a', 'z b', 'y a']);
+  expect(error).toBe(20);
 });
 
 test('hovering shows a benchmark or a series, and clicking jumps to it', () => {
@@ -117,19 +151,19 @@ test('hovering shows a benchmark or a series, and clicking jumps to it', () => {
   fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
   const chart = figure('Benchmark error (weighted)');
   const svg = within(chart).getByRole('img');
-  // Columns by benchmark error: narrow (20%), then wide (50%).
+  // Columns by decreasing benchmark error: wide (50%), then narrow (20%).
   const links = within(chart).getAllByRole('link', {name: /over \d series/});
   expect(links.map((link) => link.getAttribute('aria-label'))).toEqual([
-    'narrow: 20% over 1 series',
     'wide: 50% over 2 series',
+    'narrow: 20% over 1 series',
   ]);
-  expect(links[1].getAttribute('href')).toBe('#' + benchmarkAnchor('a', 'wide'));
-  fireEvent.mouseEnter(links[1]);
+  expect(links[0].getAttribute('href')).toBe('#' + benchmarkAnchor('a', 'wide'));
+  fireEvent.mouseEnter(links[0]);
   expect(within(chart).getByRole('status').textContent).toBe('wideSeries2Error50%');
   // The p=2 series sits far above its benchmark's dot.
   const small = [...svg.querySelectorAll('.weighted-series')]
     .reduce((top, circle) => (Number(circle.getAttribute('cy')) < Number(top.getAttribute('cy')) ? circle : top));
-  fireEvent.mouseLeave(links[1]);
+  fireEvent.mouseLeave(links[0]);
   fireEvent.mouseEnter(small);
   expect(within(chart).getByRole('status').textContent).toBe('widep=2 BError90%');
   fireEvent.click(small);
@@ -161,7 +195,7 @@ test('a live update drops a hover whose mark moved or went away', () => {
   // Reordered: the hovered series' index now names another mark.
   view.rerender(chart({...first, benchmarks: [column('y', [5]), column('x', [10, 30])]}));
   expect(screen.queryByRole('status')).toBeNull();
-  fireEvent.mouseEnter(dots()[1]);
+  fireEvent.mouseEnter(dots()[0]);
   expect(screen.getByRole('status').textContent).toContain('x');
   // The hovered column is gone.
   view.rerender(chart({...first, benchmarks: [column('y', [5])]}));
@@ -188,7 +222,7 @@ test('a lone series in the narrowest column can be pointed at beside its benchma
   const benchmarkDot = Number(big.getAttribute('r')) + Number(big.getAttribute('stroke-width')) / 2;
   expect(gap + target).toBeGreaterThan(benchmarkDot + 2);
   fireEvent.mouseEnter(small);
-  expect(screen.getByRole('status').textContent).toBe('b0p=0Error10%');
+  expect(screen.getByRole('status').textContent).toBe('b39p=0Error49%');
 });
 
 test('a sampled column says how many of its series it draws', () => {

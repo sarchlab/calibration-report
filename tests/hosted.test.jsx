@@ -699,6 +699,12 @@ test('a hosted run shows the server summary and server-paged series', async () =
   // The weighted chart, decoded from the server summary.
   const weighted = screen.getByText('Benchmark error (weighted)', {selector: 'figcaption'}).closest('figure');
   expect(within(weighted).getAllByRole('link', {name: /^gemm: .+% over \d+ series$/})).toHaveLength(1);
+  // The average and maximum error are in the S-curve card only.
+  const summaryCard = (name) => screen.getByText(name, {selector: 'figcaption'}).closest('figure');
+  expect(within(summaryCard('S-curve')).getByText('Average error')).toBeTruthy();
+  for (const name of ['Absolute error distribution (CDF)', 'Measured vs. simulated'])
+    expect(within(summaryCard(name)).queryByText(/^(Average|Max) error$/)).toBeNull();
+  expect(within(summaryCard('Measured vs. simulated')).getByText('Kendall’s τ-b')).toBeTruthy();
   const card = await screen.findByRole('article');
   expect(within(card).getByText('Benchmark-wide error')).toBeTruthy();
   expect(card.querySelectorAll('.series')).toHaveLength(2);
