@@ -1,7 +1,6 @@
 import {
   comparisonPairs,
   displayUnit,
-  launchBands,
   preferErrorLog,
   preferLogScale,
   pointDescription,
@@ -497,10 +496,10 @@ export function drawChart(
     ctx.restore();
   }
 
-  // `xOf` gives a row's X (its x unless a launch-ordinal chart says
-  // otherwise; rows are sorted by it); `lineOf`, when given, splits each
-  // curve into one line per value, connecting only rows that share it.
-  function drawCurve(rows, curves, xLabel, unit, bounds, scales, xOf, lineOf) {
+  // Rows are sorted by x. With `categories` (a promoted chart's categorical
+  // axis), each x is the index of its category, which labels the ticks.
+  // `yTitle` replaces the unit as the Y axis title.
+  function drawCurve(rows, curves, xLabel, unit, bounds, scales, categories, yTitle) {
     const hitPoints = [];
     const width = Math.max(320, size?.width ?? 320);
     const height = bounds ? Math.max(159, size?.height ?? 159) : 35;
@@ -523,11 +522,19 @@ export function drawChart(
     const {left, right, top, bottom} = frame;
     ctx.font = '10px system-ui';
     ctx.fillStyle = chartTheme.label;
-    const xAxis = numericAxis(
-      view?.x ?? [xOf(rows[0]), xOf(rows.at(-1))],
-      [left, right],
-      {log: scales.x, count: tickCount(right - left, 42, 6)},
-    );
+    // A categorical axis keeps half a step of room at each end.
+    const xDomain = categories
+      ? [-0.5, Math.max(categories.length - 0.5, 0.5)]
+      : [rows[0].x, rows.at(-1).x];
+    const xAxis = numericAxis(view?.x ?? xDomain, [left, right], {
+      log: scales.x,
+      count: tickCount(right - left, 42, 6),
+      ...(categories && {
+        values: (min, max) =>
+          categories.map((_, i) => i).filter((i) => i >= min && i <= max),
+        format: (i) => categories[i],
+      }),
+    });
     let yAxis = {ticks: []};
     let yLabel = '';
     if (bounds) {
@@ -543,7 +550,7 @@ export function drawChart(
         unit,
         count: tickCount(bottom - top, 23, 5),
       });
-      yLabel = [displayUnit(unit), scales.y ? 'log' : '']
+      yLabel = [yTitle ?? displayUnit(unit), scales.y ? 'log' : '']
         .filter(Boolean)
         .join(' · ');
     }
@@ -555,66 +562,26 @@ export function drawChart(
       frame,
       bottom + (bounds ? 29 : 25),
     );
-    const x = (index) => xAxis.position(xOf(rows[index]));
+    const x = (index) => xAxis.position(rows[index].x);
     const y = yAxis.position;
     clipTo(ctx, frame);
-
-    // Launch-group percentile bands behind every curve, outermost first in
-    // the curve's color, so nested levels darken toward the median. A level
-    // missing at an X breaks it; an isolated X is a narrow bar.
-    if (bounds)
-      for (const curve of curves) {
-        ctx.save();
-        ctx.fillStyle = curve.color;
-        ctx.globalAlpha = 0.14;
-        launchBands.forEach((_, level) => {
-          let run = [];
-          const flush = () => {
-            if (run.length === 1) {
-              const [px, low, high] = run[0];
-              ctx.fillRect(px - 2, high, 4, low - high);
-            } else if (run.length > 1) {
-              ctx.beginPath();
-              run.forEach(([px, , high], j) =>
-                j ? ctx.lineTo(px, high) : ctx.moveTo(px, high),
-              );
-              for (let j = run.length - 1; j >= 0; j--)
-                ctx.lineTo(run[j][0], run[j][1]);
-              ctx.closePath();
-              ctx.fill();
-            }
-            run = [];
-          };
-          rows.forEach((row, i) => {
-            const band = row.launches?.curves[curve.id]?.bands[level];
-            if (band) run.push([x(i), y(band[0]), y(band[1])]);
-            else flush();
-          });
-          flush();
-        });
-        ctx.restore();
-      }
 
     for (const curve of curves) {
       ctx.strokeStyle = ctx.fillStyle = curve.color;
       ctx.lineWidth = 1.65;
+      // Categories are unordered: their points are not connected.
       ctx.beginPath();
-      const lines = lineOf
-        ? Map.groupBy(rows.keys(), (i) => lineOf(rows[i])).values()
-        : [rows.keys()];
-      for (const line of lines) {
-        let drawing = false;
-        for (const i of line) {
-          const value = rows[i].values[curve.id];
-          if (!Number.isFinite(value)) {
-            drawing = false;
-            continue;
-          }
-          if (drawing) ctx.lineTo(x(i), y(value));
-          else ctx.moveTo(x(i), y(value));
-          drawing = true;
+      let drawing = false;
+      rows.forEach((row, i) => {
+        const value = row.values[curve.id];
+        if (!Number.isFinite(value)) {
+          drawing = false;
+          return;
         }
-      }
+        if (drawing && !categories) ctx.lineTo(x(i), y(value));
+        else ctx.moveTo(x(i), y(value));
+        drawing = true;
+      });
       ctx.stroke();
       rows.forEach((row, i) => {
         const value = row.values[curve.id];
@@ -622,20 +589,14 @@ export function drawChart(
         ctx.beginPath();
         ctx.arc(x(i), y(value), 2.6, 0, 2 * Math.PI);
         ctx.fill();
-        // A launch-group median is compared only when both medians come
-        // from the same paired dispatches.
-        const paired = row.launches?.comparisons
-          .filter((comparison) => comparison.count > 0)
-          .map((comparison) => comparison.id);
         if (!inside(frame, x(i), y(value))) return;
+        // A sum or slope compares the summed or fitted values.
         hitPoints.push({
           x: x(i),
           y: y(value),
           description: pointDescription(
             row,
-            comparisonPairs([row], benchmarks).filter(
-              (pair) => pair.unit === unit && (!paired || paired.includes(pair.id)),
-            ),
+            comparisonPairs([row], benchmarks).filter((pair) => pair.unit === unit),
             {},
             curve.id,
           ),
@@ -1089,8 +1050,8 @@ export function drawChart(
       spec.unit,
       spec.bounds,
       spec.scales,
-      spec.xOf ?? ((row) => row.x),
-      spec.lineOf,
+      spec.categories ?? null,
+      spec.yLabel,
     );
   if (spec.kind === 'ranked')
     return rankedErrors(spec.pairs, spec.colors, spec.total, spec.bands, spec.factor, spec.shown, spec.clip);

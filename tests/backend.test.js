@@ -11,15 +11,19 @@ import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest';
 import {handleApi, LEASE_MS, POLL_MARGIN_MS} from '../netlify/lib/api.js';
 import {runCsv} from '../site/csv.js';
 import {
-  fdtdReport,
   gaussianPoints,
-  launchOrdinalReport,
+  hwOf,
+  launchReport,
+  nwBenchmark,
   nwPoints,
+  simOf,
   sradPoints,
 } from './launch-fixture.js';
 import {
-  chartParams,
   comparisonPairs,
+  groupCharts,
+  promotedRows,
+  summedRows,
   errorPercentiles,
   errorStats,
   decodeSamples,
@@ -49,6 +53,10 @@ const pointsMigration = readFileSync(
 );
 const headlineMigration = readFileSync(
   new URL('../netlify/database/migrations/0004_headline_groups.sql', import.meta.url),
+  'utf8',
+);
+const launchMigration = readFileSync(
+  new URL('../netlify/database/migrations/0006_launches.sql', import.meta.url),
   'utf8',
 );
 const example = JSON.parse(
@@ -206,6 +214,11 @@ describe.skipIf(!dsn)('hosted backend', () => {
     await open('mgpusim.pre-headline');
     await sql(headlineMigration);
     await sql(readFileSync(new URL('../netlify/database/migrations/0005_run_short_label.sql', import.meta.url), 'utf8'));
+    // A run written before launches were a point property keeps `launch` as
+    // a parameter.
+    await open('mgpusim.pre-launch');
+    await put('mgpusim.pre-launch', example.data.slice(0, 3));
+    await sql(launchMigration);
   });
   afterAll(() => pool?.end());
 
@@ -237,7 +250,8 @@ describe.skipIf(!dsn)('hosted backend', () => {
     it('stores a valid report and derives plot visibility', async () => {
       await open('valid');
       await put('valid', example.data);
-      const plots = (await sql('SELECT params, visible FROM cr.plots')).rows;
+      const plots = (await sql(`SELECT params, visible FROM cr.plots
+        WHERE run_id = (SELECT id FROM cr.runs WHERE key = 'valid')`)).rows;
       expect(plots).toEqual([{params: {tmax: 10}, visible: true}]);
       const run = await runOf('valid');
       expect(run.state).toBe('running');
@@ -496,7 +510,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
         rid: manifest.id,
         group: first.group,
         benchmark: first.benchmark,
-        format: 3,
+        format: 4,
         limit: 1,
       });
       const {body: oldPage} = await api('/synthetic/plots?' + query);
@@ -514,7 +528,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
 
     it('locates the chart of a point by its plot id and x', async () => {
       const group = report.data[0].group;
-      const path = `/synthetic/plots?format=3&rid=${manifest.id}&group=${group}&benchmark=gemm`;
+      const path = `/synthetic/plots?format=4&rid=${manifest.id}&group=${group}&benchmark=gemm`;
       const {body} = await api(path + '&links=1&offset=1&limit=1');
       const [plot] = body.plots;
       const point = (token) => api(path + '&point=' + encodeURIComponent(token));
@@ -523,7 +537,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       // A plot of this run, but of another benchmark or group, is not found.
       const other = Object.keys(manifest.plots).find((key) => key !== group);
       const {body: elsewhere} = await api(
-        `/synthetic/plots?format=3&rid=${manifest.id}&group=${other}&benchmark=gemm&limit=1`);
+        `/synthetic/plots?format=4&rid=${manifest.id}&group=${other}&benchmark=gemm&limit=1`);
       expect(await point(JSON.stringify([elsewhere.plots[0].id, 1]))).toMatchObject({status: 404});
       expect(await point('[999999999,1]')).toMatchObject({status: 404});
       // Strictly [non-negative safe integer, finite number].
@@ -544,44 +558,42 @@ describe.skipIf(!dsn)('hosted backend', () => {
       for (const [group, view] of index.groups)
         expect(
           manifest.plots[group].map(([b, count]) => [manifest.benchmark_keys[b], count]),
-        ).toEqual(view.benchmarks.map((b) => [b.id, b.series.length]));
+        ).toEqual(view.benchmarks.map((b) => [b.id, b.plots.length]));
     });
 
     it('pages plots with the rows the file viewer shows', async () => {
       const view = index.groups.get('a').benchmarks.find((b) => b.id === 'gemm');
       const rid = manifest.id;
       const {body, headers} = await api(
-        `/synthetic/plots?format=3&rid=${rid}&group=a&benchmark=gemm&offset=1&limit=2`,
+        `/synthetic/plots?format=4&rid=${rid}&group=a&benchmark=gemm&offset=1&limit=2`,
       );
       expect(headers.get('cache-control')).toContain('immutable');
-      expect(body.total).toBe(view.series.length);
+      expect(body.total).toBe(view.plots.length);
       expect(body.next).toBeNull();
-      const expected = view.series.slice(1, 3).map((series) =>
-        [...series.rows].sort((a, b) => a.x - b.x),
-      );
+      const expected = view.plots.slice(1, 3).map((plot) => summedRows(plot.points));
       expect(body.plots.map((plot) => plot.rows)).toEqual(expected);
       // A continuation cursor resumes after the given row.
       const first = body.plots[0];
       const rest = await api(
-        `/synthetic/plots?format=3&rid=${rid}&group=a&benchmark=gemm&offset=1&limit=2&after=${first.id}:${first.rows[0].x}`,
+        `/synthetic/plots?format=4&rid=${rid}&group=a&benchmark=gemm&offset=1&limit=2&after=${first.id}:${first.rows[0].x}`,
       );
       expect(rest.body.plots[0].rows).toEqual(first.rows.slice(1));
     });
 
     it('returns single points and rejects replaced run ids', async () => {
-      const {body: page} = await api(`/synthetic/plots?format=3&rid=${manifest.id}&group=b&benchmark=gemm`);
+      const {body: page} = await api(`/synthetic/plots?format=4&rid=${manifest.id}&group=b&benchmark=gemm`);
       const plot = page.plots[0];
       const {body} = await api(`/synthetic/points/${plot.id}/${plot.rows[0].x}?rid=${manifest.id}`);
       expect(body.point).toEqual(plot.rows[0]);
-      expect((await api(`/synthetic/plots?format=3&rid=999999&group=a&benchmark=gemm`)).status).toBe(409);
+      expect((await api(`/synthetic/plots?format=4&rid=999999&group=a&benchmark=gemm`)).status).toBe(409);
       expect((await api(`/unknown`)).status).toBe(404);
     });
 
     it('rejects plot pages of a missing or older format', async () => {
       const path = `/synthetic/plots?rid=${manifest.id}&group=a&benchmark=gemm`;
-      for (const format of ['', '&format=1', '&format=2'])
+      for (const format of ['', '&format=1', '&format=2', '&format=3'])
         expect((await api(path + format)).status).toBe(400);
-      expect((await api(path + '&format=3')).status).toBe(200);
+      expect((await api(path + '&format=4')).status).toBe(200);
     });
 
     it('computes exact summary statistics equal to the file viewer', async () => {
@@ -657,7 +669,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       const path = (query) => `/synthetic/pairs?scope=${scope}&${query}`;
       expect((await api(path(`rid=999999&format=${PAIRS_FORMAT}`))).status).toBe(409);
       expect((await api(path(`rid=${manifest.id}`))).status).toBe(400);
-      expect((await api(path(`rid=${manifest.id}&format=2`))).status).toBe(400);
+      expect((await api(path(`rid=${manifest.id}&format=1`))).status).toBe(400);
       expect((await api(path(`rid=${manifest.id}&format=${PAIRS_FORMAT}&offset=5`))).status).toBe(400);
       const {body} = await api(path(`rid=${manifest.id}&format=${PAIRS_FORMAT}`));
       const stale = await api(path(`rid=${manifest.id}&format=${PAIRS_FORMAT}&offset=0&revision=${body.revision - 1}`));
@@ -725,7 +737,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       await put('live', report.data.slice(150));
       manifest = await api('/live');
       expect(manifest.revision).toBeGreaterThan(first.revision);
-      const page = await api(`/live/plots?format=3&rid=${manifest.id}&group=a&benchmark=fft&limit=48`);
+      const page = await api(`/live/plots?format=4&rid=${manifest.id}&group=a&benchmark=fft&limit=48`);
       expect(page.plots.flatMap((p) => p.rows).length).toBe(
         report.data.filter((p) => p.group === 'a' && p.benchmark === 'fft').length,
       );
@@ -1327,14 +1339,14 @@ describe.skipIf(!dsn)('hosted backend', () => {
       data,
     });
 
-    it('keeps exact hosted chart keys stable when an older launch becomes visible', async () => {
+    it('keeps exact promoted chart keys stable when an older plot becomes visible', async () => {
       const key = 'exact-chart-keys';
       const benchmark = 'b';
       const dataPoint = (value, launch) => ({
         group: 'g',
         benchmark,
         x: 1,
-        non_scaling_params: {value: JSON.rawJSON(value), launch, launch_group: 'kernel'},
+        non_scaling_params: {value: JSON.rawJSON(value), launch},
         values: {hw: 1, sim: 2},
       });
       const older = dataPoint('9007199254740992.0', 1);
@@ -1342,7 +1354,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
         {g: {name: 'G'}},
         {b: {
           scaling_param: 'x',
-          params: {x: {unit: ''}, value: {unit: ''}, launch: {unit: ''}, launch_group: {unit: ''}},
+          params: {x: {unit: ''}, value: {unit: ''}, launch: {unit: ''}},
           values: timing,
         }},
         [
@@ -1352,7 +1364,8 @@ describe.skipIf(!dsn)('hosted backend', () => {
         ],
       );
       const manifest = await seed(key, report, false);
-      const path = `/${key}/plots?format=3&rid=${manifest.id}&group=g&benchmark=${benchmark}&links=1`;
+      // `launch` is promoted: the plots of each value share a chart.
+      const path = `/${key}/plots?format=4&rid=${manifest.id}&group=g&benchmark=${benchmark}&links=1&promote=launch`;
       const before = (await api(path)).body;
       const [first, second] = before.plots;
       expect(before.total).toBe(2);
@@ -1388,7 +1401,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
         [dataPoint('9007199254740992', 110), dataPoint('9007199254740993', 150)],
       );
       const manifest = await seed(key, report);
-      const path = `/${key}/plots?format=3&rid=${manifest.id}&group=g&benchmark=b`;
+      const path = `/${key}/plots?format=4&rid=${manifest.id}&group=g&benchmark=b`;
       const {body: page} = await api(path + '&links=1');
       expect(page.plots).toHaveLength(2);
       const [low, high] = page.plots;
@@ -1463,7 +1476,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
         chunks = 0;
       do {
         const {body, bytes} = await api(
-          `/wide-points/plots?format=3&rid=${manifest.id}&group=g&benchmark=b` +
+          `/wide-points/plots?format=4&rid=${manifest.id}&group=g&benchmark=b` +
             (after ? '&after=' + after : ''),
         );
         expect(bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
@@ -1529,206 +1542,219 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect([...store.entries.keys()]).toEqual([`v1/summary${SUMMARY_FORMAT}/${manifest.id}/overview`]);
     });
 
-    it('pages launch-group charts with every dispatch row', async () => {
-      const sizes = Array.from({length: 36}, (_, i) => 16 * (i + 1));
-      const fdtd = fdtdReport(
-        {sizes, unavailable: (size, launch) => (launch % 11 === 0 ? {state: 'timeout'} : null)},
-        [200, 100],
-      );
-      const report = {...fdtd, progress: {total: fdtd.data.length, completed: 0, running: 0}};
-      const manifest = await seed('fdtd', report);
-      const index = indexReport(report.data, report.benchmarks);
-      const fileSeries = index.groups.get('gpu').benchmarks[0].series;
-      expect(fileSeries).toHaveLength(12);
-      expect(manifest.plots.gpu).toEqual([[0, 12]]);
-      const byLaunchThenX = (a, b) =>
-        a.non_scaling_params.launch - b.non_scaling_params.launch || a.x - b.x;
-      for (const offset of [0, 6]) {
-        const charts = new Map();
-        const seen = new Set();
-        let after = null,
-          chunks = 0;
-        do {
-          const {body, bytes} = await api(
-            `/fdtd/plots?format=3&rid=${manifest.id}&group=gpu&benchmark=polybench_fdtd2d` +
-              `&offset=${offset}&limit=6` +
-              (after ? '&after=' + after : ''),
-          );
-          expect(bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
-          expect(body.total).toBe(12);
-          chunks++;
-          for (const plot of body.plots) {
-            if (!charts.has(plot.chart)) charts.set(plot.chart, {params: new Set(), rows: []});
-            const chart = charts.get(plot.chart);
-            chart.params.add(JSON.stringify(chartParams(plot.non_scaling_params)));
-            for (const row of plot.rows) {
-              const key = plot.id + ':' + row.x;
-              expect(seen.has(key)).toBe(false);
-              seen.add(key);
-              expect(row.non_scaling_params).toEqual(plot.non_scaling_params);
-              chart.rows.push(row);
-            }
-          }
-          after = body.next;
-        } while (after);
-        if (offset === 0) expect(chunks).toBeGreaterThanOrEqual(2);
-        const ordered = [...charts].sort(([a], [b]) => a - b).map(([, chart]) => chart);
-        expect(ordered).toHaveLength(6);
-        ordered.forEach((chart, i) => {
-          expect(chart.params.size).toBe(1);
-          const expected = fileSeries[offset + i];
-          expect(chart.rows.sort(byLaunchThenX)).toEqual([...expected.rows].sort(byLaunchThenX));
-        });
-      }
-      // A dispatch locates its launch-group chart.
-      const fdtdPath = `/fdtd/plots?format=3&rid=${manifest.id}&group=gpu&benchmark=polybench_fdtd2d`;
-      const {body: seventh} = await api(fdtdPath + '&links=1&offset=7&limit=1');
-      const [dispatch] = seventh.plots;
-      expect(dispatch.non_scaling_params.launch_group).toEqual(expect.any(String));
-      expect(await api(fdtdPath + '&point=' + encodeURIComponent(JSON.stringify([dispatch.id, 16]))))
-        .toMatchObject({status: 200, body: {index: 7, chart_key: dispatch.chart_key}});
-      // Single points stay addressable by their dispatch plot.
-      const {body: page} = await api(
-        `/fdtd/plots?format=3&rid=${manifest.id}&group=gpu&benchmark=polybench_fdtd2d&limit=1`,
-      );
-      const [plot] = page.plots;
-      const {body: single} = await api(`/fdtd/points/${plot.id}/${plot.rows[0].x}?rid=${manifest.id}`);
-      expect(single.point).toEqual(plot.rows[0]);
-      // The CSV keeps one row per dispatch; progress counts charts.
-      const progress = [];
-      const csv = await runCsv(
-        manifest,
-        async (query) => (await api(`/fdtd/plots?${query}`)).body,
-        {onProgress: (p) => progress.push(p)},
-      );
-      expect(csv.rows).toBe(report.data.length);
-      expect(csv.chunks.join('').split('\r\n').length - 2).toBe(report.data.length);
-      expect(progress.at(-1)).toEqual({plots: 12, of: 12});
-      // Raw-pair statistics do not depend on charts.
-      const {body: summary} = await api(`/fdtd/summary?rid=${manifest.id}&scope=overview`);
-      expect(summary.count).toBe(index.pairs.length);
-      expect(summary.stats).toEqual(errorStats(index.pairs));
-    }, 60_000);
-
-    it('pages launch-ordinal charts, each plot split by x, like the file viewer', async () => {
-      const sizes = Array.from({length: 32}, (_, i) => 16 * (200 + i));
-      // A chart whose points are all queued is not drawn, nor counted.
-      const queued = (point) =>
-        point.non_scaling_params.penalty === 10 && point.x === sizes[3]
-          ? {...point, values: {hw: null, sim: null}, statuses: {sim: {state: 'queued'}}}
-          : point;
+    it('sums launches per kernel and plot, with every launch in statistics, details, and the CSV', async () => {
+      const sizes = [32, 48, 64];
+      // The third launch of n=48 has no simulator result.
+      const failed = (n, k) => (n === 48 && k === 3 ? {state: 'failed', reason: 'crashed'} : null);
       const data = [
-        ...nwPoints({sizes, penalties: [1, 10]}).map(queued),
+        ...nwPoints({sizes, penalties: [1, 10], unavailable: failed}),
         ...sradPoints({iterations: [1, 2]}),
         ...gaussianPoints(),
       ];
       const report = {
-        ...launchOrdinalReport(data),
+        ...launchReport(data, {rodinia_nw: {...nwBenchmark, promote: 'penalty'}}),
         progress: {total: data.length, completed: 0, running: 0},
       };
-      const manifest = await seed('ordinal', report);
+      const manifest = await seed('launches', report);
+      expect(manifest.benchmarks.rodinia_nw.promote).toBe('penalty');
+      expect('promote' in manifest.benchmarks.rodinia_srad).toBe(false);
+      // One plot per (parameters, kernel), as the file viewer has them.
       const index = indexReport(report.data, report.benchmarks);
       const fileBenchmarks = index.groups.get('gpu').benchmarks;
-      const fileSeries = fileBenchmarks[0].series;
-      expect(fileSeries).toHaveLength(63);
       expect(manifest.plots.gpu).toEqual(
-        fileBenchmarks.map((b) => [manifest.benchmark_keys.indexOf(b.id), b.series.length]),
+        fileBenchmarks.map((b) => [manifest.benchmark_keys.indexOf(b.id), b.plots.length]),
       );
-      expect(manifest.plots.gpu.map(([, count]) => count)).toEqual([63, 6, 2]);
-      const ordinalOf = (row) => Number(row.non_scaling_params.launch.split(' ')[0].slice(1));
-      const byOrdinal = (a, b) => ordinalOf(a) - ordinalOf(b);
-      const pages = new Map();
-      for (const offset of [0, 48]) {
-        const charts = new Map();
-        const entries = new Set();
-        let after = null,
-          chunks = 0;
-        do {
-          const {body, bytes} = await api(
-            `/ordinal/plots?format=3&rid=${manifest.id}&group=gpu&benchmark=rodinia_nw&links=1` +
-              `&offset=${offset}&limit=48` +
-              (after ? '&after=' + after : ''),
-          );
-          expect(bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
-          expect(body.total).toBe(63);
-          expect(body.launch_ordinal).toBe(true);
-          chunks++;
-          for (const plot of body.plots) {
-            // One entry per plot and chart, with only that chart's rows.
-            const entry = plot.id + ':' + plot.chart;
-            expect(entries.has(entry)).toBe(false);
-            entries.add(entry);
-            expect(new Set(plot.rows.map((row) => row.x)).size).toBe(1);
-            if (!charts.has(plot.chart)) charts.set(plot.chart, []);
-            for (const row of plot.rows) {
-              expect(row.non_scaling_params).toEqual(plot.non_scaling_params);
-              charts.get(plot.chart).push({plot: plot.id, row});
-            }
-          }
-          after = body.next;
-        } while (after);
-        // Over 20,000 rows: the cursor continues inside a plot's charts.
-        if (offset === 0) expect(chunks).toBeGreaterThanOrEqual(2);
-        const ordered = [...charts].sort(([a], [b]) => a - b).map(([, chart]) => chart);
-        expect(ordered).toHaveLength(offset === 0 ? 48 : 15);
-        ordered.forEach((chart, i) => {
-          const rows = chart.map(({row}) => row);
-          expect(rows.sort(byOrdinal)).toEqual([...fileSeries[offset + i].rows].sort(byOrdinal));
-        });
-        pages.set(offset, ordered);
-      }
-      // The first launch's plot spans charts on both pages.
-      const plotsOf = (offset) => new Set(pages.get(offset).flat().map(({plot}) => plot));
-      const shared = [...plotsOf(0)].filter((plot) => plotsOf(48).has(plot));
-      expect(shared.length).toBeGreaterThan(0);
-      // Point details stay raw.
-      const [{plot, row}] = pages.get(48)[0];
-      const {body: single} = await api(`/ordinal/points/${plot}/${row.x}?rid=${manifest.id}`);
-      expect(single.point).toEqual(row);
-      // A fixed launch count keeps one chart per plot, as before.
-      const {body: srad} = await api(
-        `/ordinal/plots?format=3&rid=${manifest.id}&group=gpu&benchmark=rodinia_srad`,
-      );
-      expect('launch_ordinal' in srad).toBe(false);
-      expect(srad.plots.map((p) => p.chart)).toEqual(srad.plots.map((p) => p.id));
-      expect(srad.plots.map((p) => p.rows.length)).toEqual([3, 3, 3, 3, 3, 3]);
-      const gaussianPath = `/ordinal/plots?format=3&rid=${manifest.id}&group=gpu&benchmark=rodinia_gaussian&links=1`;
-      const {body: gaussian} = await api(gaussianPath);
-      expect(gaussian.launch_ordinal).toBe(true);
-      expect(new Set(gaussian.plots.map((p) => p.chart)).size).toBe(2);
-      const {body: later} = await api(gaussianPath + '&offset=1&limit=1');
-      const laterKey = later.plots[0].chart_key;
-      expect(await api(gaussianPath + '&locate=' + encodeURIComponent(laterKey)))
-        .toMatchObject({status: 200, body: {index: 1}});
-      // A point locates the chart of its x, one of its plot's charts.
-      const [laterPlot] = later.plots;
-      const locatePoint = (x) => api(gaussianPath + '&point=' +
-        encodeURIComponent(JSON.stringify([laterPlot.id, x])));
-      expect(await locatePoint(laterPlot.rows[0].x))
-        .toMatchObject({status: 200, body: {index: 1, chart_key: laterKey}});
-      expect(await locatePoint(3)).toMatchObject({status: 200, body: {index: 0}});
-      expect(await locatePoint(5)).toMatchObject({status: 404});
-      // The CSV keeps one row per point, in plot and x order as before.
-      const csv = await runCsv(manifest, async (query) => (await api(`/ordinal/plots?${query}`)).body);
-      const visible = index.groups.get('gpu').benchmarks.flatMap((b) => b.series.flatMap((s) => s.rows));
-      expect(csv.rows).toBe(visible.length);
+      expect(manifest.plots.gpu.map(([, count]) => count)).toEqual([4, 4, 2]);
+      const nwPath = `/launches/plots?format=4&rid=${manifest.id}&group=gpu&benchmark=rodinia_nw`;
+      const {body: page} = await api(nwPath + '&links=1');
+      expect(page.total).toBe(4);
+      expect(page.plots.map((p) => [p.non_scaling_params.penalty, p.kernel])).toEqual([
+        [1, 'nw_kernel1'], [1, 'nw_kernel2'], [10, 'nw_kernel1'], [10, 'nw_kernel2'],
+      ]);
+      const [kernel1, kernel2] = page.plots;
+      expect(JSON.parse(kernel1.chart_key)).toEqual([{penalty: 1}, 'nw_kernel1']);
+      // Each row is the sum over the kernel's launches at its x, the same
+      // as the file viewer's.
+      const fileRows = (plot) => summedRows(plot.points);
+      fileBenchmarks[0].plots.forEach((plot, i) =>
+        expect(page.plots[i].rows).toEqual(JSON.parse(JSON.stringify(fileRows(plot)))));
+      const at = (plot, x) => plot.rows.find((row) => row.x === x);
+      const sum = (n, ks, of) => ks.reduce((total, k) => total + of(n, k), 0);
+      // n=32 launches kernel1 twice (k = 1, 2) and kernel2 once (k = 3).
+      expect(at(kernel1, 32).values).toEqual({hw: sum(32, [1, 2], hwOf), sim: sum(32, [1, 2], simOf)});
+      expect(at(kernel1, 32).launches).toEqual({count: 2, unavailable: {}, marks: {}});
+      expect(at(kernel2, 32).values.hw).toBe(hwOf(32, 3));
+      // At n=48 kernel1 runs k = 1..3: k = 3 failed, so its sim sum is
+      // unavailable, marked, and counted; hw still sums.
+      expect(at(kernel1, 48).values).toEqual({hw: sum(48, [1, 2, 3], hwOf), sim: null});
+      expect(at(kernel1, 48).statuses).toEqual({sim: {state: 'failed', reason: 'crashed'}});
+      expect(at(kernel1, 48).launches).toEqual({
+        count: 3, unavailable: {sim: 1}, marks: {sim: [['failed', 'crashed', null, 1]]},
+      });
+      // Error totals count every launch's pair, not the sums.
+      const pairsOf = (plot) => comparisonPairs(plot.points, report.benchmarks);
+      const filePlot = fileBenchmarks[0].plots[0];
+      expect(kernel1.totals.ns[0]).toBe(pairsOf(filePlot).length);
+      expect(kernel1.totals.ns[0]).toBe(2 + 2 + 4);
+      // Summary statistics use every launch individually.
+      const {body: summary} = await api(`/launches/summary?rid=${manifest.id}&scope=overview`);
+      expect(summary.count).toBe(index.pairs.length);
+      const launchAt = summary.samples.launch.findIndex((value) => value !== null);
+      const plotEntry = summary.plots[summary.samples.plot[launchAt]];
+      expect(plotEntry).toHaveLength(4);
+      expect(typeof plotEntry[3]).toBe('string');
+      // A sum's launches, in index order.
+      const {body: launches} = await api(`/launches/launches/${kernel1.id}/48?rid=${manifest.id}`);
+      expect(launches.rows.map((row) => row.launch)).toEqual([1, 2, 3].map((index) => ({kernel: 'nw_kernel1', index})));
+      expect(launches.rows[2].statuses).toEqual({sim: {state: 'failed', reason: 'crashed'}});
+      expect(launches.next).toBeNull();
+      expect((await api(`/launches/launches/${kernel1.id}/48?rid=${manifest.id}&after=x`)).status).toBe(400);
+      expect((await api(`/launches/launches/${kernel1.id}/48?rid=${manifest.id}&after=2`)).body.rows).toHaveLength(1);
+      // One launch, or a 404 without its index.
+      const point = (query) => api(`/launches/points/${kernel1.id}/48?rid=${manifest.id}${query}`);
+      expect((await point('&launch=3')).body.point).toEqual(launches.rows[2]);
+      expect((await point('')).status).toBe(404);
+      expect((await point('&launch=0')).status).toBe(400);
+      // A summed chunk ends after a complete sum and resumes after it.
+      const chunked = [];
+      // The CSV has one row per launch, with its kernel and index.
+      const csv = await runCsv(manifest, async (query) => {
+        chunked.push(query);
+        return (await api(`/launches/plots?${query}`)).body;
+      });
+      expect(chunked.every((query) => query.includes('raw=1'))).toBe(true);
+      expect(csv.rows).toBe(data.length);
       const lines = csv.chunks.join('').split('\r\n').slice(1, -1);
-      const nwLines = lines.filter((line) => line.startsWith('rodinia_nw,'));
-      // Plot ids as the pages named them.
-      const paged = [...pages.values()].flat(2);
-      const expected = paged
-        .sort((a, b) => a.plot - b.plot || a.row.x - b.row.x)
-        .map(({row}) => row.x + ',' + row.non_scaling_params.penalty + ',' + row.non_scaling_params.launch);
-      expect(expected).toHaveLength(fileSeries.reduce((n, series) => n + series.rows.length, 0));
       const columns = csv.chunks[0].split('\r\n')[0].split(',');
-      const at = (name) => columns.indexOf(name);
-      expect(
-        nwLines.map((line) => {
-          const cells = line.split(',');
-          return [cells[3], cells[at('penalty')], cells[at('launch')]].join(',');
-        }),
-      ).toEqual(expected);
+      const nw48 = lines
+        .filter((line) => line.startsWith('rodinia_nw,gpu,n,48,nw_kernel1,'))
+        .map((line) => line.split(','));
+      expect(nw48.map((cells) => cells[columns.indexOf('launch_index')])).toEqual(['1', '2', '3', '1', '2', '3']);
+      expect(nw48[2][columns.indexOf('sim_state')]).toBe('failed');
+      // Raw pages reject promotion and continue at a launch.
+      expect((await api(nwPath + '&raw=1&promote=penalty')).status).toBe(400);
+      expect((await api(nwPath + '&raw=1&after=1:2')).status).toBe(400);
+      const {body: rawTail} = await api(nwPath + `&raw=1&after=${kernel1.id}:48:2`);
+      expect(rawTail.plots[0].rows[0].launch).toEqual({kernel: 'nw_kernel1', index: 3});
+      expect('totals' in rawTail.plots[0]).toBe(false);
+      // A summed page continues after the cursor's whole sum.
+      const {body: tail} = await api(nwPath + `&after=${kernel1.id}:48`);
+      expect(tail.plots[0].rows.map((row) => row.x)).toEqual([64]);
     }, 60_000);
+
+    it('pages promoted charts over the plots that differ only in the promoted parameter', async () => {
+      const data = [...nwPoints({sizes: [32, 48, 64], penalties: [1, 10, 2]})];
+      const report = {
+        ...launchReport(data),
+        progress: {total: data.length, completed: 0, running: 0},
+      };
+      const manifest = await seed('promoted', report);
+      const path = `/promoted/plots?format=4&rid=${manifest.id}&group=gpu&benchmark=rodinia_nw&links=1`;
+      const {body} = await api(path + '&promote=penalty');
+      // One chart per kernel, each over the three penalties.
+      expect(body.total).toBe(2);
+      const charts = Map.groupBy(body.plots, (plot) => plot.chart);
+      expect([...charts.values()].map((plots) => plots.map((p) => [p.kernel, p.non_scaling_params.penalty])))
+        .toEqual([
+          [['nw_kernel1', 1], ['nw_kernel1', 10], ['nw_kernel1', 2]],
+          [['nw_kernel2', 1], ['nw_kernel2', 10], ['nw_kernel2', 2]],
+        ]);
+      const [first] = body.plots;
+      expect(JSON.parse(first.chart_key)).toEqual([{}, 'nw_kernel1', 'penalty']);
+      const locate = (token, promote = 'penalty') =>
+        api(path + `&promote=${promote}&locate=` + encodeURIComponent(token));
+      expect(await locate(body.plots[3].chart_key)).toMatchObject({status: 200, body: {index: 1}});
+      // Unpromoted, the same token names no chart.
+      expect((await api(path + '&locate=' + encodeURIComponent(first.chart_key))).status).toBe(404);
+      // A point locates its plot's promoted chart.
+      expect(await api(path + '&promote=penalty&point=' + encodeURIComponent(JSON.stringify([body.plots[5].id, 32]))))
+        .toMatchObject({status: 200, body: {index: 1, chart_key: body.plots[5].chart_key}});
+      // Slopes, from the page's rows, match the file viewer's.
+      const index = indexReport(report.data, report.benchmarks);
+      const [fileChart] = groupCharts(index.groups.get('gpu').benchmarks[0].plots, 'penalty');
+      const curves = [{id: 'hw'}, {id: 'sim'}];
+      const fileSlopes = promotedRows(
+        fileChart.plots.map((plot) => ({...plot, rows: summedRows(plot.points)})),
+        'penalty',
+        curves,
+      );
+      const hostedSlopes = promotedRows(
+        charts.get(first.chart).map((plot) => ({params: plot.non_scaling_params, kernel: plot.kernel, rows: plot.rows})),
+        'penalty',
+        curves,
+      );
+      expect(hostedSlopes.map((row) => [row.x, row.values])).toEqual(fileSlopes.map((row) => [row.x, row.values]));
+      expect(hostedSlopes.map((row) => row.x)).toEqual([1, 2, 10]);
+      // Only a declared non-scaling parameter can be promoted.
+      for (const promote of ['n', 'missing'])
+        expect((await api(path + '&promote=' + promote)).status).toBe(400);
+    });
+
+    it('validates launches and promotion, and keeps one kind of point per plot', async () => {
+      const key = 'launch-validation';
+      const benchmarks = {b: {scaling_param: 'x', params: {x: {unit: ''}, p: {unit: ''}}, values: timing}};
+      await open(key, {title: 'V', description: '', live: true, groups: {g: {name: 'G'}}}, benchmarks,
+        {total: 1, completed: 0, running: 0});
+      const point = (extra) => ({group: 'g', benchmark: 'b', x: 1, non_scaling_params: {p: 1}, values: {hw: 1}, ...extra});
+      const rejects = async (launch, message) =>
+        expect(put(key, [point({launch})])).rejects.toThrow(message);
+      await rejects('k', 'points[0].launch must be an object');
+      await rejects({kernel: 'k'}, 'points[0].launch is missing "index"');
+      await rejects({kernel: 'k', index: 1, x: 2}, 'points[0].launch has unknown key "x"');
+      await rejects({kernel: '', index: 1}, 'points[0].launch.kernel must not be empty');
+      await rejects({kernel: 7, index: 1}, 'points[0].launch.kernel must be a string');
+      await rejects({kernel: 'a\tb', index: 1}, 'without control characters');
+      await rejects({kernel: 'k'.repeat(201), index: 1}, 'at most 200 bytes');
+      for (const index of [0, -1, 1.5, '1', 2147483648, null])
+        await rejects({kernel: 'k', index}, 'points[0].launch.index must be an integer from 1 to 2147483647');
+      // The same (parameters, kernel, x, index) is one point; a batch
+      // updates it.
+      await put(key, [point({launch: {kernel: 'k', index: 1}}), point({launch: {kernel: 'k', index: 1.0}, values: {hw: 2}})]);
+      await put(key, [point({launch: {kernel: 'k', index: 2}}), point({launch: {kernel: 'j', index: 1}}), point({})]);
+      const points = (await sql(
+        `SELECT pl.kernel, p.launch, o.value FROM cr.points p JOIN cr.plots pl ON pl.id = p.plot_id
+         JOIN cr.runs r ON r.id = pl.run_id JOIN cr.observations o ON o.point_id = p.id
+         WHERE r.key = $1 ORDER BY pl.id, p.launch`, [key])).rows;
+      expect(points).toEqual([
+        {kernel: 'k', launch: 1, value: 2},
+        {kernel: 'k', launch: 2, value: 1},
+        {kernel: 'j', launch: 1, value: 1},
+        {kernel: null, launch: null, value: 1},
+      ]);
+      // A plot never mixes points with and without a launch.
+      await expect(sql(
+        `INSERT INTO cr.points (plot_id, group_id, benchmark_id, x, launch)
+         SELECT id, group_id, benchmark_id, 2, 1 FROM cr.plots WHERE kernel IS NULL AND run_id =
+           (SELECT id FROM cr.runs WHERE key = $1)`, [key])).rejects.toThrow(/points_plot_launched_fkey/);
+      await expect(sql(
+        `INSERT INTO cr.points (plot_id, group_id, benchmark_id, x)
+         SELECT id, group_id, benchmark_id, 2 FROM cr.plots WHERE kernel = 'k' AND run_id =
+           (SELECT id FROM cr.runs WHERE key = $1)`, [key])).rejects.toThrow(/points_plot_launched_fkey/);
+      // promote names a declared non-scaling parameter, fixed at declaration.
+      const declare = (k, b) => open(k, {title: 'V', description: '', live: true, groups: {g: {name: 'G'}}},
+        {b: {...benchmarks.b, ...b}}, {total: 1, completed: 0, running: 0});
+      await expect(declare('promote-scaling', {promote: 'x'})).rejects.toThrow(
+        'benchmarks.b.promote is not a declared parameter other than the scaling parameter');
+      await expect(declare('promote-missing', {promote: 'q'})).rejects.toThrow('is not a declared parameter');
+      await expect(declare('promote-type', {promote: 1})).rejects.toThrow('benchmarks.b.promote must be a string');
+      await declare('promote-ok', {promote: 'p'});
+      await expect(declare('promote-ok', {})).rejects.toThrow('benchmarks.b.promote differs from the stored value');
+      await expect(declare('promote-ok', {promote: 'x'})).rejects.toThrow('is not a declared parameter');
+      await declare('promote-ok', {promote: 'p'});
+      expect((await sql(`SELECT cr.declared_metadata(id) -> 'benchmarks' -> 'b' ->> 'promote' AS promote
+        FROM cr.runs WHERE key = 'promote-ok'`)).rows[0].promote).toBe('p');
+    });
+
+    it('keeps a run written before launches with launch as a parameter', async () => {
+      const {body} = await api('/mgpusim.pre-launch');
+      expect(Object.values(body.plots).flat().length).toBeGreaterThan(0);
+      const [group] = body.group_order;
+      const [[index]] = body.plots[group];
+      const {body: page} = await api(
+        `/mgpusim.pre-launch/plots?format=4&rid=${body.id}&group=${group}&benchmark=${body.benchmark_keys[index]}`);
+      expect(page.plots[0].kernel).toBeNull();
+      expect(page.plots[0].rows.every((row) => !('launch' in row))).toBe(true);
+    });
 
     it('keeps producer-chosen keys and first-appearance order', async () => {
       const point = (group, x) => ({

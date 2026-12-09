@@ -46,7 +46,7 @@ describe('csvColumns', () => {
     expect(columns.params).toEqual(['launch', '10', 'radix']);
     expect(columns.series).toEqual(['hw', 'sim', 'simfft']);
     expect(columns.header).toBe(
-      'benchmark,group,scaling_param,x,launch,10,radix,' +
+      'benchmark,group,scaling_param,x,kernel,launch_index,launch,10,radix,' +
         'hw,hw_state,hw_reason,sim,sim_state,sim_reason,simfft,simfft_state,simfft_reason\r\n',
     );
   });
@@ -79,11 +79,20 @@ describe('csvRows', () => {
         values: {hw: 3},
         statuses: {simfft: {state: 'queued'}},
       },
+      {
+        group: 'b',
+        benchmark: 'fft',
+        x: 16,
+        non_scaling_params: {launch: 2, radix: 4},
+        launch: {kernel: '=fft,k', index: 3},
+        values: {hw: 4},
+      },
     ]);
     expect(text).toBe(
-      'gemm,a,size,64,"k,1",true,,1.5,,,,timeout,"took ""too"" long",,,\r\n' +
-        'fft,a,n,8,2,,4,,,,,,,7,,\r\n' +
-        'fft,b,n,16,2,,4,3,,,,,,,queued,\r\n',
+      'gemm,a,size,64,,,"k,1",true,,1.5,,,,timeout,"took ""too"" long",,,\r\n' +
+        'fft,a,n,8,,,2,,4,,,,,,,7,,\r\n' +
+        'fft,b,n,16,,,2,,4,3,,,,,,,queued,\r\n' +
+        `fft,b,n,16,"'=fft,k",3,2,,4,4,,,,,,,,\r\n`,
     );
   });
 });
@@ -104,7 +113,8 @@ describe('runCsv', () => {
       queries.push(query);
       const {group, benchmark} = Object.fromEntries(q);
       expect(q.get('rid')).toBe('7');
-      expect(q.get('format')).toBe('3');
+      expect(q.get('format')).toBe('4');
+      expect(q.get('raw')).toBe('1');
       if (group === 'a' && benchmark === 'gemm') {
         // Plot 1 continues in a second chunk.
         if (!q.get('after'))
@@ -171,98 +181,32 @@ describe('runCsv', () => {
     expect(revisions).toEqual([3, 4]);
   });
 
-  it('exports every dispatch of a launch-group chart and counts the chart once', async () => {
+  it('exports every launch once, in x and launch order, across chunks and shifted windows', async () => {
     const one = {...manifest, group_order: ['a'], plots: {a: [[0, 1]]}};
-    const progress = [];
-    const {rows} = await runCsv(
-      one,
-      async () => ({
-        revision: 3,
-        total: 1,
-        plots: [7, 8, 9].map((id) => ({id, chart: 7, rows: [point('a', 'gemm', id, 1), point('a', 'gemm', id, 2)]})),
-        next: null,
-      }),
-      {onProgress: (p) => progress.push(p)},
-    );
-    expect(rows).toBe(6);
-    expect(progress).toEqual([{plots: 1, of: 1}]);
-  });
-
-  it('writes launch-ordinal rows once, in plot and x order, across charts and pages', async () => {
-    const one = {...manifest, group_order: ['a'], plots: {a: [[0, 3]]}};
-    // Charts are one x each, ordered by first point, here x = 4, 2, then 1;
-    // plots 1 and 2 span all three, and plot 2's row at x = 2 comes again
-    // when a window shifts.
-    const chart = (x, ids) => ids.map((id) => ({id, chart: 10 * x, rows: [point('a', 'gemm', id, x)]}));
+    const launch = (x, index) => ({
+      ...point('a', 'gemm', 7, x),
+      launch: {kernel: 'k', index},
+      values: {hw: 10 * x + index},
+    });
     const progress = [];
     const {chunks, rows} = await runCsv(
-      {...one},
+      one,
       async (query) => {
-        const offset = Number(new URLSearchParams(query).get('offset'));
-        expect(offset).toBe(0);
-        return {
-          revision: 3,
-          total: 3,
-          launch_ordinal: true,
-          plots: [...chart(4, [1, 2, 3]), ...chart(2, [1, 2]), ...chart(2, [2]), ...chart(1, [1, 2])],
-          next: null,
-        };
+        const after = new URLSearchParams(query).get('after');
+        // The second chunk starts again at the cursor's launch, as a window
+        // that shifted back would.
+        return after === null
+          ? {revision: 3, total: 1, plots: [{id: 7, chart: 7, rows: [launch(1, 1), launch(1, 2)]}], next: '7:1:2'}
+          : {revision: 3, total: 1, plots: [{id: 7, chart: 7, rows: [launch(1, 2), launch(1, 3), launch(2, 1)]}], next: null};
       },
       {onProgress: (p) => progress.push(p)},
     );
     const lines = chunks.join('').split('\r\n').slice(1, -1);
-    expect(lines.map((line) => line.split(',').slice(3, 5).join(':'))).toEqual([
-      '1:1', '2:1', '4:1', '1:2', '2:2', '4:2', '4:3',
+    expect(lines.map((line) => line.split(',').slice(3, 6).join(':'))).toEqual([
+      '1:k:1', '1:k:2', '1:k:3', '2:k:1',
     ]);
-    expect(rows).toBe(7);
-    expect(progress).toEqual([{plots: 3, of: 3}]);
-  });
-
-  it('restarts a benchmark whose charts become launch-ordinal mid-export', async () => {
-    // 60 launches at size 1 are 60 charts; then size 2 arrives with 30
-    // launches, and the benchmark becomes 2 launch-ordinal charts.
-    const one = {...manifest, group_order: ['a'], plots: {a: [[0, 60]]}};
-    let calls = 0;
-    const queries = [];
-    const progress = [];
-    const {chunks, rows} = await runCsv(
-      one,
-      async (query) => {
-        const q = new URLSearchParams(query);
-        queries.push([q.get('offset'), q.get('after')]);
-        if (calls++ === 0)
-          return {
-            revision: 3,
-            total: 60,
-            plots: Array.from({length: 48}, (_, i) => ({id: i + 1, chart: i + 1, rows: [point('a', 'gemm', i + 1, 1)]})),
-            next: null,
-          };
-        if (q.get('offset') !== '0') return {revision: 4, total: 2, launch_ordinal: true, plots: [], next: null};
-        const chart = (x, n) =>
-          Array.from({length: n}, (_, i) => ({id: i + 1, chart: 1000 + x, rows: [point('a', 'gemm', i + 1, x)]}));
-        return {revision: 4, total: 2, launch_ordinal: true, plots: [...chart(1, 60), ...chart(2, 30)], next: null};
-      },
-      {onProgress: (p) => progress.push(p)},
-    );
-    expect(queries).toEqual([['0', null], ['48', null], ['0', null]]);
-    const lines = chunks.join('').split('\r\n').slice(1, -1);
-    const keys = lines.map((line) => line.split(',').slice(3, 5).join(':'));
-    expect(new Set(keys).size).toBe(90);
-    expect(keys).toHaveLength(90);
-    expect(rows).toBe(90);
-    expect(progress.at(-1)).toEqual({plots: 2, of: 60});
-  });
-
-  it('gives up on a benchmark whose layout keeps flipping, even on empty pages', async () => {
-    const one = {...manifest, group_order: ['a'], plots: {a: [[0, 60]]}};
-    await expect(
-      runCsv(one, async (query) => {
-        const offset = Number(new URLSearchParams(query).get('offset'));
-        return offset === 0
-          ? {revision: 3, total: 60, plots: [], next: null}
-          : {revision: 3, total: 60, launch_ordinal: true, plots: [], next: null};
-      }),
-    ).rejects.toThrow(/kept changing/);
+    expect(rows).toBe(4);
+    expect(progress).toEqual([{plots: 1, of: 1}]);
   });
 
   it('exports only the header for a run without visible plots', async () => {
@@ -341,7 +285,7 @@ describe('shifting windows', () => {
     const {chunks, rows} = await runCsv(one, fetchPage);
     expect(shifted).toBe(true);
     const lines = chunks.join('').split('\r\n').slice(1, -1);
-    const keys = lines.map((line) => line.split(',').slice(3, 5).join(':'));
+    const keys = lines.map((line) => [line.split(',')[3], line.split(',')[6]].join(':'));
     expect(rows).toBe(96);
     expect(new Set(keys).size).toBe(96);
     expect(keys.filter((k) => k.endsWith(':49'))).toEqual(['1:49', '2:49']);
@@ -371,11 +315,11 @@ describe('spreadsheet safety and header collisions', () => {
     };
     const columns = csvColumns(colliding);
     expect(columns.names).toEqual([
-      'benchmark', 'group', 'scaling_param', 'x', 'x_2', "'=p",
+      'benchmark', 'group', 'scaling_param', 'x', 'kernel', 'launch_index', 'x_2', "'=p",
       'sim', 'sim_state', 'sim_reason', 'sim_state_2', 'sim_state_state', 'sim_state_reason',
     ]);
     expect(columns.header).toBe(
-      "benchmark,group,scaling_param,x,x_2,'=p,sim,sim_state,sim_reason," +
+      "benchmark,group,scaling_param,x,kernel,launch_index,x_2,'=p,sim,sim_state,sim_reason," +
         'sim_state_2,sim_state_state,sim_state_reason\r\n',
     );
   });
@@ -386,7 +330,7 @@ describe('spreadsheet safety and header collisions', () => {
         benchmark_keys: ['b'],
         param_keys: [['n', ...params]],
         benchmarks: {b: {scaling_param: 'n', values: {v: {name: 'V', unit: ''}}}},
-      }).names.slice(4, 6);
+      }).names.slice(6, 8);
     expect(names(['=p', "'=p"])).toEqual(["'=p", "'=p_2"]);
     expect(names(["'=p", '=p'])).toEqual(["'=p", "'=p_2"]);
     expect(names(['=a,b', "'=a,b"])).toEqual(["'=a,b", "'=a,b_2"]);
@@ -396,6 +340,6 @@ describe('spreadsheet safety and header collisions', () => {
         param_keys: [['n', '=a,b', "'=a,b"]],
         benchmarks: {b: {scaling_param: 'n', values: {v: {name: 'V', unit: ''}}}},
       }).header,
-    ).toBe(`benchmark,group,scaling_param,x,"'=a,b","'=a,b_2",v,v_state,v_reason\r\n`);
+    ).toBe(`benchmark,group,scaling_param,x,kernel,launch_index,"'=a,b","'=a,b_2",v,v_state,v_reason\r\n`);
   });
 });

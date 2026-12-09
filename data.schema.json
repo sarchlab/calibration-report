@@ -63,6 +63,11 @@
       "additionalProperties": false,
       "properties": {
         "scaling_param": {"type": "string", "minLength": 1},
+        "promote": {
+          "description": "The parameter promoted to the X axis of this benchmark's charts by default: a key of params other than scaling_param.",
+          "type": "string",
+          "minLength": 1
+        },
         "params": {
           "type": "object",
           "minProperties": 1,
@@ -110,6 +115,7 @@
             "anyOf": [{"type": "number"}, {"type": "string"}, {"type": "boolean"}]
           }
         },
+        "launch": {"$ref": "#/$defs/launch"},
         "values": {
           "type": "object",
           "minProperties": 1,
@@ -121,6 +127,16 @@
           "propertyNames": {"minLength": 1},
           "additionalProperties": {"$ref": "#/$defs/valueStatus"}
         }
+      }
+    },
+    "launch": {
+      "description": "The kernel launch a point measures: the kernel (at most 200 bytes of UTF-8, no control characters), and the index of this call among the kernel's calls in the point's case (1 for the first).",
+      "type": "object",
+      "required": ["kernel", "index"],
+      "additionalProperties": false,
+      "properties": {
+        "kernel": {"type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+        "index": {"type": "integer", "minimum": 1, "maximum": 2147483647}
       }
     },
     "valueStatus": {

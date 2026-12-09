@@ -5,7 +5,14 @@ import {HostedReport, RunList, STATS_PENDING_MS, STATS_REQUEST_MS} from '../site
 import {PointDescription} from '../site/PointDetails.jsx';
 import {RunProgress, SiteHeader} from '../site/Layout.jsx';
 import {benchmarkAnchor, chartAnchor, pointAnchor, summaryAnchor} from '../site/ReportLinks.jsx';
-import {buildPairs, buildSummary, chartParams, isVisibleRow, summaryLimits} from '../site/model.js';
+import {
+  buildPairs,
+  buildSummary,
+  comparisonPairs,
+  isVisibleRow,
+  summaryLimits,
+  unitErrorTotals,
+} from '../site/model.js';
 import {pairPages, projectStats} from '../netlify/lib/api.js';
 
 const benchmarks = {
@@ -100,7 +107,7 @@ function summary(scope, revision, computedAt, limits = summaryLimits, fft = fals
     ...buildSummary({
       rows: [...rows, ...(fft ? fftRows : [])].filter((row) => keys.includes(row.group)).map((row) =>
         pageParams && row.benchmark === 'gemm'
-          ? {...row, non_scaling_params: plotPage(row.group, 0, false, pageParams === 'same')
+          ? {...row, non_scaling_params: plotPage(row.group, 0, pageParams === 'same')
             .plots[row.non_scaling_params.launch].non_scaling_params}
           : row),
       benchmarks: fft ? {...benchmarks, fft: fftMeta} : benchmarks,
@@ -109,10 +116,11 @@ function summary(scope, revision, computedAt, limits = summaryLimits, fft = fals
     })(limits),
   };
 }
-// With `launchGroup`, both launches belong to launch group `k`, one chart.
 // With `sameParams`, both plots have parameters that decode alike, though
-// their exact chart keys differ (integers beyond 2^53).
-function plotPage(group, bump = 0, launchGroup = false, sameParams = false) {
+// their exact chart keys differ (integers beyond 2^53). `launch` here is an
+// ordinary parameter, as in runs written before launches were a point
+// property.
+function plotPage(group, bump = 0, sameParams = false) {
   const g = groups.findIndex(([, key]) => key === group);
   const plots = [0, 1].map((launch) => {
     const plotRows = rows
@@ -122,38 +130,22 @@ function plotPage(group, bump = 0, launchGroup = false, sameParams = false) {
     // jsonb key order, and keys that object literals cannot hold.
     const exact = `{"10":900719925474099${2 + launch}}`;
     const params = sameParams ? JSON.parse(exact) : JSON.parse(
-      `{"2":"d","10":"c","constructor":"b","__proto__":"a","launch":${launch}` +
-        (launchGroup ? ',"launch_group":"k"}' : '}'),
+      `{"2":"d","10":"c","constructor":"b","__proto__":"a","launch":${launch}}`,
     );
     return {
       id: 10 + 2 * g + launch,
-      chart: launchGroup ? 100 : 100 + launch,
-      chart_key: sameParams ? exact : JSON.stringify(chartParams(params)),
+      chart: 100 + launch,
+      chart_key: sameParams ? exact : JSON.stringify(params),
       non_scaling_params: params,
+      kernel: null,
       rows: plotRows.map((row) => ({...row, non_scaling_params: params})),
     };
   });
   return {revision: 1, total: 2, plots, next: null};
 }
 
-// A launch-ordinal page: one chart per x, whose launch count grows with x;
-// plot 100 (launch #1) spans all three charts.
-function ordinalPage(group) {
-  const labels = ['#1 k1', '#2 k2', '#3 k1'];
-  const plots = [1, 2, 4].flatMap((x, chart) =>
-    labels.slice(0, chart + 1).map((launch, i) => ({
-      id: 100 + i,
-      chart: 200 + chart,
-      chart_key: JSON.stringify([{}, x]),
-      non_scaling_params: {launch},
-      rows: [{
-        group, benchmark: 'gemm', x, non_scaling_params: {launch},
-        values: {hw: 100 * x + i, sim: 110 * x + i},
-      }],
-    })),
-  );
-  return {revision: 1, total: 3, launch_ordinal: true, plots, next: null};
-}
+// A plot page's error totals, as the server computes them from its rows.
+const withTotals = (plot) => ({...plot, totals: unitErrorTotals(comparisonPairs(plot.rows, benchmarks))});
 
 // `updatedAt` changes only when a test simulates a write or heartbeat.
 function stubApi(state) {
@@ -204,13 +196,8 @@ function stubApi(state) {
       if (state.noGroups)
         Object.assign(body, {report: {...report, groups: {}}, group_ids: {}, group_order: [], plots: {}});
       if (state.deepLink) body.plots.b = [[0, 8]];
-      if (state.launchGroup) {
-        const gemm = body.benchmarks.gemm;
-        body.benchmarks = {gemm: {...gemm, params: {...gemm.params, launch_group: {unit: ''}}}};
-        body.param_keys = [[...paramKeys[0], 'launch_group']];
-        body.plots = {a: [[0, 1]], b: [[0, 1]]};
-      }
-      if (state.launchOrdinal) body.plots = {a: [[0, 3]], b: [[0, 3]]};
+      if (state.promote)
+        body.benchmarks = {gemm: {...body.benchmarks.gemm, promote: state.promote}};
       // A second unit, whose plots have no rows.
       if (state.twoUnits) body.benchmarks = {gemm: {...body.benchmarks.gemm, values: {
         ...body.benchmarks.gemm.values,
@@ -294,7 +281,7 @@ function stubApi(state) {
       const [id, x] = JSON.parse(query.get('point'));
       if (!Number.isSafeInteger(id) || !Number.isFinite(x))
         return {ok: false, status: 400, json: async () => ({error: 'Invalid point'})};
-      const {plots} = plotPage(query.get('group'), 0, state.launchGroup, state.pageParams === 'same');
+      const {plots} = plotPage(query.get('group'), 0, state.pageParams === 'same');
       const plot = plots.find((p) => p.id === id);
       if (!plot) return {ok: false, status: 404, json: async () => ({error: 'Unknown chart'})};
       const charts = [...new Set(plots.map((p) => p.chart))];
@@ -308,9 +295,14 @@ function stubApi(state) {
     else if (path.includes('/plots') && state.deepLink && query.get('offset') === '6') {
       body = plotPage(query.get('group'));
     }
-    else if (path.includes('/plots') && state.launchOrdinal) body = ordinalPage(query.get('group'));
     else if (path.includes('/plots')) {
-      body = plotPage(query.get('group'), state.bump, state.launchGroup, state.pageParams === 'same');
+      body = plotPage(query.get('group'), state.bump, state.pageParams === 'same');
+      // Promoted, the plots differ only in the promoted parameter: one chart.
+      const promote = query.get('promote');
+      if (promote) body = {...body, total: 1, plots: body.plots.map((plot) => {
+        const {[promote]: _promoted, ...rest} = plot.non_scaling_params;
+        return {...plot, chart: 100, chart_key: JSON.stringify([rest, null, promote])};
+      })};
       // With `pageDropX`, the page lacks the points at that x.
       if (state.pageDropX !== undefined)
         body.plots = body.plots.map((p) => ({...p, rows: p.rows.filter((row) => row.x !== state.pageDropX)}));
@@ -323,6 +315,7 @@ function stubApi(state) {
           : {...body, plots: body.plots.slice(0, 1), next: '100:4'};
       }
     }
+    if (path.includes('/plots') && body?.plots) body = {...body, plots: body.plots.map(withTotals)};
     const text = JSON.stringify(body);
     return {ok: true, status: 200, json: async () => JSON.parse(text)};
   }
@@ -442,20 +435,10 @@ describe('Show in chart', () => {
     mount(<HostedReport runKey="demo" />);
     expect(await screen.findByText('Device A accuracy summary')).toBeTruthy();
     await waitFor(() => expect(details()).toBeTruthy());
-    expect(configuration()).toEqual(['1', 'Configuration2d10cSize4Constructorb  proto  a']);
+    // `launch` here is an ordinary parameter.
+    expect(configuration()).toEqual(['Configuration2d10cSize4Constructorb  proto  aLaunch1']);
     expect(details().querySelector('.point-measurement-selected').dataset.role).toBe('simulator_output');
     expect(link()).toBeNull();
-  });
-
-  test('selects the launch-group median row that holds the launch', async () => {
-    window.history.replaceState(null, '', '#' + pointAnchor('b', 'gemm', 13, 2, 'ns', 'sim'));
-    stubApi({revision: 1, launchGroup: true, computedAt: new Date().toISOString()});
-    mount(<HostedReport runKey="demo" />);
-    await waitFor(() => expect(details()).toBeTruthy());
-    expect(within(details()).getByText('Launch group')).toBeTruthy();
-    expect(within(details()).getByText('Dispatches at this X').nextSibling.textContent).toBe('2');
-    expect(details().querySelector('.point-kernel').textContent).toBe('k');
-    expect(details().textContent).toContain('Size2');
   });
 
   test('falls back to the chart or the benchmark with a notice', async () => {
@@ -677,61 +660,31 @@ test('a hosted run shows the server summary and server-paged series', async () =
   // Parameters follow declaration order, not the API's key order.
   for (const heading of card.querySelectorAll('.series h3'))
     expect(heading.textContent).toMatch(/^launch=\d · {3}proto {2}=a · constructor=b · 10=c · 2=d$/);
-  expect(calls).toContain('api/v1/runs/demo/summary?rid=7&scope=group%3A3&format=3');
-  expect(calls.some((c) => c.includes('/plots?rid=7&group=a&benchmark=gemm&offset=0&limit=6&format=3'))).toBe(true);
+  expect(calls).toContain('api/v1/runs/demo/summary?rid=7&scope=group%3A3&format=4');
+  expect(calls.some((c) => c.includes('/plots?rid=7&group=a&benchmark=gemm&offset=0&limit=6&format=4'))).toBe(true);
 });
 
-test('a hosted launch group gathers its plots into one median chart', async () => {
-  stubApi({revision: 1, computedAt: new Date().toISOString(), launchGroup: true});
+test('a hosted benchmark pages its declared promotion until the selector changes it', async () => {
+  const calls = stubApi({revision: 1, computedAt: new Date().toISOString(), promote: 'launch'});
   mount(<HostedReport runKey="demo" />);
   expect(await screen.findByText('Overview · Accuracy summary')).toBeTruthy();
   fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
   await screen.findByText('Benchmark-wide error');
-  const card = screen.getByRole('article');
-  expect(card.querySelectorAll('.series')).toHaveLength(1);
-  expect(card.querySelector('.series h3').textContent).toBe(
-    '  proto  =a · constructor=b · 10=c · 2=d · launch group=k',
-  );
-  // Statistics count both launches' pairs; the chart draws one median per X.
-  expect(within(card).getAllByTitle('Based on 6 paired measurements').length).toBeGreaterThan(0);
-  const canvas = within(card).getByRole('img');
-  canvas.focus();
-  fireEvent.keyDown(canvas, {key: 'Home'});
-  expect(screen.getByText('1 / 6')).toBeTruthy();
-  const details = document.querySelector('.point-detail-pinned');
-  expect(within(details).getByText('Dispatches at this X').nextSibling.textContent).toBe('2');
-  expect(within(details).getAllByText('median of 2')).toHaveLength(2);
-});
-
-test('a hosted launch-ordinal chart gathers its plots at one x over the launch ordinal', async () => {
-  const calls = stubApi({revision: 1, computedAt: new Date().toISOString(), launchOrdinal: true});
-  mount(<HostedReport runKey="demo" />);
-  expect(await screen.findByText('Overview · Accuracy summary')).toBeTruthy();
-  fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
-  await screen.findByText('Benchmark-wide error');
-  expect(calls.some((c) => c.includes('&format=3'))).toBe(true);
-  const card = screen.getByRole('article');
-  expect([...card.querySelectorAll('.series h3')].map((h) => h.textContent)).toEqual([
-    'size=1',
-    'size=2',
-    'size=4',
-  ]);
-  const canvas = within(card.querySelectorAll('.series')[2]).getByRole('img');
-  expect(canvas.getAttribute('aria-label')).toMatch(/^Comparison by launch, linear X axis/);
-  canvas.focus();
-  fireEvent.keyDown(canvas, {key: 'End'});
-  expect(screen.getByText('6 / 6')).toBeTruthy();
-  // Details show the raw point: its launch label and its size.
-  const details = document.querySelector('.point-detail-pinned');
-  expect(details.querySelector('.point-kernel').textContent).toBe('#3 k1');
-  expect(within(details).getByText('Size').nextSibling.textContent).toBe('4');
+  const pages = () => calls.filter((c) => c.includes('/plots?') && c.includes('group=a'));
+  expect(pages().at(-1)).toContain('&promote=launch');
+  const select = screen.getByRole('combobox', {name: 'X axis of gemm'});
+  expect(select.value).toBe('launch');
+  // Both plots differ only in `launch`: one chart of slopes over it.
+  await waitFor(() => expect(screen.getByRole('article').querySelectorAll('.series')).toHaveLength(1));
+  fireEvent.change(select, {target: {value: ''}});
+  await waitFor(() => expect(pages().at(-1)).not.toContain('promote='));
+  await waitFor(() => expect(screen.getByRole('article').querySelectorAll('.series')).toHaveLength(2));
 });
 
 test('a plot page whose chunks span revisions is read again', async () => {
   const state = {
     revision: 1,
     computedAt: new Date().toISOString(),
-    launchGroup: true,
     plotRevisions: [1, 2, 2, 2],
   };
   const calls = stubApi(state);
@@ -743,13 +696,9 @@ test('a plot page whose chunks span revisions is read again', async () => {
   expect(pages).toHaveLength(4);
   expect(pages[1]).toContain('&after=100%3A4');
   expect(pages[2]).not.toContain('after=');
+  // Both chunks of the second reading, at one revision, give both charts.
   const card = screen.getByRole('article');
-  expect(card.querySelectorAll('.series')).toHaveLength(1);
-  const canvas = within(card).getByRole('img');
-  canvas.focus();
-  fireEvent.keyDown(canvas, {key: 'Home'});
-  const details = document.querySelector('.point-detail-pinned');
-  expect(within(details).getByText('Dispatches at this X').nextSibling.textContent).toBe('2');
+  expect(card.querySelectorAll('.series')).toHaveLength(2);
 });
 
 test('a live summary is re-requested only after new data and the interval', async () => {
@@ -1213,11 +1162,11 @@ test('Download CSV pages every plot and saves one file named after the run', asy
   const text = await saved[0].text();
   const lines = text.split('\r\n');
   expect(lines[0]).toBe(
-    'benchmark,group,scaling_param,x,launch,__proto__,constructor,10,2,' +
+    'benchmark,group,scaling_param,x,kernel,launch_index,launch,__proto__,constructor,10,2,' +
       'hw,hw_state,hw_reason,sim,sim_state,sim_reason',
   );
   expect(lines.slice(1, -1)).toHaveLength(12);
-  expect(lines[1]).toBe('gemm,a,size,1,0,a,b,c,d,100,,,110,,');
+  expect(lines[1]).toBe('gemm,a,size,1,,,0,a,b,c,d,100,,,110,,');
   expect(calls.filter((c) => c.includes('/plots?') && c.includes('limit=48'))).toHaveLength(2);
   expect(screen.getByRole('button', {name: 'Download CSV'}).disabled).toBe(false);
 });
@@ -1317,8 +1266,8 @@ describe('expanded summary charts', () => {
     // Paged: continuations name the canonical scope and the first page's revision.
     const pages = pairsCalls(calls);
     expect(pages.length).toBeGreaterThan(1);
-    expect(pages[0]).toBe('api/v1/runs/demo/pairs?rid=7&scope=overview&format=1');
-    expect(pages[1]).toMatch(/scope=overview&format=1&offset=\d+&revision=1$/);
+    expect(pages[0]).toBe('api/v1/runs/demo/pairs?rid=7&scope=overview&format=2');
+    expect(pages[1]).toMatch(/scope=overview&format=2&offset=\d+&revision=1$/);
     // The zoomed view draws all twelve, ranked among all twelve.
     const details = lastPoint(canvas);
     expect(details.textContent).toContain('12 / 12');

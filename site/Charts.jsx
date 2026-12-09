@@ -1,27 +1,29 @@
-import {ActionIcon, Button, Modal, Paper, SegmentedControl, VisuallyHidden} from '@mantine/core';
+import {ActionIcon, Button, Modal, NativeSelect, Paper, SegmentedControl, VisuallyHidden} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {cdfAxis, drawChart, scatterErrorBands, scatterBandOpacity, trimmable, zoomAxes} from './drawing.js';
 import {panView, pinchView, wheelFactor, zoomView} from './zoom.js';
 import {visibleCDF, visibleRanked, visibleScatter} from './resample.js';
 import {
-  chartParams,
-  comparisonPairs,
   displayName,
   displayUnit,
   errorPercentiles,
   errorStats,
-  isLaunchGroup,
   isMarked,
-  launchGroupRows,
+  mergeErrorTotals,
   parameterLabel,
-  parseLaunch,
   preferErrorLog,
   preferLogScale,
+  promotedAxis,
+  promotedRows,
   rankingStats,
   relabelPairs,
+  rowMarks,
   summaryCharts,
   summaryLimits,
+  summedRows,
+  totalStats,
+  unitErrorTotals,
   visibleStates,
   valueBounds,
 } from './model.js';
@@ -397,9 +399,9 @@ export function PlotCanvas({
   useLayoutEffect(() => () => removePlot(id), [id, removePlot]);
   // Refreshed rows replace what a hover or pinned selection pointed at.
   // Rebuilt arrays of the same row objects (new metadata) are not a refresh.
-  // A launch-group chart compares its dispatches, not its rebuilt medians;
-  // a summary chart its drawn pairs (`shown`, from full data when zoomed).
-  const sourceRows = spec.dispatches ?? spec.rows ?? spec.shown ?? spec.pairs;
+  // A summary chart compares its drawn pairs (`shown`, from full data when
+  // zoomed).
+  const sourceRows = spec.rows ?? spec.shown ?? spec.pairs;
   const shownRows = useRef(sourceRows);
   useLayoutEffect(() => {
     const previous = shownRows.current;
@@ -529,17 +531,17 @@ export function PlotCanvas({
       ? hover
       : null;
   const point = active && points[active.index];
-  // One marker per X with unavailable results; in a launch-group chart, a
-  // status shared by several dispatches is listed once with its count.
+  // One marker per X with unavailable results; a launch sum lists each
+  // status of its launches once, with the number of launches that have it.
   // A zoomed view drops the markers it leaves out.
   const markers = drawing?.xPosition
     ? Array.from(
-        Map.groupBy(sourceRows, spec.xOf ?? ((row) => row.x)),
+        Map.groupBy(sourceRows, (row) => row.x),
         ([x, rows]) => {
           const marked = rows.flatMap((row) =>
-            spec.series
-              .filter((curve) => isMarked(row, curve.id))
-              .map((curve) => ({curve, status: row.statuses[curve.id]})),
+            spec.series.flatMap((curve) =>
+              rowMarks(row, curve.id).map((mark) => ({curve, row, ...mark})),
+            ),
           );
           const xFraction = drawing.xPosition(x);
           if (!marked.length || xFraction === null) return null;
@@ -547,18 +549,21 @@ export function PlotCanvas({
             marked.find(({status}) => status.state !== 'running') ?? marked[0];
           const {state, symbol} = main.status;
           const lines = new Map();
-          for (const {curve, status} of marked) {
+          for (const {curve, row, status, launches} of marked) {
             const line =
               curve.name +
               ' · ' +
               visibleStates.get(status.state).label +
               (status.reason ? ' · ' + status.reason : '');
-            lines.set(line, (lines.get(line) ?? 0) + 1);
+            const entry = lines.get(line) ?? {launches: 0, of: 0};
+            entry.launches += launches;
+            entry.of += row.launches?.count ?? 0;
+            lines.set(line, entry);
           }
           const message = [
-            spec.xLabel + ' = ' + x,
-            ...Array.from(lines, ([line, n]) =>
-              n > 1 ? line + ' · ' + n + ' dispatches' : line,
+            spec.xLabel + ' = ' + (spec.categories ? spec.categories[x] : x),
+            ...Array.from(lines, ([line, {launches, of}]) =>
+              of ? line + ' · ' + launches + ' of ' + of + ' launches' : line,
             ),
           ].join('\n');
           return {
@@ -777,11 +782,11 @@ export function PlotCanvas({
 function CurvePlot({
   plotKey,
   rows,
-  dispatches,
-  launchOrdinal,
   curves,
   series,
   xLabel,
+  yLabel,
+  categories,
   unit,
   title,
   anchor,
@@ -792,44 +797,29 @@ function CurvePlot({
   const {close} = usePoints();
   const spec = useMemo(() => {
     const measures = curves
-      .flatMap((curve) =>
-        rows.flatMap((row) => [
-          row.values[curve.id],
-          ...(row.launches?.curves[curve.id]?.bands.flat() ?? []),
-        ]),
-      )
+      .flatMap((curve) => rows.map((row) => row.values[curve.id]))
       .filter(Number.isFinite);
     const bounds = valueBounds(measures);
-    // A launch-ordinal chart is drawn over the launch ordinal, linear by
-    // default, with one line per kernel.
-    const ordinal = launchOrdinal
-      ? {
-          xOf: (row) => parseLaunch(row.non_scaling_params).ordinal,
-          lineOf: (row) => parseLaunch(row.non_scaling_params).kernel,
-        }
-      : {};
-    const xOf = ordinal.xOf ?? ((row) => row.x);
-    const canLog = {x: xOf(rows[0]) > 0, y: bounds !== null && bounds.min > 0};
+    // A categorical axis is linear.
+    const canLog = {x: !categories && rows[0].x > 0, y: bounds !== null && bounds.min > 0};
     const scales = {
-      x:
-        canLog.x &&
-        (preferences?.x ?? (!launchOrdinal && preferLogScale(rows.map(xOf)))),
+      x: canLog.x && (preferences?.x ?? preferLogScale(rows.map((row) => row.x))),
       y: canLog.y && (preferences?.y ?? preferLogScale(measures)),
     };
     return {
       kind: 'curve',
       rows,
-      dispatches,
-      ...ordinal,
       curves,
       series,
       xLabel,
+      yLabel,
+      categories,
       unit,
       bounds,
       scales,
       canLog,
     };
-  }, [rows, dispatches, launchOrdinal, curves, series, xLabel, unit, preferences]);
+  }, [rows, curves, series, xLabel, yLabel, categories, unit, preferences]);
   const controls = (
     <div className="scale-group" role="group" aria-label="Axis scales">
       {['x', 'y'].map((axis) => (
@@ -841,9 +831,9 @@ function CurvePlot({
             aria-pressed={spec.scales[axis]}
             title={
               !spec.canLog[axis]
-                ? 'Log scale requires positive ' +
-                  axis.toUpperCase() +
-                  ' values'
+                ? axis === 'x' && categories
+                  ? 'Log scale requires a numeric X axis'
+                  : 'Log scale requires positive ' + axis.toUpperCase() + ' values'
                 : undefined
             }
             onClick={() => {
@@ -872,31 +862,57 @@ function CurvePlot({
     </div>
   );
 }
-// The heading of a launch-ordinal chart: its parameters without `launch`,
-// then the scaling parameter at the chart's x.
-function ordinalLabel(row, meta, order = Object.keys(row.non_scaling_params)) {
-  const {launch: _launch, ...rest} = row.non_scaling_params;
-  const scaling = meta.scaling_param;
-  return parameterLabel({...rest, [scaling]: row.x}, meta.params, [
-    ...order.filter((key) => key !== scaling),
-    scaling,
-  ]);
+
+const unitLabel = (name, unit) => displayName(name) + (unit ? ' (' + unit + ')' : '');
+
+// The heading of a chart: its kernel, if its points are launches, and the
+// parameters its plots share.
+function chartLabel(chart, meta, order) {
+  const label = parameterLabel(chart.params, meta.params, order);
+  if (chart.kernel === null) return label;
+  return Object.keys(chart.params).length ? chart.kernel + ' · ' + label : chart.kernel;
 }
-// `series` is every series of the benchmark (file source). With `paged`
-// (API source), `series` is only the current page of `count` series, `wide`
-// is the server's benchmark-wide {count, stats} (absent until it loads),
-// series pairs come from their rows, and `parameterOrder` is the declaration
-// order of the parameters.
+
+// The promotion selector of a benchmark: none, or one of its non-scaling
+// parameters, which becomes the X axis of its charts.
+function PromoteSelect({benchmark, params, promote, onPromote}) {
+  if (!params.length || !onPromote) return null;
+  return (
+    <NativeSelect
+      className="promote-select"
+      size="xs"
+      label="X axis"
+      aria-label={'X axis of ' + displayName(benchmark)}
+      value={promote ?? ''}
+      onChange={(event) => onPromote(event.currentTarget.value)}
+      data={[
+        {value: '', label: 'Scaling parameter'},
+        ...params.map((key) => ({value: key, label: 'Slope by ' + displayName(key)})),
+      ]}
+    />
+  );
+}
+
+// `charts` (groupCharts) are every chart of the benchmark (file source), or
+// with `paged` (API source) only the current page of `count` charts; `wide`
+// is the server's benchmark-wide {count, stats} (absent until it loads).
+// A chart's plots carry either their raw `points` and comparison `pairs`
+// (file source) or their chart `rows` and error `totals` by unit (API
+// source). `parameterOrder` is the declaration order of the parameters.
+// `promote` is the promoted parameter or null, and `onPromote(choice)`
+// records a choice of the selector ('' for none).
 export function Benchmark({
   id,
   groupId,
-  series: sourceSeries,
-  count = sourceSeries.length,
+  charts: sourceCharts,
+  count = sourceCharts.length,
   meta,
   pairs,
   paged = false,
   wide,
   parameterOrder,
+  promote = null,
+  onPromote,
   theme,
   preferences,
   setPreference,
@@ -904,7 +920,7 @@ export function Benchmark({
   setPagination,
 }) {
   const window = pageWindow(count, pagination, 6);
-  const {request} = usePoints();
+  const {request, close} = usePoints();
   const benchmarkWide = useMemo(
     () =>
       paged
@@ -912,7 +928,9 @@ export function Benchmark({
         : {count: pairs.length, stats: errorStats(pairs)},
     [paged, wide, pairs],
   );
-  const series = useMemo(() => {
+  const scaling = meta.scaling_param;
+  const promotable = (parameterOrder ?? Object.keys(meta.params)).filter((key) => key !== scaling);
+  const charts = useMemo(() => {
     const curves = Object.entries(meta.values)
       .map(([id, info], i) => ({
         id,
@@ -925,72 +943,66 @@ export function Benchmark({
       .sort((a, b) => a.layer - b.layer);
     const units = Map.groupBy(curves, (curve) => curve.unit);
     const visible = paged
-      ? sourceSeries
-      : sourceSeries.slice(window.start, window.end);
-    return visible.map(
-      ({
-        parameters,
-        rows,
-        pairs: groupPairs = comparisonPairs(rows, {[id]: meta}),
-        launchOrdinal = false,
-      }) => {
-        const group = launchOrdinal
-          ? [...rows].sort(
-              (a, b) =>
-                parseLaunch(a.non_scaling_params).ordinal -
-                parseLaunch(b.non_scaling_params).ordinal,
-            )
-          : [...rows].sort((a, b) => a.x - b.x);
-        const grouped = isLaunchGroup(group[0].non_scaling_params);
-        return {
-          parameters,
-          launchOrdinal,
-          label: launchOrdinal
-            ? ordinalLabel(group[0], meta, parameterOrder)
-            : parameterLabel(
-                chartParams(group[0].non_scaling_params),
-                meta.params,
-                parameterOrder,
-              ),
-          plots: Array.from(units, ([unit, comparable]) => {
-            const plotted = group.filter((row) =>
-              comparable.some(
-                (curve) =>
-                  Number.isFinite(row.values[curve.id]) ||
-                  isMarked(row, curve.id),
-              ),
-            );
-            // Statistics always use every dispatch pair, never the medians.
-            const pairs = groupPairs.filter((pair) => pair.unit === unit);
-            return {
-              unit,
-              comparable,
-              active: comparable.filter((curve) =>
-                group.some((row) => Number.isFinite(row.values[curve.id])),
-              ),
-              rows: grouped
-                ? launchGroupRows(plotted, comparable, pairs)
-                : plotted,
-              dispatches: grouped ? plotted : undefined,
-              pairs,
-              key: JSON.stringify([rows[0].group, id, parameters, unit]),
-            };
-          }).filter((plot) => plot.rows.length),
-        };
-      },
-    );
-  }, [sourceSeries, paged, window.start, window.end, meta, theme, id, parameterOrder]);
+      ? sourceCharts
+      : sourceCharts.slice(window.start, window.end);
+    return visible.map((chart) => {
+      // Sums and error totals of the visible charts only (file source).
+      const sources = chart.plots.map((plot) => ({
+        ...plot,
+        rows: plot.rows ?? summedRows(plot.points, true),
+        totals: plot.totals ?? unitErrorTotals(plot.pairs),
+      }));
+      const axis = promote ? promotedAxis(sources, promote) : null;
+      return {
+        parameters: chart.parameters,
+        label: chartLabel(chart, meta, parameterOrder),
+        categories: axis?.categories ?? null,
+        plots: Array.from(units, ([unit, comparable]) => {
+          const rows = promote
+            ? promotedRows(sources, promote, comparable, axis)
+            : sources[0].rows.filter((row) =>
+                comparable.some(
+                  (curve) => Number.isFinite(row.values[curve.id]) || isMarked(row, curve.id),
+                ),
+              );
+          // Statistics always use every raw comparison, never sums or slopes.
+          const totals = mergeErrorTotals(
+            sources.map(({totals}) => (Object.hasOwn(totals, unit) ? totals[unit] : [0, 0, 0])),
+          );
+          return {
+            unit,
+            comparable,
+            active: comparable.filter((curve) =>
+              rows.some((row) => Number.isFinite(row.values[curve.id])),
+            ),
+            rows,
+            totals,
+            key: JSON.stringify([groupId, id, chart.parameters, unit]),
+          };
+        }).filter((plot) => plot.rows.length),
+      };
+    });
+  }, [sourceCharts, paged, window.start, window.end, meta, theme, id, groupId, parameterOrder, promote]);
   // A requested point whose chart this loaded page lacks, or draws without
   // the requested unit (its plot gone): the request falls back.
   useEffect(() => {
     if (!paged || !request || request.group !== groupId || request.benchmark !== id) return;
-    const chart = series.find((group) => group.parameters === request.chartKey);
+    const chart = charts.find((chart) => chart.parameters === request.chartKey);
     if (!chart?.plots.some((plot) => plot.unit === request.unit)) request.missing();
-  }, [paged, request, groupId, id, series]);
+  }, [paged, request, groupId, id, charts]);
   const anchor = benchmarkAnchor(groupId, id);
-  const axisUnit = meta.params[meta.scaling_param].unit;
-  const xLabel =
-    displayName(meta.scaling_param) + (axisUnit ? ' (' + axisUnit + ')' : '');
+  const scalingUnit = meta.params[scaling].unit;
+  const xLabel = promote
+    ? unitLabel(promote, meta.params[promote].unit)
+    : unitLabel(scaling, scalingUnit);
+  // A slope's unit: the value's per the scaling parameter's.
+  const yLabel = (plot) => {
+    if (!promote) return undefined;
+    const value = displayUnit(plot.unit);
+    const unit = scalingUnit ? (value || '1') + '/' + scalingUnit : value;
+    const of = plot.active.length === 1 ? plot.active[0].name : 'values';
+    return 'slope of ' + of + ' vs ' + displayName(scaling) + (unit ? ' (' + unit + ')' : '');
+  };
   return (
     <Paper
       component="article"
@@ -1010,6 +1022,15 @@ export function Benchmark({
           <Stats entries={benchmarkWide.stats} count={benchmarkWide.count} />
         </div>
       )}
+      <PromoteSelect
+        benchmark={id}
+        params={promotable}
+        promote={promote}
+        onPromote={(choice) => {
+          close();
+          onPromote(choice);
+        }}
+      />
       <PageControls
         label={'Series for ' + displayName(id)}
         noun="series"
@@ -1019,28 +1040,28 @@ export function Benchmark({
         onChange={setPagination}
       />
       <div className="series-grid">
-        {series.map((group) => (
+        {charts.map((chart) => (
           <Paper
             component="section"
             withBorder
             className="series"
-            key={group.parameters}
+            key={chart.parameters}
           >
-            <h3>{group.label}</h3>
-            {group.plots.map((plot) => {
-              const anchor = chartAnchor(groupId, id, group.parameters, plot.unit);
-              const title = displayName(id) + ' · ' + group.label +
-                (group.plots.length > 1 ? ' · ' + displayUnit(plot.unit) : '');
+            <h3>{chart.label}</h3>
+            {chart.plots.map((plot) => {
+              const anchor = chartAnchor(groupId, id, chart.parameters, plot.unit);
+              const title = displayName(id) + ' · ' + chart.label +
+                (chart.plots.length > 1 ? ' · ' + displayUnit(plot.unit) : '');
               return (
                 <div className="series-plot report-anchor" id={anchor} key={plot.unit}>
                   <CurvePlot
                     plotKey={plot.key}
                     rows={plot.rows}
-                    dispatches={plot.dispatches}
-                    launchOrdinal={group.launchOrdinal}
                     curves={plot.active}
                     series={plot.comparable}
-                    xLabel={group.launchOrdinal ? 'launch' : xLabel}
+                    xLabel={xLabel}
+                    yLabel={yLabel(plot)}
+                    categories={chart.categories}
                     unit={plot.unit}
                     title={title}
                     anchor={anchor}
@@ -1048,10 +1069,7 @@ export function Benchmark({
                     preferences={preferences.get(plot.key)}
                     setPreference={setPreference}
                   />
-                  <PlotDetails
-                    entries={errorStats(plot.pairs)}
-                    count={plot.pairs.length}
-                  >
+                  <PlotDetails entries={totalStats(plot.totals)} count={plot.totals[0]}>
                     <Legend curves={plot.active} />
                   </PlotDetails>
                 </div>
@@ -1063,6 +1081,7 @@ export function Benchmark({
     </Paper>
   );
 }
+
 function Scatter({
   scope,
   pairs,

@@ -60,8 +60,10 @@ export function comparisonPairs(rows, benchmarks) {
   return pairs.filter((p) => Number.isFinite(p.signedError));
 }
 
-export function errorStats(pairs) {
-  if (!pairs.length) return [];
+// The absolute signed errors of `pairs` as mergeable totals: [count, sum,
+// max]. errorStats formats them; a chart drawn from several sources (a
+// paged plot, a promoted chart) merges theirs with mergeErrorTotals.
+export function errorTotals(pairs) {
   let total = 0,
     max = 0;
   for (const pair of pairs) {
@@ -69,11 +71,43 @@ export function errorStats(pairs) {
     total += error;
     max = Math.max(max, error);
   }
-  const mean = total / pairs.length;
+  return [pairs.length, total, max];
+}
+
+export function mergeErrorTotals(list) {
+  return list.reduce(
+    ([count, total, max], [n, sum, most]) => [count + n, total + sum, Math.max(max, most)],
+    [0, 0, 0],
+  );
+}
+
+// errorTotals of `pairs` by unit, keyed by unit (producer-chosen).
+export function unitErrorTotals(pairs) {
+  const totals = Object.create(null);
+  for (const [unit, unitPairs] of Map.groupBy(pairs, (pair) => pair.unit))
+    totals[unit] = errorTotals(unitPairs);
+  return totals;
+}
+
+// unitErrorTotals merged over `list` (of the same or different plots).
+export function mergeUnitTotals(list) {
+  const merged = Object.create(null);
+  for (const totals of list)
+    for (const [unit, value] of Object.entries(totals ?? {}))
+      merged[unit] = mergeErrorTotals([merged[unit] ?? [0, 0, 0], value]);
+  return merged;
+}
+
+export function totalStats([count, total, max]) {
+  if (!count) return [];
   return [
-    ['Average error', mean.toFixed(2) + '%'],
+    ['Average error', (total / count).toFixed(2) + '%'],
     ['Max error', max.toFixed(2) + '%'],
   ];
+}
+
+export function errorStats(pairs) {
+  return totalStats(errorTotals(pairs));
 }
 
 export function averageRanks(values) {
@@ -261,74 +295,6 @@ export function pairDescription(pair, extra = {}) {
   return pointDescription(pair.point, [pair], extra);
 }
 
-// The parameters that name a point's chart: its non_scaling_params, without
-// `launch` when it has a `launch_group`, so that repeated launches of one
-// group share a chart and each launch stays a separate row. The hosted API
-// applies the same rule in SQL (`chartKey` in netlify/lib/api.js).
-export function chartParams(params) {
-  if (!Object.hasOwn(params, 'launch_group')) return params;
-  const {launch: _launch, ...rest} = params;
-  return rest;
-}
-
-export const isLaunchGroup = (params) => Object.hasOwn(params, 'launch_group');
-
-// A `launch` label that names a global launch ordinal and a kernel, like
-// "#912 nw_kernel2": {ordinal, kernel}, else null. `s`: `.` matches any
-// character, as in the SQL regex (`launchLabel` in netlify/lib/api.js).
-export function parseLaunch(params) {
-  const match =
-    typeof params.launch === 'string' && /^#([0-9]+) (.+)$/s.exec(params.launch);
-  return match ? {ordinal: Number(match[1]), kernel: match[2]} : null;
-}
-
-// The group × benchmark pairs, as JSON([group, benchmark]), whose charts are
-// launch-ordinal: every row has an ordinal `launch` label and no
-// `launch_group`, and for some combination of the other parameters the
-// number of launches differs between x values: the launch count varies with
-// the scaling value (a count that depends only on other parameters, like
-// SRAD's iterations, does not). Such a benchmark gets one chart per
-// (parameters without `launch`, x), drawn over the launch ordinal. `rows`
-// are visible rows. The hosted API applies the same rule in SQL (`launchOrdinalCharts`).
-export function launchOrdinalBenchmarks(rows) {
-  const benchmarks = new Map();
-  for (const row of rows) {
-    const id = JSON.stringify([row.group, row.benchmark]);
-    if (!benchmarks.has(id)) benchmarks.set(id, {ordinal: true, launches: new Map()});
-    const benchmark = benchmarks.get(id);
-    const params = row.non_scaling_params;
-    if (!benchmark.ordinal) continue;
-    if (isLaunchGroup(params) || !parseLaunch(params)) {
-      benchmark.ordinal = false;
-      continue;
-    }
-    const {launch, ...rest} = params;
-    const key = JSON.stringify(Object.entries(rest).sort());
-    if (!benchmark.launches.has(key)) benchmark.launches.set(key, new Map());
-    const perX = benchmark.launches.get(key);
-    if (!perX.has(row.x)) perX.set(row.x, new Set());
-    perX.get(row.x).add(launch);
-  }
-  const ordinal = new Set();
-  for (const [id, {ordinal: candidate, launches}] of benchmarks)
-    if (
-      candidate &&
-      [...launches.values()].some(
-        (perX) => new Set([...perX.values()].map((set) => set.size)).size > 1,
-      )
-    )
-      ordinal.add(id);
-  return ordinal;
-}
-
-// Shaded percentile bands of launch-group charts, outermost first: the
-// [low, high] quantiles and the dispatches an X needs to draw the level.
-export const launchBands = [
-  {low: 0.02, high: 0.98, minimum: 50},
-  {low: 0.1, high: 0.9, minimum: 10},
-  {low: 0.25, high: 0.75, minimum: 4},
-];
-
 // Linearly interpolated quantile of ascending values.
 export function quantile(sorted, q) {
   const position = q * (sorted.length - 1);
@@ -337,80 +303,244 @@ export function quantile(sorted, q) {
   return sorted[low] + (sorted[high] - sorted[low]) * (position - low);
 }
 
-// The drawn rows of one unit's plot of a launch-group chart: one row per X of
-// `rows` (the dispatches, sorted by x) whose values are medians. `pairs` are
-// the chart's comparison pairs of that unit (comparisonPairs). A curve's
-// median and bands at an X are taken over its dispatches with a valid pair:
-// a simulated curve over the pairs with its reference, a measured curve over
-// the union of the pairs it is the reference of, so a measured-versus-
-// simulated curve pair uses one dispatch set. A curve without valid pairs at
-// that X (hardware-only, untagged, or unpaired results) uses every dispatch
-// with a finite value. `curves` carry their series metadata (name, unit,
-// role). `launches` keeps the dispatches, the paired count of every
-// comparison of `curves` at that X (0 when none paired), and, per curve, the
-// sorted values and band ranges (null below a level's minimum).
-export function launchGroupRows(rows, curves, pairs) {
-  const pairsAt = Map.groupBy(pairs, (pair) => pair.point.x);
-  const configured = seriesComparisons(curves.map((curve) => [curve.id, curve]));
-  return Array.from(Map.groupBy(rows, (row) => row.x), ([x, dispatches]) => {
-    const paired = new Map();
-    const found = Map.groupBy(pairsAt.get(x) ?? [], (pair) => pair.id);
-    const comparisons = configured.map(({pairId, name}) => ({
-      id: pairId,
-      name,
-      count: found.get(pairId)?.length ?? 0,
-    }));
-    for (const [id, list] of found) {
-      const [reference, simulated] = JSON.parse(id);
-      paired.set(simulated, new Map(list.map((pair) => [pair.point, pair.prediction])));
-      if (!paired.has(reference)) paired.set(reference, new Map());
-      for (const pair of list) paired.get(reference).set(pair.point, pair.actual);
-    }
-    // Series keys are producer-chosen (`__proto__`).
-    const values = Object.create(null);
-    const sets = Object.create(null);
-    for (const curve of curves) {
-      const sorted = (
-        paired.has(curve.id)
-          ? [...paired.get(curve.id).values()]
-          : dispatches.map((row) => row.values[curve.id]).filter(Number.isFinite)
-      ).sort((a, b) => a - b);
-      if (!sorted.length) continue;
-      values[curve.id] = quantile(sorted, 0.5);
-      sets[curve.id] = {
-        sorted,
-        bands: launchBands.map(({low, high, minimum}) =>
-          sorted.length >= minimum ? [quantile(sorted, low), quantile(sorted, high)] : null,
-        ),
-      };
-    }
-    const first = dispatches[0];
-    return {
-      group: first.group,
-      benchmark: first.benchmark,
-      x,
-      non_scaling_params: chartParams(first.non_scaling_params),
-      values,
-      launches: {rows: dispatches, comparisons, curves: sets},
-    };
-  });
+const own = (object, key) => (object && Object.hasOwn(object, key) ? object[key] : undefined);
+
+// The name of a plot within its benchmark and group: its parameters, and its
+// kernel when its points are launches. Points without `launch` keep the key
+// of their parameters alone, so their chart links stay as they were.
+export function plotKey(params, kernel = null) {
+  const entries = Object.entries(params).sort();
+  return JSON.stringify(kernel === null ? entries : [entries, kernel]);
 }
 
-// Build once per data revision. Off-page series keep only row/pair references;
-// their sorting, plot specifications and canvases are created when visited.
-export function indexReport(data, benchmarks) {
-  const rows = data.filter(isVisibleRow);
-  const pairs = comparisonPairs(rows, benchmarks);
-  const groups = new Map();
-  const ordinal = launchOrdinalBenchmarks(rows);
-  const isOrdinal = (point) => ordinal.has(JSON.stringify([point.group, point.benchmark]));
-  // A launch-ordinal chart is one (parameters without `launch`, x).
-  const parameterKey = (point) => {
-    if (!isOrdinal(point))
-      return JSON.stringify(Object.entries(chartParams(point.non_scaling_params)).sort());
-    const {launch: _launch, ...rest} = point.non_scaling_params;
-    return JSON.stringify([Object.entries(rest).sort(), point.x]);
+// The chart row of one plot at one x, from its points there. A point
+// without `launch` is its own row. Launches are summed: each series is the
+// sum over the launches at this x, or null (unavailable) when any launch
+// lacks a finite value for it; a series no launch mentions is left out. An
+// unavailable sum carries the status of one launch that has a drawn status
+// (one that is not `running` if any), so it is marked like a point, and
+// `launches` gives the launch count, the unavailable launches per series
+// and, per series, the drawn statuses as [state, reason, symbol, launches].
+// With `keep`, `launches.rows` keeps the points, in launch order.
+export function launchSum(points, keep = false) {
+  if (points.length === 1 && !points[0].launch) return points[0];
+  const ordered = [...points].sort((a, b) => (a.launch?.index ?? 0) - (b.launch?.index ?? 0));
+  const [first] = ordered;
+  // Series keys are producer-chosen (`__proto__`).
+  const values = Object.create(null);
+  const statuses = Object.create(null);
+  const unavailable = Object.create(null);
+  const marks = Object.create(null);
+  const ids = new Set();
+  for (const point of ordered) {
+    for (const id of Object.keys(point.values)) ids.add(id);
+    for (const id of Object.keys(point.statuses ?? {})) ids.add(id);
+  }
+  for (const id of ids) {
+    let sum = 0,
+      missing = 0;
+    const tally = new Map();
+    for (const point of ordered) {
+      const value = own(point.values, id);
+      if (Number.isFinite(value)) {
+        sum += value;
+        continue;
+      }
+      missing++;
+      const status = own(point.statuses, id);
+      if (!status || !visibleStates.has(status.state)) continue;
+      const key = JSON.stringify([status.state, status.reason ?? null, status.symbol ?? null]);
+      tally.set(key, (tally.get(key) ?? 0) + 1);
+    }
+    if (!missing) {
+      values[id] = sum;
+      continue;
+    }
+    values[id] = null;
+    unavailable[id] = missing;
+    if (!tally.size) continue;
+    marks[id] = Array.from(tally, ([key, n]) => [...JSON.parse(key), n]);
+    const [state, reason, symbol] = marks[id].find(([state]) => state !== 'running') ?? marks[id][0];
+    statuses[id] = {state, ...(reason !== null && {reason}), ...(symbol !== null && {symbol})};
+  }
+  const row = {
+    group: first.group,
+    benchmark: first.benchmark,
+    x: first.x,
+    non_scaling_params: first.non_scaling_params,
+    ...(first.launch && {launch: {kernel: first.launch.kernel}}),
+    values,
+    ...(Object.keys(statuses).length > 0 && {statuses}),
+    launches: {count: ordered.length, unavailable, marks, ...(keep && {rows: ordered})},
   };
+  return row;
+}
+
+// The chart rows of one plot's points: one launchSum per x, in x order,
+// without rows that draw nothing (isVisibleRow).
+export function summedRows(points, keep = false) {
+  return Array.from(Map.groupBy(points, (point) => point.x), ([, atX]) => launchSum(atX, keep))
+    .filter(isVisibleRow)
+    .sort((a, b) => a.x - b.x);
+}
+
+// The unavailable results to mark for curve `id` of a chart row: each drawn
+// status with the number of launches (1 for a point) that have it.
+export function rowMarks(row, id) {
+  if (!isMarked(row, id)) return [];
+  if (!row.launches) return [{status: row.statuses[id], launches: 1}];
+  return (own(row.launches.marks, id) ?? []).map(([state, reason, symbol, launches]) => ({
+    status: {state, ...(reason !== null && {reason}), ...(symbol !== null && {symbol})},
+    launches,
+  }));
+}
+
+// Ordinary least squares of y on x over `points` ([x, y], finite): {slope,
+// intercept, n}, or null with fewer than 2 points or a single distinct x.
+export function linearFit(points) {
+  const n = points.length;
+  if (n < 2) return null;
+  let sx = 0,
+    sy = 0;
+  for (const [x, y] of points) {
+    sx += x;
+    sy += y;
+  }
+  const mx = sx / n,
+    my = sy / n;
+  let sxx = 0,
+    sxy = 0;
+  for (const [x, y] of points) {
+    sxx += (x - mx) * (x - mx);
+    sxy += (x - mx) * (y - my);
+  }
+  if (sxx === 0) return null;
+  const slope = sxy / sxx;
+  return {slope, intercept: my - slope * mx, n};
+}
+
+// Every promoted value of a promoted chart's plots, and the axis they make:
+// numeric when every value is a finite number (`position(value)` is the
+// value), else categorical (`position(value)` is the index of the value's
+// text among the sorted distinct texts, `categories`).
+export function promotedAxis(plots, promote) {
+  const values = plots.map((plot) => own(plot.params, promote));
+  if (values.every((value) => typeof value === 'number' && Number.isFinite(value)))
+    return {categories: null, position: (value) => value};
+  const categories = [...new Set(values.map(String))].sort((a, b) =>
+    a.localeCompare(b, 'en', {numeric: true}),
+  );
+  const index = new Map(categories.map((text, i) => [text, i]));
+  return {categories, position: (value) => index.get(String(value))};
+}
+
+// The rows of a promoted chart: one per plot (`plots`, each {params, rows}
+// with its chart rows from summedRows), at X = the plot's value of
+// `promote` (promotedAxis), whose value of each curve in `curves` is the
+// slope of the linearFit of that curve's finite values over the scaling
+// value x. A plot without a slope for any curve gives no row. `promoted`
+// keeps the parameter, the plot's rows and each curve's fit.
+export function promotedRows(plots, promote, curves, axis = promotedAxis(plots, promote)) {
+  const rows = [];
+  for (const plot of plots) {
+    const values = Object.create(null);
+    const fits = Object.create(null);
+    for (const {id} of curves) {
+      const fit = linearFit(
+        plot.rows
+          .map((row) => [row.x, own(row.values, id)])
+          .filter(([, value]) => Number.isFinite(value)),
+      );
+      if (!fit) continue;
+      values[id] = fit.slope;
+      fits[id] = fit;
+    }
+    if (!Object.keys(values).length) continue;
+    const [first] = plot.rows;
+    const value = own(plot.params, promote);
+    rows.push({
+      group: first.group,
+      benchmark: first.benchmark,
+      x: axis.position(value),
+      non_scaling_params: plot.params,
+      ...(first.launch && {launch: {kernel: first.launch.kernel}}),
+      values,
+      promoted: {param: promote, value, rows: plot.rows, fits},
+    });
+  }
+  return rows.sort((a, b) => a.x - b.x);
+}
+
+// The promoted parameter of a benchmark (`meta`): the viewer's `choice`
+// when one was made (a parameter, or '' for none), else the benchmark's
+// declared default `promote`, else none (null). Only a declared parameter
+// other than the scaling parameter can be promoted.
+export function promotedParam(choice, meta) {
+  const chosen = choice === undefined ? (meta.promote ?? '') : choice;
+  return chosen && Object.hasOwn(meta.params, chosen) && chosen !== meta.scaling_param
+    ? chosen
+    : null;
+}
+
+// The promoted parameter that a chart name (groupCharts `parameters`, or a
+// hosted chart_key) carries, or null: promoted names are [parameters,
+// kernel, parameter].
+export function chartPromote(parameters) {
+  let name;
+  try {
+    name = JSON.parse(parameters);
+  } catch {
+    return null;
+  }
+  return Array.isArray(name) && name.length === 3 && typeof name[2] === 'string'
+    ? name[2]
+    : null;
+}
+
+// The charts of one benchmark's plots ({params, kernel, ...}, in display
+// order): each plot is its own chart, named by its plotKey, unless
+// `promote` names a parameter; then the plots that differ only in it share
+// a chart, named by the other parameters, the kernel and the parameter.
+// Each chart has `parameters` (its name), `params` (the parameters its
+// plots share), `kernel` and `plots`, in first-appearance order.
+export function groupCharts(plots, promote = null) {
+  const charts = new Map();
+  for (const plot of plots) {
+    const kernel = plot.kernel ?? null;
+    let params = plot.params,
+      key;
+    if (promote) {
+      const {[promote]: _promoted, ...rest} = plot.params;
+      params = rest;
+      key = JSON.stringify([Object.entries(rest).sort(), kernel, promote]);
+    } else key = plotKey(plot.params, kernel);
+    if (!charts.has(key)) charts.set(key, {parameters: key, params, kernel, plots: []});
+    charts.get(key).plots.push(plot);
+  }
+  return [...charts.values()];
+}
+
+// Build once per data revision. Each group lists its benchmarks, and each
+// benchmark its plots (one per non_scaling_params and launch kernel) with
+// their points and comparison pairs; charts, sums and slopes are built for
+// the visible page only (groupCharts, summedRows, promotedRows). A plot is
+// listed when one of its points draws something (isVisibleRow), with every
+// point, since an undrawn launch makes its sum unavailable.
+export function indexReport(data, benchmarks) {
+  const pairs = comparisonPairs(data.filter(isVisibleRow), benchmarks);
+  const groups = new Map();
+  const keyOf = (point) => plotKey(point.non_scaling_params, point.launch?.kernel ?? null);
+  // Plots and groups in the order of their first drawn point.
+  const drawn = new Set(
+    data.filter(isVisibleRow).map((point) => JSON.stringify([point.group, point.benchmark, keyOf(point)])),
+  );
+  const rows = [
+    ...data.filter(isVisibleRow),
+    ...data.filter(
+      (point) =>
+        !isVisibleRow(point) && drawn.has(JSON.stringify([point.group, point.benchmark, keyOf(point)])),
+    ),
+  ];
   for (const point of rows) {
     if (!groups.has(point.group))
       groups.set(point.group, {pairs: [], benchmarks: new Map()});
@@ -419,29 +549,30 @@ export function indexReport(data, benchmarks) {
       group.benchmarks.set(point.benchmark, {
         id: point.benchmark,
         pairs: [],
-        series: new Map(),
+        plots: new Map(),
       });
     const benchmark = group.benchmarks.get(point.benchmark);
-    const key = parameterKey(point);
-    if (!benchmark.series.has(key))
-      benchmark.series.set(
+    const key = keyOf(point);
+    if (!benchmark.plots.has(key))
+      benchmark.plots.set(key, {
         key,
-        isOrdinal(point)
-          ? {parameters: key, rows: [], pairs: [], launchOrdinal: true}
-          : {parameters: key, rows: [], pairs: []},
-      );
-    benchmark.series.get(key).rows.push(point);
+        params: point.non_scaling_params,
+        kernel: point.launch?.kernel ?? null,
+        points: [],
+        pairs: [],
+      });
+    benchmark.plots.get(key).points.push(point);
   }
   for (const pair of pairs) {
     const group = groups.get(pair.group);
     const benchmark = group.benchmarks.get(pair.point.benchmark);
     group.pairs.push(pair);
     benchmark.pairs.push(pair);
-    benchmark.series.get(parameterKey(pair.point)).pairs.push(pair);
+    benchmark.plots.get(keyOf(pair.point)).pairs.push(pair);
   }
   for (const group of groups.values()) {
     for (const benchmark of group.benchmarks.values())
-      benchmark.series = [...benchmark.series.values()];
+      benchmark.plots = [...benchmark.plots.values()];
     group.benchmarks = [...group.benchmarks.values()];
   }
   return {pairs, groups};
@@ -467,18 +598,22 @@ export const API_VERSION = 'v1';
 export const STALE_MS = 30 * 60_000;
 // Version of the summary response within API_VERSION, bumped when only the
 // summary changes (2: point_progress; 3: the CDF's log choice ignores exact
-// matches); part of the summary URL (`format=`)
-// and of its cache key, so cached old-format summaries are never served.
-export const SUMMARY_FORMAT = 3;
+// matches; 4: samples name a launch, plots their kernel); part of the
+// summary URL (`format=`) and of its cache key, so cached old-format
+// summaries are never served.
+export const SUMMARY_FORMAT = 4;
 // Version of the plots response within API_VERSION (2: pages charts, plots
-// carry `chart`; 3: launch-ordinal charts split plots by x and the response
-// says `launch_ordinal`); the viewer sends it as `format=` on every plots
-// request, so a cached immutable response of an older format is never
-// reused, and the Function rejects any other format.
-export const PLOTS_FORMAT = 3;
+// carry `chart`; 3: launch-ordinal charts; 4: plots carry `kernel` and
+// error totals, rows are launch sums unless `raw=1`, charts may be
+// promoted, and launch-group and launch-ordinal charts are gone); the
+// viewer sends it as `format=` on every plots request, so a cached
+// immutable response of an older format is never reused, and the Function
+// rejects any other format.
+export const PLOTS_FORMAT = 4;
 // Version of the pairs response within API_VERSION (`format=` on every
-// /pairs request, required, and part of its cache key).
-export const PAIRS_FORMAT = 1;
+// /pairs request, required, and part of its cache key; 2: samples name a
+// launch, plots their kernel).
+export const PAIRS_FORMAT = 2;
 
 // The groups the default Overview summary covers: those marked `headline`, or
 // every group when none is.
@@ -650,10 +785,12 @@ function scopePairs({rows, benchmarks, groups, overview}) {
     return pairList.of(pair.id, i);
   };
   pairs.forEach(pairOf);
-  // Columns of `chosen` comparisons, with each one's plot in `plots`.
+  // Columns of `chosen` comparisons, with each one's plot in `plots`: its
+  // group and benchmark indices, parameters and launch kernel (null for
+  // points without `launch`). `launch` is each comparison's launch index.
   const columns = (chosen) => {
     const plots = {};
-    const samples = {plot: [], x: [], pair: [], actual: [], prediction: []};
+    const samples = {plot: [], x: [], launch: [], pair: [], actual: [], prediction: []};
     for (const pair of chosen) {
       const {point} = pair;
       if (!(point.plot in plots))
@@ -661,9 +798,11 @@ function scopePairs({rows, benchmarks, groups, overview}) {
           groupIndex.get(point.group),
           benchmarkList.of(point.benchmark),
           point.non_scaling_params ?? null,
+          point.launch?.kernel ?? null,
         ];
       samples.plot.push(point.plot);
       samples.x.push(point.x);
+      samples.launch.push(point.launch?.index ?? null);
       samples.pair.push(pairOf(pair));
       samples.actual.push(pair.actual);
       samples.prediction.push(pair.prediction);
@@ -699,7 +838,8 @@ export function buildPairs(input) {
 // scope's groups. Returns `sample(limits)`, which assembles the summary with at
 // most `limits` sampled comparisons per chart; the exact part is computed once
 // and is the same for every limit. `plots[id][2]` holds the row's
-// non_scaling_params, or null when the rows carry none (the API fills them in).
+// non_scaling_params, or null when the rows carry none (the API fills them in),
+// and `plots[id][3]` its launch kernel, or null for points without `launch`.
 export function buildSummary(input) {
   const {groups, overview} = input;
   const {pairs, relabeled, seriesList, benchmarkList, pairList, columns} =
@@ -782,7 +922,7 @@ export function sampleDecoder(summary) {
   });
   const pair = (i) => {
     const info = legend[samples.pair[i]];
-    const [group, benchmark, params] = plots[samples.plot[i]];
+    const [group, benchmark, params, kernel] = plots[samples.plot[i]];
     const actual = samples.actual[i];
     const prediction = samples.prediction[i];
     const point = {
@@ -790,6 +930,7 @@ export function sampleDecoder(summary) {
       benchmark: benchmarks[benchmark],
       x: samples.x[i],
       non_scaling_params: params ?? {},
+      ...(kernel !== null && {launch: {kernel, index: samples.launch[i]}}),
       values: {[info.referenceKey]: actual, [info.simulatedKey]: prediction},
     };
     return {

@@ -1,0 +1,363 @@
+// Launches as a point property: sums per kernel, promotion (slopes), and
+// the removal of launch groups and launch ordinals (README, "Launches" and
+// "Promotion").
+import {MantineProvider} from '@mantine/core';
+import {fireEvent, render, screen, waitFor, within} from '@testing-library/react';
+import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {describe, expect, test} from 'vitest';
+import {Report} from '../site/App.jsx';
+import {PointDescription} from '../site/PointDetails.jsx';
+import * as model from '../site/model.js';
+import {
+  chartPromote,
+  groupCharts,
+  indexReport,
+  launchSum,
+  linearFit,
+  plotKey,
+  promotedAxis,
+  promotedParam,
+  promotedRows,
+  rowMarks,
+  summedRows,
+} from '../site/model.js';
+import {gaussianPoints, hwOf, launchReport, nwBenchmark, nwPoints, simOf, sradPoints} from './launch-fixture.js';
+
+const launch = (index, values, statuses) => ({
+  group: 'gpu',
+  benchmark: 'b',
+  x: 4,
+  non_scaling_params: {p: 1},
+  launch: {kernel: 'k', index},
+  values,
+  ...(statuses && {statuses}),
+});
+
+describe('launch sums', () => {
+  test('sum each series over the launches at one x', () => {
+    const row = launchSum([launch(2, {hw: 3, sim: 4}), launch(1, {hw: 1, sim: 2})]);
+    expect(row).toMatchObject({
+      group: 'gpu', benchmark: 'b', x: 4, non_scaling_params: {p: 1}, launch: {kernel: 'k'},
+    });
+    expect({...row.values}).toEqual({hw: 4, sim: 6});
+    expect('statuses' in row).toBe(false);
+    expect(row.launches).toEqual({count: 2, unavailable: {}, marks: {}});
+  });
+
+  test('make a series unavailable when any launch lacks a valid value, and count those launches', () => {
+    const row = launchSum(
+      [
+        launch(1, {hw: 1, sim: 2}),
+        launch(2, {hw: 3, sim: null}, {sim: {state: 'failed', reason: 'crash'}}),
+        launch(3, {hw: 5, sim: null}, {sim: {state: 'running'}}),
+        launch(4, {hw: 7}),
+        launch(5, {hw: 9, sim: null}, {sim: {state: 'failed', reason: 'crash'}}),
+        launch(6, {hw: 11, sim: Infinity}),
+      ],
+      true,
+    );
+    expect({...row.values}).toEqual({hw: 36, sim: null});
+    // Missing, null, non-finite and queued values all count as unavailable.
+    expect({...row.launches.unavailable}).toEqual({sim: 5});
+    // The marker shows a drawn status other than `running` if there is one.
+    expect({...row.statuses}).toEqual({sim: {state: 'failed', reason: 'crash'}});
+    expect(row.launches.marks.sim).toEqual([['failed', 'crash', null, 2], ['running', null, null, 1]]);
+    expect(rowMarks(row, 'sim')).toEqual([
+      {status: {state: 'failed', reason: 'crash'}, launches: 2},
+      {status: {state: 'running'}, launches: 1},
+    ]);
+    expect(rowMarks(row, 'hw')).toEqual([]);
+    // Kept launches are in index order.
+    expect(row.launches.rows.map((point) => point.launch.index)).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  test('leave queued-only sums undrawn and points without a launch unchanged', () => {
+    const queued = launchSum([launch(1, {hw: 1}), launch(2, {hw: null}, {hw: {state: 'queued'}})]);
+    expect(queued.values.hw).toBeNull();
+    expect('statuses' in queued).toBe(false);
+    expect(rowMarks(queued, 'hw')).toEqual([]);
+    const plain = {group: 'gpu', benchmark: 'b', x: 1, non_scaling_params: {}, values: {hw: 1}};
+    expect(launchSum([plain])).toBe(plain);
+    expect(rowMarks({...plain, values: {hw: null}, statuses: {hw: {state: 'timeout'}}}, 'hw')).toEqual([
+      {status: {state: 'timeout'}, launches: 1},
+    ]);
+    // summedRows drops rows that draw nothing and orders by x.
+    const rows = summedRows([
+      {...launch(1, {hw: 2}), x: 8},
+      launch(1, {hw: null}, {hw: {state: 'queued'}}),
+      {...launch(2, {hw: 3}), x: 8},
+    ]);
+    expect(rows.map((row) => [row.x, row.values.hw])).toEqual([[8, 5]]);
+  });
+
+  test('a file report has one plot per parameters and kernel, summed per x', () => {
+    const {benchmarks, data} = launchReport();
+    const nw = indexReport(data, benchmarks).groups.get('gpu').benchmarks[0];
+    expect(nw.plots.map((plot) => [plot.params.penalty, plot.kernel])).toEqual([
+      [1, 'nw_kernel1'], [1, 'nw_kernel2'], [10, 'nw_kernel1'], [10, 'nw_kernel2'],
+    ]);
+    const rows = summedRows(nw.plots[1].points);
+    // nw_kernel2 runs k = n/16 + 1 .. 2n/16 - 1.
+    expect(rows.map((row) => row.x)).toEqual([32, 48, 64]);
+    const ks = [5, 6, 7];
+    expect(rows[2].values).toEqual({
+      hw: ks.reduce((sum, k) => sum + hwOf(64, k), 0),
+      sim: ks.reduce((sum, k) => sum + simOf(64, k), 0),
+    });
+    expect(rows[2].launches.count).toBe(3);
+    // Pairs stay one per launch.
+    expect(nw.plots[1].pairs).toHaveLength(1 + 2 + 3);
+  });
+});
+
+describe('plot and chart names', () => {
+  test('a kernel is part of a plot name, and promotion names its parameter', () => {
+    expect(plotKey({b: 2, a: 1})).toBe('[["a",1],["b",2]]');
+    expect(plotKey({a: 1}, 'k')).toBe('[[["a",1]],"k"]');
+    const plots = [
+      {params: {p: 1, q: 'x'}, kernel: 'k1'},
+      {params: {p: 2, q: 'x'}, kernel: 'k1'},
+      {params: {p: 1, q: 'x'}, kernel: 'k2'},
+      {params: {p: 1, q: 'y'}, kernel: null},
+    ];
+    expect(groupCharts(plots).map((chart) => chart.plots.length)).toEqual([1, 1, 1, 1]);
+    const promoted = groupCharts(plots, 'p');
+    expect(promoted.map((chart) => [chart.params, chart.kernel, chart.plots.length])).toEqual([
+      [{q: 'x'}, 'k1', 2],
+      [{q: 'x'}, 'k2', 1],
+      [{q: 'y'}, null, 1],
+    ]);
+    expect(chartPromote(promoted[0].parameters)).toBe('p');
+    // Not promoted: entries (even three of them), objects, kernels.
+    for (const name of [plotKey({a: 1, b: 2, c: 3}), plotKey({a: 1}, 'k'), '{"a":1}', '[{"a":1},"k"]', 'not json'])
+      expect(chartPromote(name)).toBeNull();
+    expect(chartPromote('[{"a":1},null,"p"]')).toBe('p');
+  });
+
+  test('the promoted parameter: a choice, else the declared default, else none', () => {
+    const meta = {...nwBenchmark, promote: 'penalty'};
+    expect(promotedParam(undefined, meta)).toBe('penalty');
+    expect(promotedParam('', meta)).toBeNull();
+    expect(promotedParam(undefined, nwBenchmark)).toBeNull();
+    expect(promotedParam('penalty', nwBenchmark)).toBe('penalty');
+    // Never the scaling parameter or an undeclared one.
+    expect(promotedParam('n', meta)).toBeNull();
+    expect(promotedParam('missing', meta)).toBeNull();
+    expect(promotedParam(undefined, {...nwBenchmark, promote: 'n'})).toBeNull();
+  });
+});
+
+describe('slopes', () => {
+  test('ordinary least squares with at least two distinct x values', () => {
+    expect(linearFit([[1, 3], [2, 5], [3, 7]])).toEqual({slope: 2, intercept: 1, n: 3});
+    const fit = linearFit([[0, 1], [1, 2], [2, 2]]);
+    expect(fit.slope).toBeCloseTo(0.5);
+    expect(fit.intercept).toBeCloseTo(7 / 6);
+    expect(linearFit([[1, 3]])).toBeNull();
+    expect(linearFit([])).toBeNull();
+    expect(linearFit([[2, 3], [2, 5]])).toBeNull();
+  });
+
+  const plot = (p, rows) => ({params: {p, q: 1}, kernel: 'k', rows});
+  const row = (x, hw, sim) => ({group: 'g', benchmark: 'b', x, non_scaling_params: {}, values: {hw, sim}});
+  const curves = [{id: 'hw'}, {id: 'sim'}];
+
+  test('one point per plot at its promoted value, over valid values only', () => {
+    const plots = [
+      plot(10, [row(1, 2, 3), row(2, 4, null), row(3, 6, 9)]),
+      plot(2, [row(1, 1, 1), row(2, 1, 1)]),
+      // One valid x: no slope, so no point.
+      plot(5, [row(1, 1, 1), row(2, null, null)]),
+    ];
+    const rows = promotedRows(plots, 'p', curves);
+    expect(rows.map((r) => [r.x, {...r.values}])).toEqual([
+      [2, {hw: 0, sim: 0}],
+      [10, {hw: 2, sim: 3}],
+    ]);
+    expect(rows[1].promoted.fits.sim).toEqual({slope: 3, intercept: 0, n: 2});
+    expect(rows[1].promoted.rows).toBe(plots[0].rows);
+    expect(rows[1].non_scaling_params).toEqual({p: 10, q: 1});
+    expect(rows[1].launch).toBeUndefined();
+    // A series with fewer than 2 valid values is left out of its point.
+    const partial = promotedRows([plot(1, [row(1, 1, 1), row(2, 3, null)])], 'p', curves);
+    expect({...partial[0].values}).toEqual({hw: 2});
+  });
+
+  test('a categorical parameter gets a deterministic categorical axis', () => {
+    const plots = ['b10', 'b2', true, 'a'].map((p, i) => plot(p, [row(1, 0, 0), row(2, i, i)]));
+    const axis = promotedAxis(plots, 'p');
+    expect(axis.categories).toEqual(['a', 'b2', 'b10', 'true']);
+    const rows = promotedRows(plots, 'p', curves, axis);
+    expect(rows.map((r) => [r.x, r.promoted.value])).toEqual([[0, 'a'], [1, 'b2'], [2, 'b10'], [3, true]]);
+    // The same order whatever the plot order.
+    expect(promotedAxis([...plots].reverse(), 'p').categories).toEqual(axis.categories);
+    expect(promotedAxis([plot(3, []), plot(1.5, [])], 'p').categories).toBeNull();
+  });
+});
+
+describe('removed launch groupings', () => {
+  test('leave no code behind', () => {
+    for (const name of ['chartParams', 'isLaunchGroup', 'parseLaunch', 'launchOrdinalBenchmarks',
+      'launchBands', 'launchGroupRows'])
+      expect(name in model).toBe(false);
+    const sources = ['site/model.js', 'site/Charts.jsx', 'site/drawing.js', 'site/PointDetails.jsx',
+      'site/Hosted.jsx', 'site/App.jsx', 'site/csv.js', 'netlify/lib/api.js']
+      .map((file) => readFileSync(join(process.cwd(), file), 'utf8'))
+      .join('\n');
+    for (const pattern of [/launch_group/, /launch_ordinal/, /launchOrdinal/, /\bxOf\b/, /\blineOf\b/,
+      /non_scaling_params\.launch/, /dispatches/])
+      expect(sources).not.toMatch(pattern);
+  });
+
+  test('the schema declares launch and promote', () => {
+    const schema = JSON.parse(readFileSync(join(process.cwd(), 'data.schema.json'), 'utf8'));
+    expect(schema.$defs.point.properties.launch).toEqual({$ref: '#/$defs/launch'});
+    expect(schema.$defs.launch).toMatchObject({
+      required: ['kernel', 'index'],
+      additionalProperties: false,
+      properties: {index: {type: 'integer', minimum: 1}},
+    });
+    expect(schema.$defs.benchmark.properties.promote.type).toBe('string');
+  });
+});
+
+const mount = (snapshot) =>
+  render(
+    <MantineProvider>
+      <Report snapshot={snapshot} />
+    </MantineProvider>,
+  );
+const articles = () => screen.getAllByRole('article');
+const headings = (card) => [...card.querySelectorAll('.series h3')].map((h) => h.textContent);
+const pinned = () => document.querySelector('.point-detail-pinned');
+// Opens a <details> disclosure (jsdom does not toggle it on a click).
+function disclose(summary) {
+  const disclosure = summary.closest('details');
+  disclosure.open = true;
+  fireEvent(disclosure, new Event('toggle'));
+}
+
+describe('file viewer', () => {
+  test('charts sum launches per kernel, with launch details and counted markers', () => {
+    const data = [
+      ...nwPoints({unavailable: (n, k) => (n === 48 && k <= 2 ? {state: 'timeout'} : null)}),
+      ...sradPoints(),
+    ];
+    mount(launchReport(data));
+    fireEvent.click(screen.getByRole('tab', {name: 'GPU'}));
+    const [nw, srad] = articles();
+    expect(headings(nw)).toEqual([
+      'nw_kernel1 · penalty=1',
+      'nw_kernel2 · penalty=1',
+      'nw_kernel1 · penalty=10',
+      'nw_kernel2 · penalty=10',
+    ]);
+    expect(headings(srad)).toEqual(['srad_cuda_1 · iterations=1', 'srad_cuda_2 · iterations=1']);
+    const series = nw.querySelectorAll('.series')[0];
+    // The statistics count launches, not sums: 2 + 3 + 4, two timed out.
+    expect(within(series).getByTitle('Based on 7 paired measurements')).toBeTruthy();
+    const marker = within(series).getByRole('button', {name: /Simulator kernel time/});
+    expect(marker.getAttribute('aria-label')).toBe('n (cells) = 48\nSimulator kernel time · Timed out · 2 of 3 launches');
+    const canvas = within(series).getByRole('img');
+    expect(canvas.getAttribute('aria-label')).toMatch(/^Comparison by n \(cells\), /);
+    canvas.focus();
+    fireEvent.keyDown(canvas, {key: 'Home'});
+    const details = pinned();
+    expect(details.querySelector('.point-kernel').textContent).toBe('nw_kernel1');
+    expect(within(details).getByText('Launches at this X').nextSibling.textContent).toBe('2');
+    disclose(within(details).getByText('Launches (2)'));
+    const table = details.querySelector('.point-launch-list table');
+    expect([...table.querySelectorAll('tbody th')].map((th) => th.textContent)).toEqual(['#1', '#2']);
+    expect(table.querySelector('tfoot th').textContent).toBe('Sum');
+    expect(within(details).getByText('Error between sums')).toBeTruthy();
+  });
+
+  test('the declared default promotes a parameter; the selector overrides it, including with none', () => {
+    const data = nwPoints({sizes: [32, 48, 64], penalties: [1, 10, 2]});
+    mount(launchReport(data, {rodinia_nw: {...nwBenchmark, promote: 'penalty'}}));
+    fireEvent.click(screen.getByRole('tab', {name: 'GPU'}));
+    const [nw] = articles();
+    const select = within(nw).getByRole('combobox', {name: 'X axis of rodinia nw'});
+    expect(select.value).toBe('penalty');
+    expect(headings(nw)).toEqual(['nw_kernel1', 'nw_kernel2']);
+    const canvas = within(nw.querySelectorAll('.series')[0]).getByRole('img');
+    expect(canvas.getAttribute('aria-label')).toMatch(/^Comparison by penalty, /);
+    // One slope point per penalty, in numeric order.
+    canvas.focus();
+    fireEvent.keyDown(canvas, {key: 'Home'});
+    expect(screen.getByText('1 / 6')).toBeTruthy();
+    const details = pinned();
+    expect(within(details).getByText('Linear fit over n')).toBeTruthy();
+    expect(within(details).getAllByText('Slope')).toHaveLength(2);
+    expect(within(details).getByText('Penalty').nextSibling.textContent).toBe('1');
+    expect(details.querySelector('.point-unit').textContent).toBe('ms/cells');
+    expect(within(details).getByText('Points (3)')).toBeTruthy();
+    // None: back to one chart per (parameters, kernel).
+    fireEvent.change(select, {target: {value: ''}});
+    expect(headings(articles()[0])).toHaveLength(6);
+    expect(pinned()).toBeNull();
+    fireEvent.change(within(articles()[0]).getByRole('combobox', {name: /^X axis/}), {target: {value: 'penalty'}});
+    expect(headings(articles()[0])).toEqual(['nw_kernel1', 'nw_kernel2']);
+  });
+
+  test('a categorical parameter is promoted on a categorical axis', () => {
+    const data = gaussianPoints({sizes: [3, 4, 5]}).flatMap((point) =>
+      ['fast', 'slow'].map((mode) => ({
+        ...point,
+        non_scaling_params: {mode},
+        values: {hw: point.values.hw * (mode === 'slow' ? 2 : 1), sim: point.values.sim},
+      })),
+    );
+    mount(launchReport(data, {
+      rodinia_gaussian: {scaling_param: 'size', params: {size: {unit: ''}, mode: {unit: ''}}, values: nwBenchmark.values},
+    }));
+    fireEvent.click(screen.getByRole('tab', {name: 'GPU'}));
+    const [gaussian] = articles();
+    expect(headings(gaussian)).toHaveLength(4);
+    fireEvent.change(within(gaussian).getByRole('combobox', {name: /^X axis/}), {target: {value: 'mode'}});
+    expect(headings(articles()[0])).toEqual(['Fan1', 'Fan2']);
+    const canvas = within(articles()[0].querySelectorAll('.series')[0]).getByRole('img');
+    // The log X button is disabled for a categorical axis.
+    const xLog = within(articles()[0].querySelectorAll('.series')[0]).getByRole('button', {name: 'X log'});
+    expect(xLog.disabled).toBe(true);
+    canvas.focus();
+    fireEvent.keyDown(canvas, {key: 'End'});
+    expect(pinned().textContent).toContain('Modeslow');
+  });
+});
+
+describe('point details', () => {
+  const benchmarks = {rodinia_nw: nwBenchmark};
+  const groups = {gpu: {name: 'GPU'}};
+
+  test('load the launches of a hosted sum page by page while the list is open', async () => {
+    const points = nwPoints({sizes: [64], penalties: [1]}).filter((p) => p.launch.kernel === 'nw_kernel1');
+    const row = launchSum(points);
+    expect(row.launches.rows).toBeUndefined();
+    const calls = [];
+    const load = async (point, after) => {
+      calls.push(after);
+      expect(point).toBe(row);
+      return after === null
+        ? {rows: points.slice(0, 2), next: '2'}
+        : {rows: points.slice(2), next: null};
+    };
+    render(
+      <MantineProvider>
+        <PointDescription
+          description={{point: row, comparisons: []}}
+          benchmarks={benchmarks}
+          groups={groups}
+          loadLaunches={load}
+        />
+      </MantineProvider>,
+    );
+    expect(calls).toEqual([]);
+    disclose(screen.getByText('Launches (4)'));
+    await waitFor(() =>
+      expect([...document.querySelectorAll('tbody th')].map((th) => th.textContent)).toEqual(['#1', '#2', '#3', '#4']));
+    expect(calls).toEqual([null, '2']);
+    expect(screen.queryByText(/Loading launches/)).toBeNull();
+  });
+});

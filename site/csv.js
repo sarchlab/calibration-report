@@ -4,8 +4,6 @@ import {PLOTS_FORMAT} from './model.js';
 
 const PLOTS_PER_PAGE = 48;
 const CONCURRENCY = 4;
-// Passes over one benchmark before giving up on a layout that keeps changing.
-const LAYOUT_ATTEMPTS = 3;
 
 // RFC 4180: a field with a comma, quote, CR, or LF is quoted, and quotes are
 // doubled. null and undefined are empty; numbers print as JavaScript does.
@@ -26,7 +24,8 @@ const csvLine = (fields) => fields.map(csvField).join(',') + '\r\n';
 // The columns of a run's CSV: parameters other than each benchmark's scaling
 // parameter, and series keys, each a union over benchmarks in first-appearance
 // order (manifest benchmark order, then declaration order). Header names are
-// benchmark, group, scaling_param, x, the parameter names, then <series>,
+// benchmark, group, scaling_param, x, kernel and launch_index (a point's
+// launch, empty without one), the parameter names, then <series>,
 // <series>_state, <series>_reason per series; a name already used by an
 // earlier column gets the first free suffix _2, _3, ... Names are compared
 // as written, after the formula protection (so `=p` and `'=p` collide).
@@ -52,6 +51,8 @@ export function csvColumns(manifest) {
     'group',
     'scaling_param',
     'x',
+    'kernel',
+    'launch_index',
     ...columns.params,
     ...columns.series.flatMap((key) => [key, key + '_state', key + '_reason']),
   ].map((name) => unique(protect(name)));
@@ -69,6 +70,8 @@ export function csvRows(columns, manifest, points) {
       point.group,
       manifest.benchmarks[point.benchmark].scaling_param,
       point.x,
+      point.launch?.kernel,
+      point.launch?.index,
       ...columns.params.map((key) =>
         Object.hasOwn(params, key) ? params[key] : null,
       ),
@@ -88,13 +91,14 @@ export function csvRows(columns, manifest, points) {
 }
 
 // Pages every visible plot of every (group, benchmark) of the manifest, as
-// the viewer shows them, and returns the CSV as string chunks in group,
-// benchmark, plot, and x order. `fetchPage(query, signal)` returns a plots
-// response. The first failed page aborts every other request of the export
-// and rejects; no progress is reported after that. Pages are not pinned to
-// one revision: a live run exports what each page read, a row already
-// exported is not repeated when a window shifts, and `revisions` is the [lowest, highest]
-// revision of the manifest and the pages read.
+// the viewer shows them but with every point (`raw=1`: launches are not
+// summed), and returns the CSV as string chunks in group, benchmark, plot,
+// x, and launch order. `fetchPage(query, signal)` returns a plots response.
+// The first failed page aborts every other request of the export and
+// rejects; no progress is reported after that. Pages are not pinned to one
+// revision: a live run exports what each page read, a row already exported
+// is not repeated when a window shifts, and `revisions` is the [lowest,
+// highest] revision of the manifest and the pages read.
 export async function runCsv(manifest, fetchPage, {onProgress, signal} = {}) {
   const columns = csvColumns(manifest);
   const tasks = manifest.group_order.flatMap((group) =>
@@ -114,36 +118,18 @@ export async function runCsv(manifest, fetchPage, {onProgress, signal} = {}) {
     rows = 0,
     low = manifest.revision,
     high = manifest.revision;
+  // A point's position within its plot: x, then launch index.
+  const after = (row, last) =>
+    !last || row.x > last.x || (row.x === last.x && (row.launch?.index ?? 0) > (last.launch?.index ?? 0));
   async function exportTask(task, chunks) {
-    for (let attempt = 0; attempt < LAYOUT_ATTEMPTS; attempt++)
-      if (await exportLayout(task, chunks)) return;
-    throw new Error(
-      'The charts of ' + task.benchmark + ' kept changing during the export; retry',
-    );
-  }
-  // One pass over a benchmark's pages; false, with its rows and progress
-  // taken back, when a page's layout (launch_ordinal) differs from the first
-  // page's, because offsets of the two layouts count different charts.
-  async function exportLayout(task, chunks) {
-    // The greatest x emitted per plot: rows arrive in x order, so a plot that
-    // a shifted window returns again yields only rows beyond it. Progress
-    // counts charts, as the manifest does. A launch-ordinal benchmark splits
-    // each plot across charts (one per x) in chart order, so its rows are
-    // kept once per (plot, x) and written in plot and x order at the end.
+    // The last row emitted per plot: rows arrive in order, so a plot that a
+    // shifted window returns again yields only rows beyond it. Progress
+    // counts plots, as the manifest does.
     const emitted = new Map();
-    const charts = new Set();
-    const ordinal = new Map();
-    let counted = 0,
-      written = 0,
-      layout = null;
-    const restart = () => {
-      chunks.length = 0;
-      rows -= written;
-      done -= counted;
-      return false;
-    };
+    const seen = new Set();
+    let counted = 0;
     for (let offset = 0, total = task.count; offset < total; offset += PLOTS_PER_PAGE) {
-      let after = null;
+      let cursor = null;
       do {
         const query = new URLSearchParams({
           rid: manifest.id,
@@ -152,43 +138,29 @@ export async function runCsv(manifest, fetchPage, {onProgress, signal} = {}) {
           offset,
           limit: PLOTS_PER_PAGE,
           format: PLOTS_FORMAT,
+          raw: '1',
         });
-        if (after) query.set('after', after);
+        if (cursor) query.set('after', cursor);
         const body = await fetchPage(query.toString(), controller.signal);
         controller.signal.throwIfAborted();
         low = Math.min(low, body.revision);
         high = Math.max(high, body.revision);
-        layout ??= body.launch_ordinal === true;
-        if (layout !== (body.launch_ordinal === true)) return restart();
         total = body.total;
         const points = body.plots.flatMap((plot) => {
-          charts.add(plot.chart);
-          if (layout) {
-            for (const row of plot.rows)
-              ordinal.set(JSON.stringify([plot.id, row.x]), [plot.id, row]);
-            return [];
-          }
-          const last = emitted.get(plot.id) ?? -Infinity;
-          const fresh = plot.rows.filter((row) => row.x > last);
-          emitted.set(plot.id, fresh.length ? fresh.at(-1).x : last);
+          seen.add(plot.id);
+          const last = emitted.get(plot.id);
+          const fresh = plot.rows.filter((row) => after(row, last));
+          if (fresh.length) emitted.set(plot.id, fresh.at(-1));
           return fresh;
         });
         chunks.push(csvRows(columns, manifest, points));
         rows += points.length;
-        written += points.length;
-        after = body.next;
-      } while (after);
-      done += charts.size - counted;
-      counted = charts.size;
+        cursor = body.next;
+      } while (cursor);
+      done += seen.size - counted;
+      counted = seen.size;
       onProgress?.({plots: Math.min(done, plots), of: plots});
     }
-    if (ordinal.size) {
-      const sorted = [...ordinal.values()].sort(([a, r], [b, s]) => a - b || r.x - s.x);
-      const points = sorted.map(([, row]) => row);
-      chunks.push(csvRows(columns, manifest, points));
-      rows += points.length;
-    }
-    return true;
   }
   let next = 0;
   try {
