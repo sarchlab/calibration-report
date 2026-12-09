@@ -39,6 +39,7 @@ import {
   unitErrorTotals,
   weightedCharts,
   weightedFromPairs,
+  SERIES_DOTS,
 } from '../site/model.js';
 
 const dsn = process.env.CR_TEST_DSN;
@@ -1436,16 +1437,19 @@ describe.skipIf(!dsn)('hosted backend', () => {
     });
 
     it('shrinks the summary sample until the whole response fits', async () => {
+      // Six benchmarks of 500 series each: their 6 × 200 drawn weighted
+      // series alone would carry 2.3 MB of parameters.
       const data = Array.from({length: 3000}, (_, i) => ({
         group: 'g',
-        benchmark: 'b',
+        benchmark: 'b' + (i % 6),
         x: 1,
         non_scaling_params: {tag: i + '-' + 'x'.repeat(1900)},
         values: {hw: 1000 + i, sim: 1000 + i * 1.5},
       }));
+      const benchmark = {scaling_param: 'x', params: {x: {unit: ''}, tag: {unit: ''}}, values: timing};
       const report = runReport(
         {g: {name: 'G'}},
-        {b: {scaling_param: 'x', params: {x: {unit: ''}, tag: {unit: ''}}, values: timing}},
+        Object.fromEntries(Array.from({length: 6}, (_, i) => ['b' + i, benchmark])),
         data,
       );
       const manifest = await seed('wide-params', report);
@@ -1463,10 +1467,15 @@ describe.skipIf(!dsn)('hosted backend', () => {
       const sampled = Object.values(body.plots);
       expect(sampled.length).toBe(new Set(body.samples.plot).size);
       expect(sampled.every(([, , params]) => params.tag.length > 1900)).toBe(true);
-      // The weighted series keep their errors but not their 1.9 kB parameters.
-      const [[, , [[, , refs, errors]]]] = body.weighted;
-      expect(refs).toBeNull();
-      expect(errors).toHaveLength(3000);
+      // The drawn weighted series keep their errors but not their 1.9 kB
+      // parameters; every benchmark still counts all 500.
+      const [[, , columns]] = body.weighted;
+      expect(columns).toHaveLength(6);
+      for (const [, , count, refs, errors] of columns) {
+        expect(count).toBe(500);
+        expect(refs).toBeNull();
+        expect(errors).toHaveLength(SERIES_DOTS);
+      }
     });
 
     it('returns every visible wide point once across continuations', async () => {
@@ -1571,8 +1580,10 @@ describe.skipIf(!dsn)('hosted backend', () => {
         ...gaussianPoints(),
         ...sradPoints({iterations: [1, 2]}),
         ...nwPoints({group: 'cpu', penalties: [1]}),
+        // More series than the chart draws: one per penalty.
+        ...nwPoints({group: 'cpu', benchmark: 'rodinia_nw_wide', sizes: [32], penalties: Array.from({length: 450}, (_, i) => i)}),
       ];
-      const base = launchReport(data);
+      const base = launchReport(data, {rodinia_nw_wide: nwBenchmark});
       const report = {
         ...base,
         report: {...base.report, groups: {gpu: {name: 'GPU', headline: true}, cpu: {name: 'CPU'}}},
@@ -1605,6 +1616,12 @@ describe.skipIf(!dsn)('hosted backend', () => {
       // One series per penalty, both kernels' launches in it.
       expect(nw.series.map((one) => one.params)).toEqual(expect.arrayContaining([{penalty: 1}, {penalty: 10}]));
       expect(nw.series).toHaveLength(2);
+      // The wide benchmark: all 450 counted, SERIES_DOTS drawn with their
+      // parameters.
+      const {body} = await api(`/weighted/summary?rid=${manifest.id}&scope=group:${cpu}`);
+      const wide = weightedCharts(body)[0].benchmarks.find((b) => b.benchmark === 'rodinia_nw_wide');
+      expect([wide.count, wide.series.length]).toEqual([450, SERIES_DOTS]);
+      expect(wide.series.every((one) => one.params !== null)).toBe(true);
     });
 
     it('lets a run with more groups than toggles cover all of them', async () => {

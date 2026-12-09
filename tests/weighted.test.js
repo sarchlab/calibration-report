@@ -1,6 +1,9 @@
 import {expect, test} from 'vitest';
 import {
+  SERIES_DOTS,
+  SERIES_DOTS_TOTAL,
   buildSummary,
+  seriesDots,
   comparisonPairs,
   weightedAccuracy,
   weightedCharts,
@@ -112,7 +115,8 @@ test('the summary encodes them compactly with the series plots, as the file view
   const summary = buildSummary(input)({scurve: 0, cdf: 0, scatter: 0});
   const [first] = summary.weighted;
   expect(first[0]).toBe(0);
-  const [[benchmarkIndex, error, refs, errors, pairs]] = first[2];
+  const [[benchmarkIndex, error, count, refs, errors, pairs]] = first[2];
+  expect(count).toBe(2);
   expect(summary.benchmarks[benchmarkIndex]).toBe('a');
   expect(refs).toEqual([3, 1]);
   expect(errors).toEqual([12.35, 20]);
@@ -127,7 +131,7 @@ test('the summary encodes them compactly with the series plots, as the file view
   );
   // Without detail the series name no plot.
   const bare = buildSummary(input)({scurve: 0, cdf: 0, scatter: 0}, false);
-  expect(bare.weighted[0][2][0][2]).toBeNull();
+  expect(bare.weighted[0][2][0][3]).toBeNull();
   expect(Object.keys(bare.plots)).toEqual([]);
   expect(weightedCharts(bare)[0].benchmarks[0].series[0].params).toBeNull();
 });
@@ -139,4 +143,36 @@ test('weightedAccuracy groups series by the given parameter-set name', () => {
   );
   const [group] = weightedAccuracy(pairs, (pair) => pair.point.series, ['g']);
   expect(group.benchmarks[0].series.map((s) => s.error)).toEqual([10, 30]);
+});
+
+test('a benchmark with more series than dots keeps exact errors and draws a rank sample', () => {
+  // 1000 series at 1%, 2%, ... 1000%, each at two x.
+  const rows = Array.from({length: 1000}, (_, i) => [1, 2].map((x) =>
+    row('g', 'a', x, i + 1, {non_scaling_params: {p: i}}))).flat();
+  const [group] = weighted(rows);
+  const [a] = group.benchmarks;
+  expect(a.count).toBe(1000);
+  expect(a.series).toHaveLength(SERIES_DOTS);
+  // The extremes are always drawn, and the rest evenly spaced by rank.
+  expect(a.series[0].error).toBeCloseTo(1, 9);
+  expect(a.series.at(-1).error).toBeCloseTo(1000, 9);
+  expect(a.series[100].params).toEqual({p: Math.round((100 * 999) / 199)});
+  // Means over all 1000 series, not the drawn ones.
+  expect(a.error).toBeCloseTo(500.5, 9);
+  expect(group.error).toBeCloseTo(500.5, 9);
+  // The summary encodes the count and only the drawn series' plots.
+  const summary = buildSummary({
+    rows: rows.map((r, i) => ({...r, plot: Math.floor(i / 2) + 1})),
+    benchmarks, groups: [[1, 'g', 'G']], overview: false,
+  })({scurve: 0, cdf: 0, scatter: 0});
+  const [[, , [[, benchmarkError, count, refs, errors]]]] = summary.weighted;
+  expect([benchmarkError, count, refs.length, errors.length]).toEqual([500.5, 1000, SERIES_DOTS, SERIES_DOTS]);
+  expect(Object.keys(summary.plots)).toHaveLength(SERIES_DOTS);
+  expect(weightedCharts(summary)[0].benchmarks[0].count).toBe(1000);
+});
+
+test('many benchmarks share the dot budget, each keeping its extremes', () => {
+  expect(seriesDots(10)).toBe(SERIES_DOTS);
+  expect(seriesDots(1000)).toBe(SERIES_DOTS_TOTAL / 1000);
+  expect(seriesDots(16000)).toBe(2);
 });

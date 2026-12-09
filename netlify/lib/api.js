@@ -881,8 +881,8 @@ async function fillPlotParams(client, plots, known = new Map()) {
 // The summary of one resolved scope, read and sized in one snapshot. The
 // sample is halved until the complete body (envelope and sampled plot
 // parameters included) fits the budget; the exact part never changes, and at
-// limit 0 only the exact part remains. The weighted series' parameters are
-// left out when they would take more than half the budget. Returns null when `requested` no
+// limit 0 only the exact part remains. The parameters of the drawn weighted
+// series are left out when they alone would take more than half the budget. Returns null when `requested` no
 // longer resolves to `resolved`.
 async function computeSummary(pool, key, rid, requested, resolved, envelope) {
   return read(
@@ -900,10 +900,12 @@ async function computeSummary(pool, key, rid, requested, resolved, envelope) {
         const body = envelope(run, {...summary, point_progress: pointProgress});
         return [body, encoder.encode(JSON.stringify(body)).length];
       };
-      // The weighted series name their parameters unless those take more
-      // than half the budget, which the samples need.
+      // The drawn weighted series (at most SERIES_DOTS per benchmark) name
+      // their parameters unless those alone would take more than half the
+      // budget, which the samples need: parameters may be 2 kB each.
       const exactOnly = Object.fromEntries(Object.keys(summaryLimits).map((k) => [k, 0]));
-      const detail = (await size(exactOnly, true))[1] <= SUMMARY_MAX_BYTES / 2;
+      const withParams = (await size(exactOnly, true))[1];
+      const detail = withParams - (await size(exactOnly, false))[1] <= SUMMARY_MAX_BYTES / 2;
       for (let limits = {...summaryLimits}; ; limits = halve(limits)) {
         const [body, bytes] = await size(limits, detail);
         if (bytes <= SUMMARY_MAX_BYTES) return body;

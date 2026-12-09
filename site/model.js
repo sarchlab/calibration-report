@@ -793,8 +793,11 @@ function orderedMean(values) {
 // Only valid comparisons (comparisonPairs) count, so an x, series or
 // benchmark without one is left out. Returns, for each group of
 // `groupOrder` that has comparisons, {group, error, benchmarks}: each
-// benchmark {benchmark, error, series}, by error and then name, and each
-// series {error, pair}, by error, `pair` being its first comparison.
+// benchmark {benchmark, error, count, series}, by error and then name, and
+// each series {error, pair}, by error, `pair` being its first comparison.
+// Every error is exact over all series, but a benchmark lists at most
+// seriesDots(columns) of its `count` series (a rank sample, seriesSample),
+// `columns` being the benchmarks of all groups.
 export function weightedAccuracy(pairs, seriesOf, groupOrder) {
   const groups = new Map();
   const child = (map, key, make) => {
@@ -808,18 +811,39 @@ export function weightedAccuracy(pairs, seriesOf, groupOrder) {
     const one = child(series, JSON.stringify([seriesOf(pair), pair.id]), () => ({pair, xs: new Map()}));
     child(one.xs, x, () => []).push(Math.abs(pair.signedError));
   }
-  return groupOrder
-    .filter((group) => groups.has(group))
-    .map((group) => {
-      const benchmarks = Array.from(groups.get(group), ([benchmark, series]) => {
-        const list = Array.from(series.values(), ({pair, xs}) => ({
-          error: orderedMean(Array.from(xs.values(), orderedMean)),
-          pair,
-        })).sort((a, b) => a.error - b.error);
-        return {benchmark, error: orderedMean(list.map((s) => s.error)), series: list};
-      }).sort((a, b) => a.error - b.error || (a.benchmark < b.benchmark ? -1 : 1));
-      return {group, error: orderedMean(benchmarks.map((b) => b.error)), benchmarks};
-    });
+  const kept = groupOrder.filter((group) => groups.has(group));
+  let columns = 0;
+  for (const group of kept) columns += groups.get(group).size;
+  const dots = seriesDots(columns);
+  return kept.map((group) => {
+    const benchmarks = Array.from(groups.get(group), ([benchmark, series]) => {
+      const list = Array.from(series.values(), ({pair, xs}) => ({
+        error: orderedMean(Array.from(xs.values(), orderedMean)),
+        pair,
+      })).sort((a, b) => a.error - b.error);
+      return {
+        benchmark,
+        error: orderedMean(list.map((s) => s.error)),
+        count: list.length,
+        series: seriesSample(list.length, dots).map((i) => list[i]),
+      };
+    }).sort((a, b) => a.error - b.error || (a.benchmark < b.benchmark ? -1 : 1));
+    return {group, error: orderedMean(benchmarks.map((b) => b.error)), benchmarks};
+  });
+}
+
+// Most series dots a benchmark's column draws, and most in a whole summary.
+// The second bounds a scope of many benchmarks: each then draws fewer, but
+// at least its extremes.
+export const SERIES_DOTS = 200;
+export const SERIES_DOTS_TOTAL = 20_000;
+export const seriesDots = (columns) =>
+  Math.max(2, Math.min(SERIES_DOTS, Math.floor(SERIES_DOTS_TOTAL / Math.max(1, columns))));
+
+// The indices of at most `limit` of `n` series sorted by error: evenly
+// spaced ranks, always the first (least error) and the last (most).
+export function seriesSample(n, limit) {
+  return spaced(n, limit);
 }
 
 // Errors in a summary's `weighted` field, to four significant digits.
@@ -1004,11 +1028,12 @@ export function buildSummary(input) {
   const {pairs, relabeled, seriesList, benchmarkList, pairList, pairOf, addPlot, columns, groupIndex} =
     scopePairs(input);
   // The weighted error of each group (weightedAccuracy): [group index,
-  // error, benchmarks], each benchmark [benchmark index, error, plots,
-  // errors, pairs] with one entry per series in the last three: the plot
-  // of its first comparison (naming its parameters through `plots`), its
-  // error and its `pairs` index. A row's `series` (the server's id of its
-  // parameter set) groups its plots, else its plot alone.
+  // error, benchmarks], each benchmark [benchmark index, error, series
+  // count, plots, errors, pairs] with one entry per drawn series in the
+  // last three: the plot of its first comparison (naming its parameters
+  // through `plots`), its error and its `pairs` index. A row's `series`
+  // (the server's id of its parameter set) groups its plots, else its plot
+  // alone.
   const weightedPlots = {};
   const weighted = weightedAccuracy(
     pairs,
@@ -1017,11 +1042,12 @@ export function buildSummary(input) {
   ).map(({group, error, benchmarks}) => [
     groupIndex.get(group),
     compactError(error),
-    benchmarks.map(({benchmark, error: benchmarkError, series}) => {
+    benchmarks.map(({benchmark, error: benchmarkError, count, series}) => {
       for (const {pair} of series) addPlot(weightedPlots, pair.point);
       return [
         benchmarkList.of(benchmark),
         compactError(benchmarkError),
+        count,
         series.map(({pair}) => pair.point.plot),
         series.map((one) => compactError(one.error)),
         series.map(({pair}) => pairOf(pair)),
@@ -1029,12 +1055,12 @@ export function buildSummary(input) {
     }),
   ]);
   // Without parameters (`detail` false), the series name no plot: for a
-  // scope whose series alone would not fit the summary's budget.
+  // scope whose series' parameters would take too much of the budget.
   const weightedBare = weighted.map(([group, error, benchmarks]) => [
     group,
     error,
-    benchmarks.map(([benchmark, benchmarkError, , errors, seriesPairs]) => [
-      benchmark, benchmarkError, null, errors, seriesPairs,
+    benchmarks.map(([benchmark, benchmarkError, count, , errors, seriesPairs]) => [
+      benchmark, benchmarkError, count, null, errors, seriesPairs,
     ]),
   ]);
   const units = Map.groupBy(pairs, (pair) => pair.unit);
@@ -1186,14 +1212,17 @@ export function summaryCharts(summary) {
 // key), error, benchmarks}, each benchmark {benchmark, error, series}, and
 // each series {error, params, kernel, unit}, `params` and `kernel` naming
 // its first comparison's plot (params null when the summary left them out).
+// A benchmark's `count` is its number of series, of which `series` lists
+// a sample when there are more than SERIES_DOTS.
 export function weightedCharts(summary) {
   const {groups, benchmarks, plots, series, pairs} = summary;
   return (summary.weighted ?? []).map(([group, error, list]) => ({
     group: groups[group][1],
     error,
-    benchmarks: list.map(([benchmark, benchmarkError, refs, errors, seriesPairs]) => ({
+    benchmarks: list.map(([benchmark, benchmarkError, count, refs, errors, seriesPairs]) => ({
       benchmark: benchmarks[benchmark],
       error: benchmarkError,
+      count,
       series: errors.map((one, i) => {
         const plot = refs ? plots[refs[i]] : null;
         return {
@@ -1215,9 +1244,10 @@ export function weightedFromPairs(pairs, groupOrder) {
   ).map(({group, error, benchmarks}) => ({
     group,
     error,
-    benchmarks: benchmarks.map(({benchmark, error: benchmarkError, series}) => ({
+    benchmarks: benchmarks.map(({benchmark, error: benchmarkError, count, series}) => ({
       benchmark,
       error: benchmarkError,
+      count,
       series: series.map(({error: one, pair}) => ({
         error: one,
         params: pair.point.non_scaling_params ?? {},

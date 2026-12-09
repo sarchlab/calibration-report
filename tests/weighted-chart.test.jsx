@@ -4,6 +4,7 @@ import {afterEach, expect, test} from 'vitest';
 import {Report} from '../site/App.jsx';
 import {benchmarkAnchor, chartAnchor} from '../site/ReportLinks.jsx';
 import {plotKey} from '../site/model.js';
+import {WeightedChart} from '../site/WeightedChart.jsx';
 
 const values = {
   hw: {name: 'Measured', unit: 'ns', role: 'hardware_measurement'},
@@ -50,9 +51,6 @@ test('hovering shows a benchmark or a series, and clicking jumps to it', () => {
   fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
   const chart = figure('Benchmark error (weighted)');
   const svg = within(chart).getByRole('img');
-  const W = Number(svg.getAttribute('width'));
-  const H = Number(svg.getAttribute('height'));
-  svg.getBoundingClientRect = () => ({left: 0, top: 0, width: W, height: H});
   // Columns by benchmark error: narrow (20%), then wide (50%).
   const links = within(chart).getAllByRole('link', {name: /over \d series/});
   expect(links.map((link) => link.getAttribute('aria-label'))).toEqual([
@@ -60,19 +58,77 @@ test('hovering shows a benchmark or a series, and clicking jumps to it', () => {
     'wide: 50% over 2 series',
   ]);
   expect(links[1].getAttribute('href')).toBe('#' + benchmarkAnchor('a', 'wide'));
-  const at = (circle) => ({clientX: Number(circle.getAttribute('cx')), clientY: Number(circle.getAttribute('cy'))});
-  const big = links[1].querySelector('circle');
-  fireEvent.mouseMove(svg, at(big));
-  let tooltip = within(chart).getByRole('status');
-  expect(tooltip.textContent).toBe('wideSeries2Error50%');
+  fireEvent.mouseEnter(links[1]);
+  expect(within(chart).getByRole('status').textContent).toBe('wideSeries2Error50%');
   // The p=2 series sits far above its benchmark's dot.
-  const small = [...svg.querySelectorAll('circle[fill-opacity="0.35"]')]
+  const small = [...svg.querySelectorAll('.weighted-series')]
     .reduce((top, circle) => (Number(circle.getAttribute('cy')) < Number(top.getAttribute('cy')) ? circle : top));
-  fireEvent.mouseMove(svg, at(small));
-  tooltip = within(chart).getByRole('status');
-  expect(tooltip.textContent).toBe('widep=2 BError90%');
-  fireEvent.click(svg, at(small));
+  fireEvent.mouseLeave(links[1]);
+  fireEvent.mouseEnter(small);
+  expect(within(chart).getByRole('status').textContent).toBe('widep=2 BError90%');
+  fireEvent.click(small);
   expect(window.location.hash).toBe('#' + chartAnchor('a', 'wide', plotKey({p: 2}), 'ns'));
   fireEvent.mouseLeave(svg);
   expect(within(chart).queryByRole('status')).toBeNull();
+});
+
+const theme = {palette: ['#2b7884'], grid: '#eee', label: '#555', reference: '#777'};
+const column = (benchmark, errors) => ({
+  benchmark,
+  error: errors.reduce((a, b) => a + b, 0) / errors.length,
+  count: errors.length,
+  series: errors.map((error, i) => ({error, params: {p: i}, kernel: null, unit: 'ns'})),
+});
+const dots = () => screen.getAllByRole('link', {name: /over \d+ series$/});
+const chart = (data) => (
+  <MantineProvider>
+    <WeightedChart data={data} name="A" scope="a" benchmarks={{}} theme={theme} />
+  </MantineProvider>
+);
+
+test('a live update drops a hover whose mark moved or went away', () => {
+  const first = {group: 'a', error: 30, benchmarks: [column('x', [10, 30]), column('y', [40])]};
+  const view = render(chart(first));
+  fireEvent.mouseEnter(view.container.querySelectorAll('.weighted-series')[1]);
+  expect(screen.getByRole('status').textContent).toContain('x');
+  // Reordered: the hovered series' index now names another mark.
+  view.rerender(chart({...first, benchmarks: [column('y', [5]), column('x', [10, 30])]}));
+  expect(screen.queryByRole('status')).toBeNull();
+  fireEvent.mouseEnter(dots()[1]);
+  expect(screen.getByRole('status').textContent).toContain('x');
+  // The hovered column is gone.
+  view.rerender(chart({...first, benchmarks: [column('y', [5])]}));
+  expect(screen.queryByRole('status')).toBeNull();
+});
+
+test('a lone series in the narrowest column can be pointed at beside its benchmark', () => {
+  const data = {
+    group: 'a',
+    error: 20,
+    benchmarks: Array.from({length: 40}, (_, i) => column('b' + i, [10 + i])),
+  };
+  const {container} = render(chart(data));
+  const svg = container.querySelector('.weighted-plot svg');
+  const band = (Number(svg.getAttribute('width')) - 100) / 40;
+  expect(band).toBeLessThan(20);
+  const big = dots()[0].querySelector('circle');
+  const small = container.querySelectorAll('.weighted-series')[0];
+  // Same error, so same height: the series dot's target (radius plus half
+  // its transparent stroke) reaches past the benchmark dot and its ring.
+  expect(small.getAttribute('cy')).toBe(big.getAttribute('cy'));
+  const gap = Math.abs(Number(small.getAttribute('cx')) - Number(big.getAttribute('cx')));
+  const target = Number(small.getAttribute('r')) + Number(small.getAttribute('stroke-width')) / 2;
+  const benchmarkDot = Number(big.getAttribute('r')) + Number(big.getAttribute('stroke-width')) / 2;
+  expect(gap + target).toBeGreaterThan(benchmarkDot + 2);
+  fireEvent.mouseEnter(small);
+  expect(screen.getByRole('status').textContent).toBe('b0p=0Error10%');
+});
+
+test('a sampled column says how many of its series it draws', () => {
+  const many = column('m', Array.from({length: 300}, (_, i) => i + 1));
+  const data = {group: 'a', error: many.error, benchmarks: [{...many, series: many.series.slice(0, 200)}]};
+  render(chart(data));
+  fireEvent.mouseEnter(dots()[0]);
+  expect(screen.getByRole('status').textContent).toBe('mSeries300Drawn200 of 300Error151%');
+  expect(screen.getByText(/draws a sample of them/)).toBeTruthy();
 });
