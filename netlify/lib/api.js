@@ -373,8 +373,10 @@ async function plotPage(pool, key, query, env = {}) {
     nonNegativeInteger(query.get('limit'), 6, 'limit'),
   );
   const raw = query.get('raw') === '1';
-  // `PLOT_RAW_ROWS` in the environment lowers the read budget (tests).
+  // `PLOT_RAW_ROWS` and `PLOT_PAGE_BYTES` in the environment lower the read
+  // and byte budgets (tests).
   const rawRows = Number(env.PLOT_RAW_ROWS ?? RAW_ROWS);
+  const pageBytes = Number(env.PLOT_PAGE_BYTES ?? PAGE_BYTES);
   const promote = query.get('promote') || null;
   if (raw && promote) throw new HttpError(400, 'raw pages are not promoted');
   const cursor = parseCursor(query.get('after'), raw);
@@ -512,7 +514,7 @@ async function plotPage(pool, key, query, env = {}) {
         const size = (row === null ? 0 : encoder.encode(JSON.stringify(row)).length + 1) + // comma
           (counted ? newEntry(id) : 0);
         if (
-          bytes + size > PAGE_BYTES ||
+          bytes + size > pageBytes ||
           (last !== null &&
             ((row !== null && emitted === PAGE_ROWS) || scanned + reads > rawRows))
         ) {

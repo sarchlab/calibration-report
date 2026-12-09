@@ -209,7 +209,13 @@ describe.skipIf(!dsn)('hosted backend', () => {
     (await sql('SELECT * FROM cr.runs WHERE key = $1', [key])).rows[0];
 
   beforeAll(async () => {
-    pool = new pg.Pool({connectionString: dsn});
+    // The tables start nearly empty: once migration 0006 rewrites them (with
+    // the pre-launch run in them), their statistics say so, and a pooled
+    // connection would keep the generic sequential-scan plans it caches then
+    // (foreign-key checks, put_points lookups) while the tests grow the
+    // tables by thousands of rows, making each write slower than the last.
+    // Production tables are large, and an empty table is planned as before.
+    pool = new pg.Pool({connectionString: dsn, options: '-c plan_cache_mode=force_custom_plan'});
     await sql('DROP SCHEMA IF EXISTS cr CASCADE');
     await sql(migration);
     await open('mgpusim.pre-migration');
@@ -1674,10 +1680,11 @@ describe.skipIf(!dsn)('hosted backend', () => {
       }
     });
 
-    // 63 failed series per launch, each launch with its own long reason.
-    const wideLaunches = (launches, sums) => {
+    // `series` − 1 failed series per launch, each launch with its own long
+    // reason.
+    const wideLaunches = (launches, sums, series = 64) => {
       const values = Object.fromEntries(
-        Array.from({length: 64}, (_, i) => ['s' + i, {name: 'Series ' + i, unit: 'ns'}]),
+        Array.from({length: series}, (_, i) => ['s' + i, {name: 'Series ' + i, unit: 'ns'}]),
       );
       const data = [];
       for (const [x, count] of sums.map((x, i) => [x, i === 0 ? launches : 2]))
@@ -1685,7 +1692,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
           data.push({
             group: 'g', benchmark: 'b', x, non_scaling_params: {}, launch: {kernel: 'k', index},
             values: {s0: index},
-            statuses: Object.fromEntries(Array.from({length: 63}, (_, s) => [
+            statuses: Object.fromEntries(Array.from({length: series - 1}, (_, s) => [
               's' + (s + 1), {state: 'failed', reason: String(index).padEnd(1000, 'r')},
             ])),
           });
@@ -1706,9 +1713,10 @@ describe.skipIf(!dsn)('hosted backend', () => {
         Array.from({length: 63}, (_, s) => ['s' + (s + 1), null]))});
       const [[state, , launches, reasons, others]] = wide.launches.marks.s7;
       expect([state, launches, reasons.length, others]).toEqual(['failed', 400, SUM_REASONS, 400 - SUM_REASONS]);
-      // The longest JSON escapes: a sum with these reasons over three states
-      // stays complete within the budget.
-      const escaped = wideLaunches(300, [1]);
+      // The longest JSON escapes (6 bytes per character): a sum with these
+      // reasons over three states stays complete within a budget that one
+      // listing three reasons per state would exceed (7 series × 9 × 6 KB).
+      const escaped = wideLaunches(30, [1], 8);
       const states = ['failed', 'timeout', 'unsupported'];
       for (const point of escaped.data)
         for (const [s, status] of Object.entries(point.statuses)) {
@@ -1716,14 +1724,17 @@ describe.skipIf(!dsn)('hosted backend', () => {
           status.reason = (point.launch.index + '\u0001\u001f"\\').padEnd(1000, '\u0001');
         }
       const escapedRun = await seed('escaped-sum', escaped);
+      const budget = 256 * 1024;
       const {body: escapedPage, bytes: escapedBytes} = await api(
-        `/escaped-sum/plots?format=4&rid=${escapedRun.id}&group=g&benchmark=b`);
-      expect(escapedBytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+        `/escaped-sum/plots?format=4&rid=${escapedRun.id}&group=g&benchmark=b`,
+        {env: {PLOT_PAGE_BYTES: String(budget)}});
+      expect(escapedBytes).toBeLessThanOrEqual(budget);
       expect(escapedPage.next).toBeNull();
       const [escapedRow] = escapedPage.plots[0].rows;
-      expect(escapedRow.launches.count).toBe(300);
+      expect(escapedRow.launches.count).toBe(30);
+      expect(Object.keys(escapedRow.launches.marks)).toHaveLength(7);
       for (const marks of Object.values(escapedRow.launches.marks)) {
-        expect(marks.map(([state, , n]) => [state, n]).sort()).toEqual(states.map((state) => [state, 100]));
+        expect(marks.map(([state, , n]) => [state, n]).sort()).toEqual(states.map((state) => [state, 10]));
         expect(marks.reduce((n, [, , , reasons]) => n + reasons.length, 0)).toBe(SUM_REASONS);
       }
       expect(reasons[0]).toEqual(['1'.padEnd(1000, 'r'), 1]);
