@@ -129,8 +129,11 @@ function layout(data, width) {
 }
 
 // The weighted chart of one group: `data` ({group, error, benchmarks}, see
-// weightedCharts) named `name`; `benchmarks` holds the declarations.
-export function WeightedChart({data, name, scope, benchmarks, theme}) {
+// weightedCharts) named `name`; `benchmarks` holds the declarations. The
+// hosted viewer passes `locateSeries(group, benchmark, series)`, which
+// resolves to the anchor of the chart of the series' plot (whose key only
+// the server knows); without it a series links by its file-viewer chart key.
+export function WeightedChart({data, name, scope, benchmarks, theme, locateSeries = null}) {
   const {ref, width} = useElementSize();
   // The hovered mark, {data, i, j}: column i, and its series j or null for
   // the benchmark. It belongs to the data it was hovered in, so new data
@@ -146,8 +149,28 @@ export function WeightedChart({data, name, scope, benchmarks, theme}) {
   const hover = shown && (live.j === null || live.j < shown.series.length) ? live : null;
   const hoverMark = hover && (hover.j === null ? marks[hover.i] : marks[hover.i].series[hover.j]);
   const enter = (i, j) => () => setHover({data, i, j});
+  const open = async (column, series) => {
+    if (!locateSeries) {
+      window.location.hash = seriesAnchor(group, column.benchmark, series, meta(column));
+      return;
+    }
+    let anchor = benchmarkAnchor(group, column.benchmark);
+    if (series.plot !== null)
+      try {
+        anchor = await locateSeries(group, column.benchmark, series);
+      } catch {
+        // The benchmark, as for a series without its plot.
+      }
+    window.location.hash = anchor;
+  };
   const leave = () => setHover(null);
   const meta = (column) => benchmarks?.[column.benchmark];
+  // Other drawn series of the hovered one's column at the same height,
+  // whose dots may hide each other.
+  let tied = 0;
+  if (hover && hover.j !== null)
+    for (const other of marks[hover.i].series)
+      if (other !== hoverMark && Math.abs(other.cy - hoverMark.cy) < 0.5) tied++;
   const anchor = summaryAnchor(scope, 'weighted', scope === null ? group : null);
   const sampled = columns.some((column) => column.series.length < column.count);
   const color = theme.palette[0];
@@ -250,9 +273,7 @@ export function WeightedChart({data, name, scope, benchmarks, theme}) {
                     strokeWidth={3}
                     onMouseEnter={enter(i, j)}
                     onMouseLeave={leave}
-                    onClick={() => {
-                      window.location.hash = seriesAnchor(group, column.benchmark, series, meta(column));
-                    }}
+                    onClick={() => open(column, series)}
                   />
                 ))}
               </g>
@@ -313,6 +334,7 @@ export function WeightedChart({data, name, scope, benchmarks, theme}) {
                 <>
                   <span>{seriesLabel(shown.series[hover.j].params, meta(shown))}</span>
                   <span>Error<b>{formatError(shown.series[hover.j].error)}</b></span>
+                  {tied > 0 && <span>+{tied.toLocaleString()} more series with the same error</span>}
                 </>
               )}
             </div>

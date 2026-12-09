@@ -700,6 +700,25 @@ test('a hosted run shows the server summary and server-paged series', async () =
   expect(calls.some((c) => c.includes('/plots?rid=7&group=a&benchmark=gemm&offset=0&limit=6&format=4'))).toBe(true);
 });
 
+test('a hosted weighted series dot opens the chart the server locates for its plot', async () => {
+  const calls = stubApi({revision: 1, computedAt: new Date().toISOString(), promote: 'launch'});
+  mount(<HostedReport runKey="demo" />);
+  await screen.findByText('Overview · Accuracy summary');
+  fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
+  await screen.findByText('Device A accuracy summary');
+  const weighted = screen.getByText('Benchmark error (weighted)', {selector: 'figcaption'}).closest('figure');
+  fireEvent.click(weighted.querySelector('.weighted-series'));
+  await waitFor(() => expect(window.location.hash).not.toBe(''));
+  const located = calls.find((path) => path.includes('/plots?') && path.includes('point='));
+  const query = new URLSearchParams(located.split('?')[1]);
+  // The declared promotion, and the plot the summary names.
+  expect(query.get('promote')).toBe('launch');
+  expect(query.get('group')).toBe('a');
+  const {chart_key: chartKey} = await (await fetch(located)).json();
+  expect(window.location.hash).toBe('#' + chartAnchor('a', 'gemm', chartKey, 'ns'));
+  window.location.hash = '';
+});
+
 test('a hosted benchmark pages its declared promotion until the selector changes it', async () => {
   const calls = stubApi({revision: 1, computedAt: new Date().toISOString(), promote: 'launch'});
   mount(<HostedReport runKey="demo" />);

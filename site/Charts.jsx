@@ -1231,6 +1231,7 @@ export function Summary({
   scope,
   groups,
   benchmarks,
+  locateSeries,
   theme,
   preferences,
   setPreference,
@@ -1468,6 +1469,7 @@ export function Summary({
             scope={scope}
             benchmarks={benchmarks}
             theme={theme}
+            locateSeries={locateSeries}
           />
         ))}
       </div>

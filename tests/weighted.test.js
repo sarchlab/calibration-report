@@ -127,7 +127,7 @@ test('the summary encodes them compactly with the series plots, as the file view
   const decoded = weightedCharts(summary);
   expect(decoded.map((g) => g.group)).toEqual(['g', 'h']);
   expect(decoded[0].benchmarks[0].series).toEqual(
-    file[0].benchmarks[0].series.map((s) => ({...s, error: Number(s.error.toPrecision(4))})),
+    file[0].benchmarks[0].series.map((s) => ({...s, error: Number(s.error.toPrecision(4)), plot: expect.any(Number)})),
   );
   // Without detail the series name no plot.
   const bare = buildSummary(input)({scurve: 0, cdf: 0, scatter: 0}, false);

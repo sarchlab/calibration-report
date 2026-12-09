@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import pg from 'pg';
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest';
-import {handleApi, LEASE_MS, POLL_MARGIN_MS} from '../netlify/lib/api.js';
+import {handleApi, keepWeightedDetail, LEASE_MS, POLL_MARGIN_MS} from '../netlify/lib/api.js';
 import {runCsv} from '../site/csv.js';
 import {
   gaussianPoints,
@@ -1572,6 +1572,46 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect([...store.entries.keys()]).toEqual([`v1/summary${SUMMARY_FORMAT}/${manifest.id}/overview`]);
     });
 
+    it('locates the chart of every weighted series dot, launch-backed and promoted', async () => {
+      const data = [...nwPoints({penalties: [1, 10]}), ...sradPoints({iterations: [1, 2]}), ...gaussianPoints()];
+      const report = {
+        ...launchReport(data, {rodinia_nw: {...nwBenchmark, promote: 'penalty'}}),
+        progress: {total: data.length, completed: 0, running: 0},
+      };
+      const manifest = await seed('weighted-locate', report);
+      const {body} = await api(`/weighted-locate/summary?rid=${manifest.id}&scope=group:${manifest.group_ids.gpu}`);
+      const columns = weightedCharts(body)[0].benchmarks;
+      expect(columns.map((c) => c.benchmark).sort()).toEqual(['rodinia_gaussian', 'rodinia_nw', 'rodinia_srad']);
+      for (const column of columns) {
+        // As the hosted viewer asks: the declared promotion, if any.
+        const promote = column.benchmark === 'rodinia_nw' ? '&promote=penalty' : '';
+        const base = `/weighted-locate/plots?format=4&rid=${manifest.id}&group=gpu&benchmark=${column.benchmark}${promote}`;
+        const {body: page} = await api(base + '&links=1&limit=50');
+        const keys = new Set(page.plots.map((plot) => plot.chart_key));
+        for (const series of column.series) {
+          const located = await api(base + '&point=' + encodeURIComponent(JSON.stringify([series.plot, 0])));
+          expect(located.status).toBe(200);
+          // A chart key the benchmark's pages draw, which a chart link locates.
+          expect(keys.has(located.body.chart_key)).toBe(true);
+          expect((await api(base + '&locate=' + encodeURIComponent(located.body.chart_key))).body.index)
+            .toBe(located.body.index);
+        }
+      }
+      // One NW series per penalty, both kernels pooled.
+      const nw = columns.find((c) => c.benchmark === 'rodinia_nw');
+      expect(nw.series).toHaveLength(2);
+    });
+
+    it('keeps weighted parameters only when the body fits with room for samples', () => {
+      const MB = 1024 * 1024;
+      // The parameters add 0.9 MB, under half the 2 MB budget, but the rest
+      // already takes 1.2 MB: with them the body would exceed it.
+      expect(keepWeightedDetail(2.1 * MB, 1.2 * MB, 2 * MB)).toBe(false);
+      expect(keepWeightedDetail(1.6 * MB, 1.2 * MB, 2 * MB)).toBe(false);
+      expect(keepWeightedDetail(1.4 * MB, 1.2 * MB, 2 * MB)).toBe(true);
+      expect(keepWeightedDetail(0.9 * MB, 0.1 * MB, 2 * MB)).toBe(true);
+    });
+
     it('computes the weighted errors equal to the file viewer, kernels pooled per parameter set', async () => {
       // The third launch of n=48 has no simulator result.
       const failed = (n, k) => (n === 48 && k === 3 ? {state: 'failed', reason: 'crashed'} : null);
@@ -1599,7 +1639,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
           benchmarks: g.benchmarks.map((b) => ({
             ...b,
             error: round(b.error),
-            series: b.series.map((one) => ({...one, error: round(one.error)})),
+            series: b.series.map((one) => ({...one, error: round(one.error), plot: expect.any(Number)})),
           })),
         }));
       const {gpu, cpu} = manifest.group_ids;

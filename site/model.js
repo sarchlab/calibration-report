@@ -1230,6 +1230,8 @@ export function weightedCharts(summary) {
           params: plot?.[2] ?? null,
           kernel: plot?.[3] ?? null,
           unit: series[pairs[seriesPairs[i]][2]][2],
+          // The hosted viewer locates the series' chart by its plot id.
+          plot: refs ? refs[i] : null,
         };
       }),
     })),

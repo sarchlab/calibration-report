@@ -132,3 +132,13 @@ test('a sampled column says how many of its series it draws', () => {
   expect(screen.getByRole('status').textContent).toBe('mSeries300Drawn200 of 300Error151%');
   expect(screen.getByText(/draws a sample of them/)).toBeTruthy();
 });
+
+test('a series tooltip counts the other drawn series of its column with the same error', () => {
+  const data = {group: 'a', error: 15, benchmarks: [column('t', [10, 10, 10, 30])]};
+  const {container} = render(chart(data));
+  const [first, , , last] = container.querySelectorAll('.weighted-series');
+  fireEvent.mouseEnter(first);
+  expect(screen.getByRole('status').textContent).toBe('tp=0Error10%+2 more series with the same error');
+  fireEvent.mouseEnter(last);
+  expect(screen.getByRole('status').textContent).toBe('tp=3Error30%');
+});
