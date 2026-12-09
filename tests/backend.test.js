@@ -2225,9 +2225,10 @@ describe.skipIf(!dsn)('hosted backend', () => {
   });
 
   describe('migration 0006 against live transactions', () => {
-    const scratch = 'cr_migration_locks';
-    const url = new URL(dsn);
-    url.pathname = '/' + scratch;
+    // Each test makes its own scratch database, named for this run, and
+    // drops only the databases it made.
+    const prefix = `cr_migration_locks_${process.pid}_${Date.now().toString(36)}`;
+    const created = [];
     const fiveMigrations = () => [
       migration, projectMigration, pointsMigration, headlineMigration,
       readFileSync(new URL('../netlify/database/migrations/0005_run_short_label.sql', import.meta.url), 'utf8'),
@@ -2236,7 +2237,9 @@ describe.skipIf(!dsn)('hosted backend', () => {
     const report0006 = JSON.stringify({title: 'Live', description: '', live: true, groups: {g: {name: 'G'}}});
     const point = (x) => ({group: 'g', benchmark: 'b', x, non_scaling_params: {p: 1}, values: {hw: x, sim: x}});
     const clients = [];
-    const connect = async () => {
+    const connect = async (database) => {
+      const url = new URL(dsn);
+      url.pathname = '/' + database;
       const client = new pg.Client({connectionString: url.toString()});
       client.on('error', () => {});
       await client.connect();
@@ -2251,24 +2254,35 @@ describe.skipIf(!dsn)('hosted backend', () => {
         if (rows[0]?.wait_event_type === 'Lock') return;
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      throw new Error('the migration never waited for a lock');
+      throw new Error(`backend ${pid} never waited for a lock`);
     };
-    // A database at 0005 with a live run, a transaction `hold(writer,
-    // reader)` that has begun on it, and the migration started meanwhile.
-    const migrateDuring = async (hold, finish) => {
-      await sql(`DROP DATABASE IF EXISTS ${scratch} WITH (FORCE)`);
-      await sql(`CREATE DATABASE ${scratch}`);
-      const setup = await connect();
+    // A new database at 0005 with a live run; resolves to a connect().
+    const liveDatabase = async () => {
+      const database = `${prefix}_${created.length}`;
+      await sql(`CREATE DATABASE ${database}`);
+      created.push(database);
+      const open = () => connect(database);
+      const setup = await open();
       for (const text of fiveMigrations()) await setup.query(text);
       await setup.query('SELECT cr.open_run($1, $2, $3, $4)', ['live', report0006,
         JSON.stringify(benchmarks), JSON.stringify({total: 4, completed: 0, running: 0})]);
-      const live = await connect();
+      return {open, setup};
+    };
+    const pidOf = async (client) =>
+      (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    // A transactional runner applies the file in one transaction.
+    const migrate = (client) =>
+      client.query(`BEGIN; ${launchMigration}; COMMIT;`).then(() => 'migrated');
+    // A database at 0005 with a live run, a transaction `hold(writer,
+    // reader)` that has begun on it, and the migration started meanwhile.
+    const migrateDuring = async (hold, finish) => {
+      const {open, setup} = await liveDatabase();
+      const live = await open();
       await live.query('BEGIN');
       await hold(live);
-      const migrator = await connect();
-      const {rows: [{pid}]} = await migrator.query('SELECT pg_backend_pid() AS pid');
-      // A transactional runner applies the file in one transaction.
-      const migrated = migrator.query(`BEGIN; ${launchMigration}; COMMIT;`).then(() => 'migrated');
+      const migrator = await open();
+      const pid = await pidOf(migrator);
+      const migrated = migrate(migrator);
       await waitingForLock(setup, pid);
       // The live transaction goes on to the tables the migration alters,
       // which it would wait for, deadlocked, had the migration taken them.
@@ -2285,7 +2299,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
     };
     afterAll(async () => {
       await closeAll();
-      await sql(`DROP DATABASE IF EXISTS ${scratch} WITH (FORCE)`);
+      for (const database of created) await sql(`DROP DATABASE IF EXISTS ${database}`);
     });
 
     it('waits for a writer transaction instead of deadlocking', async () => {
@@ -2318,6 +2332,31 @@ describe.skipIf(!dsn)('hosted backend', () => {
         },
       );
       expect(rows).toEqual([]);
+    }, 30_000);
+
+    // A deployment constraint, not a fix: apply 0006 with producers drained.
+    it('fails a put_points call queued behind it with the old function body', async () => {
+      const {open, setup} = await liveDatabase();
+      const reader = await open();
+      await reader.query('BEGIN');
+      await reader.query("SELECT id FROM cr.runs WHERE key = 'live'");
+      const migrator = await open();
+      const migratorPid = await pidOf(migrator);
+      const migrated = migrate(migrator);
+      await waitingForLock(setup, migratorPid);
+      // The 0005 put_points has begun and waits behind the migration at cr.runs.
+      const writer = await open();
+      const writerPid = await pidOf(writer);
+      const put = writer.query('SELECT cr.put_points($1, $2)', ['live', JSON.stringify([point(1)])])
+        .then(() => 'put', (error) => error.code);
+      await waitingForLock(setup, writerPid);
+      await reader.query('COMMIT');
+      expect(await migrated).toBe('migrated');
+      // Its ON CONFLICT names the plots key that 0006 replaced.
+      expect(await put).toBe('42P10');
+      expect(await writer.query('SELECT cr.put_points($1, $2)', ['live', JSON.stringify([point(1)])]))
+        .toBeTruthy();
+      await closeAll();
     }, 30_000);
   });
 });

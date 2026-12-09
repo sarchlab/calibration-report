@@ -27,6 +27,9 @@
 -- needs. LOCK TABLE takes its tables in the order listed. No lock_timeout:
 -- a timed-out migration is a failed deploy too, while waiting cannot
 -- deadlock and lasts only as long as the longest transaction in flight.
+-- Apply it with producers drained: a put_points call queued behind it
+-- resumes with the old function body, whose ON CONFLICT names the plots key
+-- replaced here, and fails (42P10).
 LOCK TABLE cr.runs, cr.benchmarks, cr.params, cr.plots, cr.points IN ACCESS EXCLUSIVE MODE;
 
 ALTER TABLE cr.plots
