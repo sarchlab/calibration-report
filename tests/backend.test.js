@@ -191,6 +191,11 @@ function importReport(report, key, live = false) {
   );
 }
 
+const timing0006 = {
+  hw: {name: 'GPU time', unit: 'ns', role: 'hardware_measurement'},
+  sim: {name: 'Simulated time', unit: 'ns', role: 'simulator_output'},
+};
+
 describe.skipIf(!dsn)('hosted backend', () => {
   let pool;
   const sql = (text, values) => pool.query(text, values);
@@ -2217,5 +2222,102 @@ describe.skipIf(!dsn)('hosted backend', () => {
         expect((await get(kind, `groups:${ids.a},${ids.b},${ids.c}`)).body.groups).toHaveLength(3);
       }
     });
+  });
+
+  describe('migration 0006 against live transactions', () => {
+    const scratch = 'cr_migration_locks';
+    const url = new URL(dsn);
+    url.pathname = '/' + scratch;
+    const fiveMigrations = () => [
+      migration, projectMigration, pointsMigration, headlineMigration,
+      readFileSync(new URL('../netlify/database/migrations/0005_run_short_label.sql', import.meta.url), 'utf8'),
+    ];
+    const benchmarks = {b: {scaling_param: 'x', params: {x: {unit: ''}, p: {unit: ''}}, values: timing0006}};
+    const report0006 = JSON.stringify({title: 'Live', description: '', live: true, groups: {g: {name: 'G'}}});
+    const point = (x) => ({group: 'g', benchmark: 'b', x, non_scaling_params: {p: 1}, values: {hw: x, sim: x}});
+    const clients = [];
+    const connect = async () => {
+      const client = new pg.Client({connectionString: url.toString()});
+      client.on('error', () => {});
+      await client.connect();
+      clients.push(client);
+      return client;
+    };
+    // Resolves once `pid` waits for a lock.
+    const waitingForLock = async (watcher, pid) => {
+      for (let i = 0; i < 200; i++) {
+        const {rows} = await watcher.query(
+          'SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1', [pid]);
+        if (rows[0]?.wait_event_type === 'Lock') return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error('the migration never waited for a lock');
+    };
+    // A database at 0005 with a live run, a transaction `hold(writer,
+    // reader)` that has begun on it, and the migration started meanwhile.
+    const migrateDuring = async (hold, finish) => {
+      await sql(`DROP DATABASE IF EXISTS ${scratch} WITH (FORCE)`);
+      await sql(`CREATE DATABASE ${scratch}`);
+      const setup = await connect();
+      for (const text of fiveMigrations()) await setup.query(text);
+      await setup.query('SELECT cr.open_run($1, $2, $3, $4)', ['live', report0006,
+        JSON.stringify(benchmarks), JSON.stringify({total: 4, completed: 0, running: 0})]);
+      const live = await connect();
+      await live.query('BEGIN');
+      await hold(live);
+      const migrator = await connect();
+      const {rows: [{pid}]} = await migrator.query('SELECT pg_backend_pid() AS pid');
+      // A transactional runner applies the file in one transaction.
+      const migrated = migrator.query(`BEGIN; ${launchMigration}; COMMIT;`).then(() => 'migrated');
+      await waitingForLock(setup, pid);
+      // The live transaction goes on to the tables the migration alters,
+      // which it would wait for, deadlocked, had the migration taken them.
+      await finish(live);
+      await live.query('COMMIT');
+      expect(await migrated).toBe('migrated');
+      const {rows} = await setup.query(
+        `SELECT pl.kernel, count(*)::int AS n FROM cr.points p JOIN cr.plots pl ON pl.id = p.plot_id GROUP BY pl.kernel`);
+      await closeAll();
+      return rows;
+    };
+    const closeAll = async () => {
+      for (const client of clients.splice(0)) await client.end().catch(() => {});
+    };
+    afterAll(async () => {
+      await closeAll();
+      await sql(`DROP DATABASE IF EXISTS ${scratch} WITH (FORCE)`);
+    });
+
+    it('waits for a writer transaction instead of deadlocking', async () => {
+      const put = (client, points) =>
+        client.query('SELECT cr.put_points($1, $2)', ['live', JSON.stringify(points)]);
+      const rows = await migrateDuring(
+        // A writer resumes the run, which touches its benchmarks but no plot ...
+        (live) => live.query('SELECT cr.open_run($1, $2, $3, $4)', ['live', report0006,
+          JSON.stringify(benchmarks), JSON.stringify({total: 4, completed: 0, running: 0})]),
+        // ... then puts points, which touches the plots.
+        async (live) => {
+          await put(live, [point(1), point(2)]);
+          await put(live, [point(3), point(4)]);
+        },
+      );
+      expect(rows).toEqual([{kernel: null, n: 4}]);
+    }, 30_000);
+
+    it('waits for a hosted read transaction instead of deadlocking', async () => {
+      const rows = await migrateDuring(
+        // A plot page: the run, then its group and benchmark ...
+        async (live) => {
+          await live.query("SELECT id FROM cr.runs WHERE key = 'live'");
+          await live.query('SELECT g.id, b.id FROM cr.groups g, cr.benchmarks b');
+        },
+        // ... then its plots and points.
+        async (live) => {
+          await live.query('SELECT id FROM cr.plots');
+          await live.query('SELECT id FROM cr.points');
+        },
+      );
+      expect(rows).toEqual([]);
+    }, 30_000);
   });
 });

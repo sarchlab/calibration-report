@@ -10,6 +10,25 @@
 -- Benchmarks may name a default promoted parameter, `promote`: a declared
 -- non-scaling parameter, fixed at declaration like the scaling parameter.
 
+-- Every lock this migration needs, taken at once before any change, so it
+-- cannot deadlock with live writers (cr.put_points, cr.open_run,
+-- cr.finish_run) or hosted read transactions. Taking them statement by
+-- statement did: the migration held cr.plots and waited for cr.benchmarks,
+-- held by a transaction that then waited for cr.plots. The tables are the
+-- ones altered here (cr.benchmarks, cr.plots, cr.points) and the ones
+-- their new foreign keys reference (cr.params, cr.plots), in the order in
+-- which put_points first touches them: benchmarks, params, plots, points.
+-- cr.runs comes first: every writer and every read transaction touches
+-- cr.runs before any of the others (cr.lock_run, open_run's INSERT,
+-- currentRun and the manifest query; open_run's project check reads only
+-- cr.projects, which this migration leaves alone). So the migration waits
+-- until the transactions in flight end, holding nothing else meanwhile,
+-- and every new one waits for it at cr.runs, before holding any table it
+-- needs. LOCK TABLE takes its tables in the order listed. No lock_timeout:
+-- a timed-out migration is a failed deploy too, while waiting cannot
+-- deadlock and lasts only as long as the longest transaction in flight.
+LOCK TABLE cr.runs, cr.benchmarks, cr.params, cr.plots, cr.points IN ACCESS EXCLUSIVE MODE;
+
 ALTER TABLE cr.plots
   ADD COLUMN kernel text CHECK (kernel <> '' AND octet_length(kernel) <= 200 AND kernel !~ '[[:cntrl:]]'),
   ADD COLUMN launched boolean GENERATED ALWAYS AS (kernel IS NOT NULL) STORED,
