@@ -697,7 +697,7 @@ test('a hosted run shows the server summary and server-paged series', async () =
   fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
   expect(await screen.findByText('Device A accuracy summary')).toBeTruthy();
   // The weighted chart, decoded from the server summary.
-  const weighted = screen.getByText('Benchmark error (weighted)', {selector: 'figcaption span'}).closest('figure');
+  const weighted = screen.getByText('Benchmark error (weighted)', {selector: 'figcaption'}).closest('figure');
   expect(within(weighted).getAllByRole('link', {name: /^gemm: .+% over \d+ series$/})).toHaveLength(1);
   const card = await screen.findByRole('article');
   expect(within(card).getByText('Benchmark-wide error')).toBeTruthy();
@@ -715,7 +715,7 @@ test('a hosted weighted series dot opens the chart the server locates for its pl
   await screen.findByText('Overview · Accuracy summary');
   fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
   await screen.findByText('Device A accuracy summary');
-  const weighted = screen.getByText('Benchmark error (weighted)', {selector: 'figcaption span'}).closest('figure');
+  const weighted = screen.getByText('Benchmark error (weighted)', {selector: 'figcaption'}).closest('figure');
   fireEvent.click(weighted.querySelector('.weighted-series'));
   await waitFor(() => expect(window.location.hash).not.toBe(''));
   const located = calls.find((path) => path.includes('/plots?') && path.includes('point='));
@@ -735,7 +735,7 @@ test('a hosted series dot whose promoted chart draws nothing opens its benchmark
   await screen.findByText('Overview · Accuracy summary');
   fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
   await screen.findByText('Device A accuracy summary');
-  const weighted = screen.getByText('Benchmark error (weighted)', {selector: 'figcaption span'}).closest('figure');
+  const weighted = screen.getByText('Benchmark error (weighted)', {selector: 'figcaption'}).closest('figure');
   fireEvent.click(weighted.querySelector('.weighted-series'));
   const card = '#' + benchmarkAnchor('a', 'gemm');
   await waitFor(() => expect(window.location.hash).toBe(card));
@@ -751,7 +751,7 @@ test('a hosted series dot answered after a newer click leaves the newer target',
   await screen.findByText('Overview · Accuracy summary');
   fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
   await screen.findByText('Device A accuracy summary');
-  const weighted = screen.getByText('Benchmark error (weighted)', {selector: 'figcaption span'}).closest('figure');
+  const weighted = screen.getByText('Benchmark error (weighted)', {selector: 'figcaption'}).closest('figure');
   const [first, second] = weighted.querySelectorAll('.weighted-series');
   // The first lookup is held; the second answers at once.
   state.holds.push({match: 'api/v1/runs/demo/plots', promise: gate.promise});

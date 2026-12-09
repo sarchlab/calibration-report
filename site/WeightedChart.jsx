@@ -8,7 +8,8 @@ import {useElementSize} from '@mantine/hooks';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {niceStep, tickLabel} from './ProjectRuns.jsx';
 import {benchmarkAnchor, chartAnchor, SectionLink, summaryAnchor} from './ReportLinks.jsx';
-import {displayName, plotKey, preferErrorLog, promotedParam} from './model.js';
+import {displayName, orderedMean, plotKey, preferErrorLog, promotedParam} from './model.js';
+import {PlotDetails} from './Charts.jsx';
 
 const H = 284,
   AXIS = 46,
@@ -128,22 +129,26 @@ function errorAxis(data) {
 }
 
 const MAX_CHARS = 16;
-// Height of the group names under a chart that names its groups.
-const GROUP_ROW = 18;
+
+// The groups `data` as one suite: every benchmark (with its `group`) in one
+// list by error, ties by group order and then benchmark, and the suite's
+// weighted error, the mean of all its benchmarks' errors (exact, as each
+// benchmark's error counts all its series, drawn or not). One group's is
+// its own.
+export function weightedSuite(data) {
+  const columns = data
+    .flatMap(({group, benchmarks}, order) => benchmarks.map((column) => ({...column, group, order})))
+    .sort((a, b) => a.error - b.error || a.order - b.order || (a.benchmark < b.benchmark ? -1 : a.benchmark > b.benchmark ? 1 : 0));
+  const error = data.length === 1 ? data[0].error : orderedMean(columns.map((column) => column.error));
+  return {error, columns};
+}
 
 // Where everything of the groups `data` sits in a plot `width` wide (0
-// before it is measured): the axis, the columns (each benchmark with its
-// `group`) and their labels, the groups' sections of columns, and the dots'
-// centers.
-function layout(data, width, named) {
+// before it is measured): the axis, the suite's columns and their labels,
+// and the dots' centers.
+function layout(data, width) {
   const axis = errorAxis(data);
-  const columns = [];
-  const sections = data.map(({group, error, benchmarks}) => {
-    const start = columns.length;
-    for (const column of benchmarks) columns.push({...column, group});
-    return {group, error, start, end: columns.length};
-  });
-  const height = H + (named ? GROUP_ROW : 0);
+  const {error, columns} = weightedSuite(data);
   const labels = columns.map(({benchmark}) => {
     const label = displayName(benchmark);
     return label.length > MAX_CHARS ? label.slice(0, MAX_CHARS - 1) + '…' : label;
@@ -172,27 +177,27 @@ function layout(data, width, named) {
       series: column.series.map((series, j) => ({cx: cx + offset(j), cy: y(series.error)})),
     };
   });
-  return {axis, columns, sections, labels, left, W, height, band, plotHeight, y, marks};
+  return {axis, error, columns, labels, left, W, band, plotHeight, y, marks};
 }
 
 // The weighted chart of the groups `data` ([{group, error, benchmarks}],
-// see weightedCharts), in sections in that order when there are several;
-// `groupName(key)` names a group, and `named` (an Overview of several
-// selected groups, even when only one of them has comparisons) names the
-// groups in the caption, under their sections and in tooltips.
-// `benchmarks` holds the declarations. The
+// see weightedCharts), drawn as one suite (weightedSuite); `count` is the
+// comparisons it covers. `groupName(key)` names a group, and `named` (an
+// Overview of several selected groups, even when only one of them has
+// comparisons) names each benchmark's group in its tooltip and label, as
+// groups may share benchmark names. `benchmarks` holds the declarations. The
 // hosted viewer passes `locateSeries(group, benchmark, series, signal)`,
 // which resolves to the key of the chart of the series' plot (only the
 // server knows it); without it a series links by its file-viewer chart key.
-export function WeightedChart({data, groupName, named = false, scope, benchmarks, theme, locateSeries = null}) {
+export function WeightedChart({data, count, groupName, named = false, scope, benchmarks, theme, locateSeries = null}) {
   const {ref, width} = useElementSize();
   // The hovered mark, {data, i, j}: column i, and its series j or null for
   // the benchmark. It belongs to the data it was hovered in, so new data
   // (a live update may reorder or drop columns) shows none.
   const [hovered, setHover] = useState(null);
-  const {axis, columns, sections, labels, left, W, height, band, plotHeight, y, marks} = useMemo(
-    () => layout(data, width, named),
-    [data, width, named],
+  const {axis, error, columns, labels, left, W, band, plotHeight, y, marks} = useMemo(
+    () => layout(data, width),
+    [data, width],
   );
   const live = hovered?.data === data ? hovered : null;
   const shown = live && columns[live.i];
@@ -236,15 +241,11 @@ export function WeightedChart({data, groupName, named = false, scope, benchmarks
   const anchor = summaryAnchor(scope, 'weighted');
   const sampled = columns.some((column) => column.series.length < column.count);
   const color = theme.palette[0];
-  // Each group's weighted error, named in an Overview of several groups.
-  const values = sections.map(({group, error}) => (named ? groupName(group) + ' ' : '') + formatError(error));
+  const prefix = (column) => (named ? groupName(column.group) + ' · ' : '');
   return (
     <Paper component="figure" className="card report-anchor weighted-chart" id={anchor} withBorder radius="md" p="md">
       <figcaption className="linked-heading">
-        <span>Benchmark error (weighted)</span>
-        <span className="weighted-value" title="Mean of the benchmark errors">
-          {values.join(' · ')}
-        </span>
+        Benchmark error (weighted)
         <SectionLink id={anchor} title="Benchmark error (weighted)" />
       </figcaption>
       <ul className="weighted-legend">
@@ -271,16 +272,12 @@ export function WeightedChart({data, groupName, named = false, scope, benchmarks
         <div className="weighted-plot" style={{width: W}}>
           <svg
             width={W}
-            height={height}
-            viewBox={`0 0 ${W} ${height}`}
+            height={H}
+            viewBox={`0 0 ${W} ${H}`}
             role="img"
             aria-label={
-              'Benchmark error (weighted) ' +
-              sections
-                .map(({group, start, end}, k) =>
-                  values[k] + ': ' +
-                  columns.slice(start, end).map((b) => displayName(b.benchmark) + ' ' + formatError(b.error)).join(', '))
-                .join('; ')
+              'Benchmark error (weighted) ' + formatError(error) + ': ' +
+              columns.map((b) => prefix(b) + displayName(b.benchmark) + ' ' + formatError(b.error)).join(', ')
             }
             onMouseLeave={leave}
           >
@@ -313,33 +310,16 @@ export function WeightedChart({data, groupName, named = false, scope, benchmarks
                 {labels[i]}
               </text>
             ))}
-            {/* Each group's weighted error across its own columns; between
-                groups, a divider, and each group's name under its section. */}
-            {sections.map(({group, error, start, end}, k) => {
-              const from = left + band * start;
-              const to = left + band * end;
-              const chars = Math.max(3, Math.floor((to - from) / 6.5));
-              const name = groupName(group);
-              return (
-                <g key={group} pointerEvents="none">
-                  <line x1={from} x2={to} y1={y(error)} y2={y(error)} stroke={theme.reference} strokeWidth={1.5} strokeDasharray="5 3" />
-                  {/* Over the plot and the names, not the slanted labels. */}
-                  {k > 0 && (
-                    <path
-                      className="weighted-divider"
-                      d={`M${from},${TOP}V${TOP + plotHeight}M${from},${H}V${height - 2}`}
-                      stroke={theme.reference}
-                      strokeWidth={1}
-                    />
-                  )}
-                  {named && (
-                    <text x={(from + to) / 2} y={height - 5} textAnchor="middle" className="weighted-group" fill={theme.label}>
-                      {name.length > chars ? name.slice(0, chars - 1) + '…' : name}
-                    </text>
-                  )}
-                </g>
-              );
-            })}
+            <line
+              x1={left}
+              x2={W - RIGHT}
+              y1={y(error)}
+              y2={y(error)}
+              stroke={theme.reference}
+              strokeWidth={1.5}
+              strokeDasharray="5 3"
+              pointerEvents="none"
+            />
             {/* Series dots under benchmark dots: where they overlap, the
                 benchmark dot, painted last, takes the pointer. A
                 transparent stroke widens each dot's target. */}
@@ -368,7 +348,7 @@ export function WeightedChart({data, groupName, named = false, scope, benchmarks
                 key={column.group + ' ' + column.benchmark}
                 href={'#' + benchmarkAnchor(column.group, column.benchmark)}
                 aria-label={
-                  (named ? groupName(column.group) + ' · ' : '') +
+                  prefix(column) +
                   displayName(column.benchmark) + ': ' + formatError(column.error) + ' over ' +
                   column.count + ' series'
                 }
@@ -406,7 +386,7 @@ export function WeightedChart({data, groupName, named = false, scope, benchmarks
               role="status"
             >
               <strong>
-                {(named ? groupName(shown.group) + ' · ' : '') + displayName(shown.benchmark)}
+                {prefix(shown) + displayName(shown.benchmark)}
               </strong>
               {hover.j === null ? (
                 <>
@@ -429,13 +409,16 @@ export function WeightedChart({data, groupName, named = false, scope, benchmarks
           )}
         </div>
       </div>
-      <p className="summary-note">
-        Each benchmark counts equally, each parameter series equally within its benchmark, each x
-        equally within its series and each launch equally within its x; errors are absolute.
-        {sampled &&
-          ' A benchmark with many series draws a sample of them, evenly spaced by error from the least to the most; its error counts them all.'}
-        {' '}Click a dot to show its benchmark or series.
-      </p>
+      <PlotDetails entries={[['Weighted error', formatError(error)]]} count={count}>
+        <p className="summary-note">
+          Each benchmark counts equally{named ? ', across the selected groups' : ''}, each parameter
+          series equally within its benchmark, each x equally within its series and each launch
+          equally within its x; errors are absolute.
+          {sampled &&
+            ' A benchmark with many series draws a sample of them, evenly spaced by error from the least to the most; its error counts them all.'}
+          {' '}Click a dot to show its benchmark or series.
+        </p>
+      </PlotDetails>
     </Paper>
   );
 }

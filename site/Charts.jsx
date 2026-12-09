@@ -53,7 +53,7 @@ export function Stats({entries, count}) {
     </dl>
   );
 }
-function PlotDetails({children, entries, count}) {
+export function PlotDetails({children, entries, count}) {
   return (
     <footer className="plot-details">
       <div className="description">{children}</div>
@@ -1467,6 +1467,7 @@ export function Summary({
         {model.weighted.length > 0 && (
           <WeightedChart
             data={model.weighted}
+            count={count}
             groupName={groupName}
             named={named}
             scope={scope}

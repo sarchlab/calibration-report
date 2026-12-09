@@ -776,7 +776,7 @@ export function errorPercentiles(pairs) {
 // The mean of `values`, summed in ascending order so that it does not depend
 // on their order: the file viewer and the server meet comparisons in
 // different orders and must agree exactly.
-function orderedMean(values) {
+export function orderedMean(values) {
   const sorted = Float64Array.from(values).sort();
   let sum = 0;
   for (const value of sorted) sum += value;

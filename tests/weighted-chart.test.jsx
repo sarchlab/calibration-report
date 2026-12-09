@@ -4,7 +4,7 @@ import {afterEach, expect, test} from 'vitest';
 import {Report} from '../site/App.jsx';
 import {benchmarkAnchor, chartAnchor} from '../site/ReportLinks.jsx';
 import {plotKey} from '../site/model.js';
-import {WeightedChart} from '../site/WeightedChart.jsx';
+import {WeightedChart, weightedSuite} from '../site/WeightedChart.jsx';
 
 const values = {
   hw: {name: 'Measured', unit: 'ns', role: 'hardware_measurement'},
@@ -26,64 +26,90 @@ const snapshot = {
   ],
 };
 const mount = () => render(<MantineProvider><Report snapshot={snapshot} /></MantineProvider>);
-const figure = (name) => screen.getByText(name, {selector: 'figcaption span'}).closest('figure');
+const figure = (name) => screen.getByText(name, {selector: 'figcaption'}).closest('figure');
 
 afterEach(() => {
   window.location.hash = '';
 });
 
-test('the Overview draws one weighted chart, a section per selected group with its own number', () => {
-  mount();
+// The weighted chart's statistics, as name-value pairs.
+const weightedStats = (chart) =>
+  [...chart.querySelectorAll('.stats > div')].map((entry) => [
+    entry.querySelector('dt').textContent,
+    entry.querySelector('dd').textContent,
+  ]);
+
+test('the Overview draws one weighted chart ranking the selected groups as one suite', () => {
+  // Group b also has wide, at 30%: ranked together the groups interleave.
+  const both = {
+    ...snapshot,
+    data: [
+      ...snapshot.data,
+      {group: 'b', benchmark: 'wide', x: 1, non_scaling_params: {p: 1}, values: {hw: 100, sim: 130}},
+    ],
+  };
+  render(<MantineProvider><Report snapshot={both} /></MantineProvider>);
   const charts = () => document.querySelectorAll('.weighted-chart');
   expect(charts()).toHaveLength(1);
   const chart = figure('Benchmark error (weighted)');
-  expect(within(chart).getByText('Device A 35% · Device B 5%')).toBeTruthy();
-  // A divider between the sections, each group's name under its own, and
-  // a weighted line per group across its own columns only.
+  // A fixed title; the weighted error, the mean of all four benchmarks, is
+  // in the statistics under the plot.
+  expect(chart.querySelector('figcaption').textContent).toBe('Benchmark error (weighted)');
+  expect(weightedStats(chart)).toEqual([['Weighted error', '26.3%']]);
   const svg = chart.querySelector('.weighted-plot svg');
-  expect(svg.querySelectorAll('.weighted-divider')).toHaveLength(1);
-  expect([...svg.querySelectorAll('.weighted-group')].map((t) => t.textContent)).toEqual(['Device A', 'Device B']);
   const lines = [...svg.querySelectorAll('line[stroke-dasharray="5 3"]')];
-  expect(lines).toHaveLength(2);
-  const divider = Number(/^M([\d.]+),/.exec(svg.querySelector('.weighted-divider').getAttribute('d'))[1]);
-  expect(Number(lines[0].getAttribute('x2'))).toBe(divider);
-  expect(Number(lines[1].getAttribute('x1'))).toBe(divider);
-  // Columns in group order, each section by error; each links in its group.
+  expect(lines).toHaveLength(1);
   const links = within(chart).getAllByRole('link', {name: /over \d+ series$/});
   expect(links.map((link) => link.getAttribute('aria-label'))).toEqual([
-    'Device A · narrow: 20% over 1 series',
-    'Device A · wide: 50% over 2 series',
     'Device B · narrow: 5% over 1 series',
+    'Device A · narrow: 20% over 1 series',
+    'Device B · wide: 30% over 1 series',
+    'Device A · wide: 50% over 2 series',
   ]);
-  expect(links[2].getAttribute('href')).toBe('#' + benchmarkAnchor('b', 'narrow'));
+  // The line sits at the mean, between the 20% and 30% dots.
+  const height = (link) => Number(link.querySelector('circle').getAttribute('cy'));
+  const line = Number(lines[0].getAttribute('y1'));
+  expect(line).toBeLessThan(height(links[1]));
+  expect(line).toBeGreaterThan(height(links[2]));
+  // Each column links in its own group; its tooltip names the group.
+  expect(links[2].getAttribute('href')).toBe('#' + benchmarkAnchor('b', 'wide'));
+  expect(links[3].getAttribute('href')).toBe('#' + benchmarkAnchor('a', 'wide'));
   fireEvent.mouseEnter(links[2]);
-  expect(within(chart).getByRole('status').textContent).toBe('Device B · narrowSeries1Error5%');
-  // Toggling a group off leaves one chart of the other, with its number alone.
+  expect(within(chart).getByRole('status').textContent).toBe('Device B · wideSeries1Error30%');
+  // One group selected: its own error, no group names, the same title.
   fireEvent.click(within(screen.getByRole('group', {name: 'Groups in the summary'})).getByRole('button', {name: 'Device B'}));
   expect(charts()).toHaveLength(1);
-  expect(within(figure('Benchmark error (weighted)')).getByText('35%')).toBeTruthy();
-  expect(document.querySelector('.weighted-divider')).toBeNull();
-  expect(document.querySelector('.weighted-group')).toBeNull();
-  // The weighted number is on the chart only, not in the statistics.
-  expect(screen.getAllByText('35%')).toHaveLength(1);
+  const one = figure('Benchmark error (weighted)');
+  expect(weightedStats(one)).toEqual([['Weighted error', '35%']]);
+  expect(within(one).getAllByRole('link', {name: /over \d+ series$/})[0].getAttribute('aria-label')).toBe(
+    'narrow: 20% over 1 series',
+  );
   // A group tab has its own.
   fireEvent.click(screen.getByRole('tab', {name: 'Device B'}));
-  expect(within(figure('Benchmark error (weighted)')).getByText('5%')).toBeTruthy();
+  expect(weightedStats(figure('Benchmark error (weighted)'))).toEqual([['Weighted error', '17.5%']]);
 });
 
 test('an Overview of several groups names its one group with comparisons', () => {
-  // Group b is selected too but has no pair: one section, still named.
+  // Group b is selected too but has no pair: its benchmarks still say A.
   const onlyA = {...snapshot, data: snapshot.data.filter((point) => point.group === 'a')};
   render(<MantineProvider><Report snapshot={onlyA} /></MantineProvider>);
   const chart = figure('Benchmark error (weighted)');
-  expect(within(chart).getByText('Device A 35%')).toBeTruthy();
-  const svg = chart.querySelector('.weighted-plot svg');
-  expect(svg.querySelector('.weighted-divider')).toBeNull();
-  expect([...svg.querySelectorAll('.weighted-group')].map((t) => t.textContent)).toEqual(['Device A']);
+  expect(weightedStats(chart)).toEqual([['Weighted error', '35%']]);
   const links = within(chart).getAllByRole('link', {name: /over \d+ series$/});
   expect(links[0].getAttribute('aria-label')).toBe('Device A · narrow: 20% over 1 series');
   fireEvent.mouseEnter(links[0]);
   expect(within(chart).getByRole('status').textContent).toBe('Device A · narrowSeries1Error20%');
+});
+
+test('a suite ranks equal errors by group order, then benchmark', () => {
+  const group = (key, names) => ({
+    group: key,
+    error: 10,
+    benchmarks: names.map((benchmark) => ({benchmark, error: 10, count: 1, series: []})),
+  });
+  const {error, columns} = weightedSuite([group('z', ['b', 'a']), group('y', ['a'])]);
+  expect(columns.map((column) => column.group + ' ' + column.benchmark)).toEqual(['z a', 'z b', 'y a']);
+  expect(error).toBe(10);
 });
 
 test('hovering shows a benchmark or a series, and clicking jumps to it', () => {
@@ -123,7 +149,7 @@ const dots = () => screen.getAllByRole('link', {name: /over \d+ series$/});
 const groupName = (key) => key;
 const chart = (data) => (
   <MantineProvider>
-    <WeightedChart data={[data]} groupName={groupName} scope="a" benchmarks={{}} theme={theme} />
+    <WeightedChart data={[data]} count={1} groupName={groupName} scope="a" benchmarks={{}} theme={theme} />
   </MantineProvider>
 );
 
@@ -220,7 +246,7 @@ test('a series lookup answered after a newer click or a navigation sets no targe
   data.benchmarks[0].series.forEach((one, i) => (one.plot = 100 + i));
   const {container} = render(
     <MantineProvider>
-      <WeightedChart data={[data]} groupName={groupName} scope="a" benchmarks={{}} theme={theme} locateSeries={locateSeries} />
+      <WeightedChart data={[data]} count={1} groupName={groupName} scope="a" benchmarks={{}} theme={theme} locateSeries={locateSeries} />
     </MantineProvider>,
   );
   const [first, second] = container.querySelectorAll('.weighted-series');
