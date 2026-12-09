@@ -10,13 +10,14 @@ import {
   SUMMARY_FORMAT,
   buildPairs,
   buildSummary,
+  addPointErrors,
   canonicalScope,
-  comparisonPairs,
   defaultGroups,
   isVisibleRow,
-  launchSum,
+  launchAccumulator,
+  mergeUnitTotals,
+  seriesComparisons,
   summaryLimits,
-  unitErrorTotals,
 } from '../../site/model.js';
 
 const PAGE_BYTES = 4 * 1024 * 1024;
@@ -26,10 +27,12 @@ const PAGE_ROWS = 20000;
 const PAGE_BATCH = 256;
 // Launches read per query and per response of a summed plot page: a sum
 // needs every launch at its x, so batches are larger, and a response stops
-// at the first sum that would read past RAW_ROWS (one sum always fits).
+// at the first sum after the first that would read past RAW_ROWS. A sum is
+// built incrementally (launchAccumulator), so its size and memory do not
+// grow with its launches.
 const RAW_BATCH = 2048;
 const RAW_ROWS = 200000;
-// Launches per /launches page.
+// Launches per /launches page, at most; PAGE_BYTES also bounds a page.
 const LAUNCH_PAGE = 1000;
 const SUMMARY_MAX_BYTES = 2 * 1024 * 1024;
 // Total serialized pages of one scope's pairs (§5 Pairs); a larger scope
@@ -449,10 +452,11 @@ async function plotPage(pool, key, query) {
       );
       const plotOf = new Map(plots.map((p) => [String(p.id), p]));
       const meta = {[benchmarkKey]: {values: await benchmarkSeries(client, ids.benchmark_id)}};
-      // Rows and their raw points per plot of the response.
+      const comparisons = seriesComparisons(Object.entries(meta[benchmarkKey].values));
+      // Rows and (summed pages) error totals per plot of the response.
       const byPlot = new Map();
       // The envelope counts against the budget: the longest cursor, and each
-      // plot of the response with its parameters once it has a row.
+      // plot of the response with its parameters once it has an entry.
       const envelope = encoder.encode(
         JSON.stringify({
           revision: run.revision,
@@ -484,43 +488,71 @@ async function plotPage(pool, key, query) {
         position = cursor,
         last = null,
         done = plots.length === 0;
-      // Adds one chart row (a sum, or a raw point) and the raw points it
-      // was made of, unless the page is full: then `next` names the last
-      // row added and false is returned.
-      const add = (row, points) => {
-        const id = String(points[0].plot_id);
-        const plot = plotOf.get(id);
-        let size = encoder.encode(JSON.stringify(row)).length + 1; // comma
-        if (!byPlot.has(id)) size += entrySize(plot);
+      // Error totals of every point read count, whether or not its sum
+      // draws. Those read since the last row added wait here: a
+      // continuation reads again everything after that row, so they belong
+      // to this response only once a later row is added or it ends.
+      let deferred = new Map();
+      const defer = (id, totals) => {
+        if (Object.keys(totals).length)
+          deferred.set(id, mergeUnitTotals([deferred.get(id), totals]));
+      };
+      const newEntries = (ids) =>
+        [...new Set(ids)].reduce((n, id) => n + (byPlot.has(id) ? 0 : entrySize(plotOf.get(id))), 0);
+      const entry = (id) => {
+        if (!byPlot.has(id)) byPlot.set(id, {rows: [], totals: Object.create(null)});
+        return byPlot.get(id);
+      };
+      const commit = () => {
+        for (const [id, totals] of deferred) entry(id).totals = mergeUnitTotals([entry(id).totals, totals]);
+        deferred = new Map();
+      };
+      const cursorOf = (point) =>
+        point.plot_id + ':' + point.x + (raw ? ':' + (point.launch ?? '') : '');
+      // Adds one chart row (a sum, or a raw point) of plot `id`, made of
+      // `reads` points ending at `end` with error totals `totals`, unless
+      // the page is full: then `next` names the last row added and false is
+      // returned. The byte budget applies to every row; a row is bounded
+      // (a sum lists at most SUM_REASONS reasons per state), so the first
+      // always fits.
+      const add = (id, row, reads, end, totals) => {
+        const size = encoder.encode(JSON.stringify(row)).length + 1 + // comma
+          newEntries([id, ...deferred.keys()]);
         if (
-          emitted > 0 &&
-          (emitted === PAGE_ROWS || bytes + size > PAGE_BYTES || scanned + points.length > RAW_ROWS)
+          bytes + size > PAGE_BYTES ||
+          (emitted > 0 && (emitted === PAGE_ROWS || scanned + reads > RAW_ROWS))
         ) {
-          next = last.plot_id + ':' + last.x + (raw ? ':' + (last.launch ?? '') : '');
+          if (emitted === 0) throw new Error('A chart row exceeds the page budget');
+          next = cursorOf(last);
           return false;
         }
-        if (!byPlot.has(id)) byPlot.set(id, {rows: [], points: []});
-        byPlot.get(id).rows.push(row);
-        if (!raw) byPlot.get(id).points.push(...points.map((p) => p.point));
+        if (totals) defer(id, totals);
+        commit();
+        entry(id).rows.push(row);
         bytes += size;
         emitted++;
-        scanned += points.length;
-        last = points.at(-1);
+        scanned += reads;
+        last = end;
         return true;
       };
-      // The points at one (plot, x) read so far, summed once complete.
-      let pending = [];
+      // The sum being read: its plot, x, accumulator, points read, last
+      // point, and error totals.
+      let current = null;
       const flush = () => {
-        if (!pending.length) return true;
-        const points = pending;
-        pending = [];
-        const row = launchSum(points.map((p) => p.point));
+        if (!current) return true;
+        const {id, sum, reads, end, totals} = current;
+        current = null;
+        const row = sum.row();
         // A sum that draws nothing (no value, no drawn status) is no row.
-        return !isVisibleRow(row) || add(row, points);
+        if (!isVisibleRow(row)) {
+          defer(id, totals);
+          return true;
+        }
+        return add(id, row, reads, end, totals);
       };
       // Bounded batches inside this snapshot. Summed pages read every point
-      // (an undrawn launch makes its sum unavailable); raw pages read drawn
-      // points.
+      // (an undrawn launch makes its sum unavailable); raw pages read every
+      // launch and the drawn points without one (the CSV).
       const batchSize = raw ? PAGE_BATCH : RAW_BATCH;
       while (!done) {
         const batch = await rows(
@@ -528,7 +560,7 @@ async function plotPage(pool, key, query) {
           `SELECT ${pointColumns} ${pointJoins}
            WHERE p.plot_id = ANY ($1::bigint[]) AND ${afterCursor}
            GROUP BY p.id
-           ${raw ? 'HAVING bool_or(o.value IS NOT NULL OR o.state = ANY ($5::text[]))' : ''}
+           ${raw ? 'HAVING p.launch IS NOT NULL OR bool_or(o.value IS NOT NULL OR o.state = ANY ($5::text[]))' : ''}
            ORDER BY ${pointOrder}
            LIMIT ${batchSize}`,
           [
@@ -540,21 +572,26 @@ async function plotPage(pool, key, query) {
           ],
         );
         for (const row of batch) {
-          const plot = plotOf.get(String(row.plot_id));
+          const id = String(row.plot_id);
+          const plot = plotOf.get(id);
           const point = toPoint(row, groupKey, benchmarkKey, plot.params, plot.kernel);
           if (raw) {
-            if (!add(point, [row])) {
+            if (!add(id, point, 1, row, null)) {
               done = true;
               break;
             }
             continue;
           }
-          const first = pending[0];
-          if (first && (first.plot_id !== row.plot_id || first.x !== row.x) && !flush()) {
+          if (current && (current.id !== id || current.x !== row.x) && !flush()) {
             done = true;
             break;
           }
-          pending.push({...row, point});
+          current ??= {id, x: row.x, sum: launchAccumulator(), reads: 0, end: null,
+            totals: Object.create(null)};
+          current.sum.add(point);
+          current.reads++;
+          current.end = row;
+          addPointErrors(current.totals, point, comparisons);
         }
         // The next batch starts after the last point read.
         const end = batch.at(-1);
@@ -564,16 +601,19 @@ async function plotPage(pool, key, query) {
           done = true;
         }
       }
+      // The response ends here: the totals read after its last row are its
+      // own, if their plots' entries fit.
+      if (next === null && deferred.size) {
+        const size = newEntries([...deferred.keys()]);
+        if (emitted > 0 && bytes + size > PAGE_BYTES) next = cursorOf(last);
+        else commit();
+      }
       return json(
         {
           revision: run.revision,
           total,
-          plots: [...byPlot].map(([id, {rows: pageRows, points}]) =>
-            plotEntry(
-              plotOf.get(id),
-              pageRows,
-              raw ? null : unitErrorTotals(comparisonPairs(points, meta)),
-            ),
+          plots: [...byPlot].map(([id, {rows: pageRows, totals}]) =>
+            plotEntry(plotOf.get(id), pageRows, raw ? null : totals),
           ),
           next,
         },
@@ -653,15 +693,24 @@ async function launchPage(pool, key, query, plot, x) {
          GROUP BY p.id ORDER BY p.launch LIMIT ${LAUNCH_PAGE + 1}`,
         [plot, Number(x), after === null ? 0 : Number(after)],
       );
-      const more = points.length > LAUNCH_PAGE;
-      const page = points.slice(0, LAUNCH_PAGE);
+      // At most LAUNCH_PAGE launches within PAGE_BYTES, the envelope with
+      // the longest cursor included; a launch is bounded, so one always fits.
+      let bytes = encoder.encode(
+        JSON.stringify({revision: run.revision, rows: [], next: '9'.repeat(10)}),
+      ).length;
+      const page = [];
+      for (const row of points.slice(0, LAUNCH_PAGE)) {
+        const point = toPoint(row, found.group_key, found.benchmark_key, found.params, found.kernel);
+        const size = encoder.encode(JSON.stringify(point)).length + 1;
+        if (page.length && bytes + size > PAGE_BYTES) break;
+        bytes += size;
+        page.push(point);
+      }
       return json(
         {
           revision: run.revision,
-          rows: page.map((row) =>
-            toPoint(row, found.group_key, found.benchmark_key, found.params, found.kernel),
-          ),
-          next: more ? String(page.at(-1).launch) : null,
+          rows: page,
+          next: page.length < points.length ? String(page.at(-1).launch.index) : null,
         },
         {immutable: run.state === 'completed'},
       );

@@ -4,7 +4,7 @@ import {Anchor, Badge, Button, Paper, Tabs} from '@mantine/core';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {PendingProgress, ReportBreadcrumb, ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
 import {Benchmark, Summary} from './Charts.jsx';
-import {PointProvider} from './PointDetails.jsx';
+import {LaunchesChanged, PointProvider} from './PointDetails.jsx';
 import {
   API_VERSION,
   PAIRS_FORMAT,
@@ -35,6 +35,9 @@ class ReplacedRun extends Error {}
 // exactly (decoded parameters may round large integers), and the launches
 // of a launch sum load from.
 const rowPlot = new WeakMap();
+// The plot page revision of each hosted chart row, so that its launches are
+// read from the same data.
+const rowRevision = new WeakMap();
 
 async function fetchJson(path, signal, resource = 'runs') {
   const response = await fetch(`api/${API_VERSION}/${resource}${path}`, {
@@ -544,7 +547,10 @@ function usePlotPage(runKey, manifest, group, benchmark, window, promote, onRepl
                   totals: [],
                 });
               const entry = plots.get(plot.id);
-              for (const row of plot.rows) rowPlot.set(row, plot.id);
+              for (const row of plot.rows) {
+                rowPlot.set(row, plot.id);
+                rowRevision.set(row, body.revision);
+              }
               entry.rows.push(...plot.rows);
               entry.totals.push(plot.totals);
             }
@@ -869,13 +875,16 @@ export function HostedReport({runKey}) {
     return '#' + pointAnchor(point.group, point.benchmark, plot, point.x,
       comparisons[0].unit, series);
   }, [manifest]);
-  // The launches of a loaded launch sum, page by page.
-  const loadLaunches = useCallback((row, after, signal) => {
+  // The launches of a loaded launch sum, page by page, from the revision of
+  // its plot page: a page of another revision is discarded.
+  const loadLaunches = useCallback(async (row, after, signal) => {
     const query = new URLSearchParams({rid: manifest.id, ...(after && {after})});
-    return fetchJson(
+    const page = await fetchJson(
       `${runPath(runKey)}/launches/${rowPlot.get(row)}/${row.x}?${query}`,
       signal,
     );
+    if (page.revision !== rowRevision.get(row)) throw new LaunchesChanged();
+    return page;
   }, [runKey, manifest?.id]);
   const benchmarkStats = useMemo(
     () =>

@@ -31,8 +31,11 @@ import {
   PAIRS_FORMAT,
   rankingStats,
   relabelPairs,
+  rowMarks,
   STALE_MS,
+  SUM_REASONS,
   SUMMARY_FORMAT,
+  unitErrorTotals,
 } from '../site/model.js';
 
 const dsn = process.env.CR_TEST_DSN;
@@ -1589,7 +1592,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect(at(kernel1, 48).values).toEqual({hw: sum(48, [1, 2, 3], hwOf), sim: null});
       expect(at(kernel1, 48).statuses).toEqual({sim: {state: 'failed', reason: 'crashed'}});
       expect(at(kernel1, 48).launches).toEqual({
-        count: 3, unavailable: {sim: 1}, marks: {sim: [['failed', 'crashed', null, 1]]},
+        count: 3, unavailable: {sim: 1}, marks: {sim: [['failed', null, 1, [['crashed', 1]], 0]]},
       });
       // Error totals count every launch's pair, not the sums.
       const pairsOf = (plot) => comparisonPairs(plot.points, report.benchmarks);
@@ -1641,6 +1644,119 @@ describe.skipIf(!dsn)('hosted backend', () => {
       const {body: tail} = await api(nwPath + `&after=${kernel1.id}:48`);
       expect(tail.plots[0].rows.map((row) => row.x)).toEqual([64]);
     }, 60_000);
+
+    it('counts every launch in chart totals and marks a sum missing a launch without a status', async () => {
+      const at = (x, index, values, statuses) => ({
+        group: 'g', benchmark: 'b', x, non_scaling_params: {}, launch: {kernel: 'k', index}, values,
+        ...(statuses && {statuses}),
+      });
+      const data = [
+        at(1, 1, {hw: 10, sim: 11}), at(1, 2, {hw: 20, sim: 25}),
+        // x = 2 is incomplete: launch 2 has no simulator value and no status.
+        at(2, 1, {hw: 30, sim: 27}), at(2, 2, {hw: 40, sim: null}),
+        at(3, 1, {hw: 50, sim: 60}), at(3, 2, {hw: 60, sim: null}, {sim: {state: 'queued'}}),
+      ];
+      const report = runReport({g: {name: 'G'}},
+        {b: {scaling_param: 'x', params: {x: {unit: ''}}, values: timing}}, data);
+      const manifest = await seed('launch-totals', report);
+      const {body} = await api(`/launch-totals/plots?format=4&rid=${manifest.id}&group=g&benchmark=b`);
+      const [plot] = body.plots;
+      const [filePlot] = indexReport(report.data, report.benchmarks).groups.get('g').benchmarks[0].plots;
+      expect(plot.rows).toEqual(JSON.parse(JSON.stringify(summedRows(filePlot.points))));
+      expect(plot.totals).toEqual(unitErrorTotals(comparisonPairs(filePlot.points, report.benchmarks)));
+      expect(plot.totals.ns[0]).toBe(4);
+      for (const x of [2, 3]) {
+        const row = plot.rows.find((r) => r.x === x);
+        expect(row.values.sim).toBeNull();
+        expect(row.statuses).toEqual({sim: {state: 'unavailable'}});
+        expect(rowMarks(row, 'sim')).toEqual([{status: {state: 'unavailable'}, launches: 1}]);
+      }
+    });
+
+    // 63 failed series per launch, each launch with its own long reason.
+    const wideLaunches = (launches, sums) => {
+      const values = Object.fromEntries(
+        Array.from({length: 64}, (_, i) => ['s' + i, {name: 'Series ' + i, unit: 'ns'}]),
+      );
+      const data = [];
+      for (const [x, count] of sums.map((x, i) => [x, i === 0 ? launches : 2]))
+        for (let index = 1; index <= count; index++)
+          data.push({
+            group: 'g', benchmark: 'b', x, non_scaling_params: {}, launch: {kernel: 'k', index},
+            values: {s0: index},
+            statuses: Object.fromEntries(Array.from({length: 63}, (_, s) => [
+              's' + (s + 1), {state: 'failed', reason: String(index).padEnd(1000, 'r')},
+            ])),
+          });
+      return runReport({g: {name: 'G'}}, {b: {scaling_param: 'x', params: {x: {unit: ''}}, values}}, data);
+    };
+
+    it('bounds a wide sum and continues after it', async () => {
+      const report = wideLaunches(400, [1, 2, 3]);
+      const manifest = await seed('wide-sum', report);
+      const path = `/wide-sum/plots?format=4&rid=${manifest.id}&group=g&benchmark=b`;
+      const {body, bytes} = await api(path);
+      expect(bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+      const [plot] = body.plots;
+      expect(plot.rows.map((row) => row.x)).toEqual([1, 2, 3]);
+      const [wide] = plot.rows;
+      expect(wide.launches.count).toBe(400);
+      expect(wide.values).toEqual({s0: 400 * 401 / 2, ...Object.fromEntries(
+        Array.from({length: 63}, (_, s) => ['s' + (s + 1), null]))});
+      const [[state, , launches, reasons, others]] = wide.launches.marks.s7;
+      expect([state, launches, reasons.length, others]).toEqual(['failed', 400, SUM_REASONS, 400 - SUM_REASONS]);
+      expect(reasons[0]).toEqual(['1'.padEnd(1000, 'r'), 1]);
+      // A continuation after the wide sum returns the rest.
+      const {body: tail} = await api(path + `&after=${plot.id}:1`);
+      expect(tail.plots[0].rows.map((row) => row.x)).toEqual([2, 3]);
+      expect(tail.next).toBeNull();
+    }, 60_000);
+
+    it('pages the launches of a wide sum within the byte budget', async () => {
+      const report = wideLaunches(300, [1]);
+      const manifest = await seed('wide-launches', report);
+      const {body: page} = await api(`/wide-launches/plots?format=4&rid=${manifest.id}&group=g&benchmark=b`);
+      const id = page.plots[0].id;
+      const seen = [];
+      let after = null,
+        pages = 0;
+      do {
+        const {body, bytes} = await api(
+          `/wide-launches/launches/${id}/1?rid=${manifest.id}${after ? '&after=' + after : ''}`);
+        expect(bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+        pages++;
+        seen.push(...body.rows.map((row) => row.launch.index));
+        if (body.next) expect(body.next).toBe(String(seen.at(-1)));
+        after = body.next;
+      } while (after);
+      expect(pages).toBeGreaterThanOrEqual(4);
+      expect(seen).toEqual(Array.from({length: 300}, (_, i) => i + 1));
+    }, 60_000);
+
+    it('exports every launch of an exported plot, and no invisible plot', async () => {
+      const point = (x, values, extra = {}) => ({group: 'g', benchmark: 'b', x, non_scaling_params: {}, values, ...extra});
+      const queued = {statuses: {sim: {state: 'queued'}}};
+      const data = [
+        point(1, {hw: 1, sim: 1}, {launch: {kernel: 'k', index: 1}}),
+        // Draws nothing, inside a visible plot: exported.
+        point(1, {hw: null}, {launch: {kernel: 'k', index: 2}, ...queued}),
+        // A plot of queued launches only is invisible: not exported, as an
+        // invisible plot without launches is not.
+        point(1, {hw: null}, {launch: {kernel: 'q', index: 1}, ...queued}),
+        point(1, {hw: 2, sim: 2}),
+        // An undrawn point without a launch stays out of the CSV.
+        point(2, {hw: null}, queued),
+      ];
+      const report = runReport({g: {name: 'G'}},
+        {b: {scaling_param: 'x', params: {x: {unit: ''}}, values: timing}}, data);
+      const manifest = await seed('csv-launches', report);
+      const csv = await runCsv(manifest, async (query) => (await api(`/csv-launches/plots?${query}`)).body);
+      const lines = csv.chunks.join('').split('\r\n').slice(1, -1);
+      expect(csv.rows).toBe(3);
+      expect(lines.map((line) => line.split(',').slice(3, 6))).toEqual([
+        ['1', 'k', '1'], ['1', 'k', '2'], ['1', '', ''],
+      ]);
+    });
 
     it('pages promoted charts over the plots that differ only in the promoted parameter', async () => {
       const data = [...nwPoints({sizes: [32, 48, 64], penalties: [1, 10, 2]})];

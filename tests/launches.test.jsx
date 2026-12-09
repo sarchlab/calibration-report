@@ -62,21 +62,34 @@ describe('launch sums', () => {
     expect({...row.launches.unavailable}).toEqual({sim: 5});
     // The marker shows a drawn status other than `running` if there is one.
     expect({...row.statuses}).toEqual({sim: {state: 'failed', reason: 'crash'}});
-    expect(row.launches.marks.sim).toEqual([['failed', 'crash', null, 2], ['running', null, null, 1]]);
+    // Launches without a value or a drawn status (k = 4 and 6) are counted
+    // as unavailable.
+    expect(row.launches.marks.sim).toEqual([
+      ['failed', null, 2, [['crash', 2]], 0],
+      ['running', null, 1, [[null, 1]], 0],
+      ['unavailable', null, 2, [[null, 2]], 0],
+    ]);
     expect(rowMarks(row, 'sim')).toEqual([
       {status: {state: 'failed', reason: 'crash'}, launches: 2},
       {status: {state: 'running'}, launches: 1},
+      {status: {state: 'unavailable'}, launches: 2},
     ]);
     expect(rowMarks(row, 'hw')).toEqual([]);
     // Kept launches are in index order.
     expect(row.launches.rows.map((point) => point.launch.index)).toEqual([1, 2, 3, 4, 5, 6]);
   });
 
-  test('leave queued-only sums undrawn and points without a launch unchanged', () => {
-    const queued = launchSum([launch(1, {hw: 1}), launch(2, {hw: null}, {hw: {state: 'queued'}})]);
+  test('leave queued-only sums undrawn, mark partly queued ones, and keep points without a launch', () => {
+    const queued = launchSum([launch(1, {hw: null}, {hw: {state: 'queued'}}), launch(2, {hw: null})]);
     expect(queued.values.hw).toBeNull();
     expect('statuses' in queued).toBe(false);
     expect(rowMarks(queued, 'hw')).toEqual([]);
+    // A sum missing for a launch without a drawn status is still marked and
+    // counted, never left out silently.
+    const partly = launchSum([launch(1, {hw: 1}), launch(2, {hw: null}, {hw: {state: 'queued'}})]);
+    expect(partly.values.hw).toBeNull();
+    expect(partly.statuses).toEqual({hw: {state: 'unavailable'}});
+    expect(rowMarks(partly, 'hw')).toEqual([{status: {state: 'unavailable'}, launches: 1}]);
     const plain = {group: 'gpu', benchmark: 'b', x: 1, non_scaling_params: {}, values: {hw: 1}};
     expect(launchSum([plain])).toBe(plain);
     expect(rowMarks({...plain, values: {hw: null}, statuses: {hw: {state: 'timeout'}}}, 'hw')).toEqual([
@@ -86,9 +99,28 @@ describe('launch sums', () => {
     const rows = summedRows([
       {...launch(1, {hw: 2}), x: 8},
       launch(1, {hw: null}, {hw: {state: 'queued'}}),
+      launch(2, {hw: null}),
       {...launch(2, {hw: 3}), x: 8},
     ]);
     expect(rows.map((row) => [row.x, row.values.hw])).toEqual([[8, 5]]);
+  });
+
+  test('bound the reasons a sum lists and count the launches with other reasons', () => {
+    const sum = model.launchAccumulator();
+    for (let k = 1; k <= 50; k++)
+      sum.add(launch(k, {hw: k, sim: null}, {sim: {state: k % 2 ? 'failed' : 'timeout',
+        reason: 'reason ' + (k % 7) + ' ' + 'r'.repeat(900)}}));
+    const row = sum.row();
+    expect(row.launches.count).toBe(50);
+    expect(row.launches.unavailable).toEqual({sim: 50});
+    const [failed, timeout] = row.launches.marks.sim;
+    expect(failed.slice(0, 3)).toEqual(['failed', null, 25]);
+    expect(failed[3]).toHaveLength(model.SUM_REASONS);
+    expect(failed[3].reduce((n, [, launches]) => n + launches, 0) + failed[4]).toBe(25);
+    expect(timeout[2]).toBe(25);
+    const marks = rowMarks(row, 'sim');
+    expect(marks.at(-1)).toEqual({status: {state: 'timeout', reason: 'other reasons'}, launches: timeout[4]});
+    expect(JSON.stringify(row).length).toBeLessThan(2 * model.SUM_REASONS * 1000 + 1000);
   });
 
   test('a file report has one plot per parameters and kernel, summed per x', () => {
@@ -193,6 +225,15 @@ describe('slopes', () => {
     // The same order whatever the plot order.
     expect(promotedAxis([...plots].reverse(), 'p').categories).toEqual(axis.categories);
     expect(promotedAxis([plot(3, []), plot(1.5, [])], 'p').categories).toBeNull();
+  });
+
+  test('categories keep typed values apart and disambiguate only colliding labels', () => {
+    const plots = [true, 'true', 1, '1', 'x'].map((p) => plot(p, [row(1, 0, 0), row(2, 1, 1)]));
+    const axis = promotedAxis(plots, 'p');
+    expect(axis.categories).toEqual(['"1"', '1', '"true"', 'true', 'x']);
+    expect([true, 'true', 1, '1', 'x'].map(axis.position)).toEqual([3, 2, 1, 0, 4]);
+    const rows = promotedRows(plots, 'p', curves, axis);
+    expect(new Set(rows.map((r) => r.x)).size).toBe(5);
   });
 });
 

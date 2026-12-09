@@ -81,6 +81,22 @@ export function mergeErrorTotals(list) {
   );
 }
 
+// Adds the comparison pairs of one point (as comparisonPairs makes them,
+// `comparisons` from seriesComparisons) to unitErrorTotals-shaped `totals`.
+export function addPointErrors(totals, point, comparisons) {
+  for (const {reference, id, unit} of comparisons) {
+    const actual = point.values[reference];
+    const prediction = point.values[id];
+    if (!Number.isFinite(actual) || actual <= 0 || !Number.isFinite(prediction) || prediction <= 0)
+      continue;
+    const error = signedError(actual, prediction);
+    if (!Number.isFinite(error)) continue;
+    const [n, sum, max] = totals[unit] ?? [0, 0, 0];
+    totals[unit] = [n + 1, sum + Math.abs(error), Math.max(max, Math.abs(error))];
+  }
+  return totals;
+}
+
 // errorTotals of `pairs` by unit, keyed by unit (producer-chosen).
 export function unitErrorTotals(pairs) {
   const totals = Object.create(null);
@@ -274,6 +290,9 @@ export const visibleStates = new Map([
   ['memory_limit', {label: 'Memory limit', symbol: '×'}],
   ['unsupported', {label: 'Unsupported', symbol: '×'}],
   ['running', {label: 'Running', symbol: '▶️'}],
+  // Never stored: a launch sum's launches that lack a value without a drawn
+  // status (launchSum).
+  ['unavailable', {label: 'Unavailable', symbol: '?'}],
 ]);
 
 export function isMarked(row, id) {
@@ -313,67 +332,120 @@ export function plotKey(params, kernel = null) {
   return JSON.stringify(kernel === null ? entries : [entries, kernel]);
 }
 
-// The chart row of one plot at one x, from its points there. A point
-// without `launch` is its own row. Launches are summed: each series is the
-// sum over the launches at this x, or null (unavailable) when any launch
-// lacks a finite value for it; a series no launch mentions is left out. An
-// unavailable sum carries the status of one launch that has a drawn status
-// (one that is not `running` if any), so it is marked like a point, and
-// `launches` gives the launch count, the unavailable launches per series
-// and, per series, the drawn statuses as [state, reason, symbol, launches].
-// With `keep`, `launches.rows` keeps the points, in launch order.
-export function launchSum(points, keep = false) {
-  if (points.length === 1 && !points[0].launch) return points[0];
-  const ordered = [...points].sort((a, b) => (a.launch?.index ?? 0) - (b.launch?.index ?? 0));
-  const [first] = ordered;
-  // Series keys are producer-chosen (`__proto__`).
-  const values = Object.create(null);
-  const statuses = Object.create(null);
-  const unavailable = Object.create(null);
-  const marks = Object.create(null);
-  const ids = new Set();
-  for (const point of ordered) {
-    for (const id of Object.keys(point.values)) ids.add(id);
-    for (const id of Object.keys(point.statuses ?? {})) ids.add(id);
-  }
-  for (const id of ids) {
-    let sum = 0,
-      missing = 0;
-    const tally = new Map();
-    for (const point of ordered) {
-      const value = own(point.values, id);
-      if (Number.isFinite(value)) {
-        sum += value;
-        continue;
-      }
-      missing++;
-      const status = own(point.statuses, id);
-      if (!status || !visibleStates.has(status.state)) continue;
-      const key = JSON.stringify([status.state, status.reason ?? null, status.symbol ?? null]);
-      tally.set(key, (tally.get(key) ?? 0) + 1);
-    }
-    if (!missing) {
-      values[id] = sum;
-      continue;
-    }
-    values[id] = null;
-    unavailable[id] = missing;
-    if (!tally.size) continue;
-    marks[id] = Array.from(tally, ([key, n]) => [...JSON.parse(key), n]);
-    const [state, reason, symbol] = marks[id].find(([state]) => state !== 'running') ?? marks[id][0];
-    statuses[id] = {state, ...(reason !== null && {reason}), ...(symbol !== null && {symbol})};
-  }
-  const row = {
-    group: first.group,
-    benchmark: first.benchmark,
-    x: first.x,
-    non_scaling_params: first.non_scaling_params,
-    ...(first.launch && {launch: {kernel: first.launch.kernel}}),
-    values,
-    ...(Object.keys(statuses).length > 0 && {statuses}),
-    launches: {count: ordered.length, unavailable, marks, ...(keep && {rows: ordered})},
+// The distinct reasons a launch sum lists per series and state; launches
+// with other reasons are counted together.
+export const SUM_REASONS = 3;
+
+// The chart row of one plot at one x, built from its points there one at a
+// time (`add`, in launch order) without keeping them; `row()` returns it. A
+// point without `launch` is its own row. Launches are summed: each series
+// is the sum over the launches at this x, or null (unavailable) when any
+// launch lacks a finite value for it; a series no launch mentions is left
+// out. An unavailable sum is marked like a point: `launches` gives the
+// launch count, the unavailable launches per series and, per series, the
+// marks [state, symbol, launches, reasons, others]: each drawn state with
+// its launch count, its first SUM_REASONS distinct reasons (reason or null,
+// launches) and the number of launches with other reasons. Launches without
+// a value or a drawn status are counted under the state `unavailable` when
+// the series has a value or a drawn status at this x, so that a missing
+// sum is never left unexplained. The sum's status is that of one mark (not
+// `running` if any). With `keep`, `launches.rows` keeps the points.
+export function launchAccumulator(keep = false) {
+  let first = null,
+    single = null,
+    count = 0;
+  const kept = [];
+  // Per series: {sum, finite, states: Map(state -> mark)}; producer-chosen
+  // keys (`__proto__`) need a Map.
+  const series = new Map();
+  const of = (id) => {
+    if (!series.has(id)) series.set(id, {sum: 0, finite: 0, states: new Map()});
+    return series.get(id);
   };
-  return row;
+  return {
+    add(point) {
+      if (count === 0 && !point.launch) single = point;
+      first ??= point;
+      count++;
+      if (keep) kept.push(point);
+      for (const id of Object.keys(point.values)) of(id);
+      for (const id of Object.keys(point.statuses ?? {})) of(id);
+      for (const [id, entry] of series) {
+        const value = own(point.values, id);
+        if (Number.isFinite(value)) {
+          entry.sum += value;
+          entry.finite++;
+          continue;
+        }
+        const status = own(point.statuses, id);
+        if (!status || !visibleStates.has(status.state)) continue;
+        if (!entry.states.has(status.state))
+          entry.states.set(status.state, {
+            symbol: status.symbol ?? null,
+            launches: 0,
+            reasons: new Map(),
+            others: 0,
+          });
+        const mark = entry.states.get(status.state);
+        mark.launches++;
+        const reason = status.reason ?? null;
+        if (mark.reasons.has(reason)) mark.reasons.set(reason, mark.reasons.get(reason) + 1);
+        else if (mark.reasons.size < SUM_REASONS) mark.reasons.set(reason, 1);
+        else mark.others++;
+      }
+    },
+    // Series first seen at a later launch lack a value at the earlier ones.
+    row() {
+      if (count === 1 && single) return single;
+      const values = Object.create(null);
+      const statuses = Object.create(null);
+      const unavailable = Object.create(null);
+      const marks = Object.create(null);
+      for (const [id, {sum, finite, states}] of series) {
+        if (finite === count) {
+          values[id] = sum;
+          continue;
+        }
+        values[id] = null;
+        unavailable[id] = count - finite;
+        const list = Array.from(states, ([state, mark]) => [
+          state,
+          mark.symbol,
+          mark.launches,
+          [...mark.reasons],
+          mark.others,
+        ]);
+        const unmarked = count - finite - list.reduce((n, mark) => n + mark[2], 0);
+        if (unmarked > 0 && (finite > 0 || list.length > 0))
+          list.push(['unavailable', null, unmarked, [[null, unmarked]], 0]);
+        if (!list.length) continue;
+        marks[id] = list;
+        const [state, symbol, , [[reason]]] = list.find(([state]) => state !== 'running') ?? list[0];
+        statuses[id] = {state, ...(reason !== null && {reason}), ...(symbol !== null && {symbol})};
+      }
+      const rows = keep
+        ? [...kept].sort((a, b) => (a.launch?.index ?? 0) - (b.launch?.index ?? 0))
+        : null;
+      return {
+        group: first.group,
+        benchmark: first.benchmark,
+        x: first.x,
+        non_scaling_params: first.non_scaling_params,
+        ...(first.launch && {launch: {kernel: first.launch.kernel}}),
+        values,
+        ...(Object.keys(statuses).length > 0 && {statuses}),
+        launches: {count, unavailable, marks, ...(keep && {rows})},
+      };
+    },
+  };
+}
+
+// launchAccumulator's row of `points`, added in launch order.
+export function launchSum(points, keep = false) {
+  const sum = launchAccumulator(keep);
+  for (const point of [...points].sort((a, b) => (a.launch?.index ?? 0) - (b.launch?.index ?? 0)))
+    sum.add(point);
+  return sum.row();
 }
 
 // The chart rows of one plot's points: one launchSum per x, in x order,
@@ -385,14 +457,22 @@ export function summedRows(points, keep = false) {
 }
 
 // The unavailable results to mark for curve `id` of a chart row: each drawn
-// status with the number of launches (1 for a point) that have it.
+// status (state and reason) with the number of launches (1 for a point) that
+// have it, and per state the launches with other reasons.
 export function rowMarks(row, id) {
   if (!isMarked(row, id)) return [];
   if (!row.launches) return [{status: row.statuses[id], launches: 1}];
-  return (own(row.launches.marks, id) ?? []).map(([state, reason, symbol, launches]) => ({
-    status: {state, ...(reason !== null && {reason}), ...(symbol !== null && {symbol})},
-    launches,
-  }));
+  return (own(row.launches.marks, id) ?? []).flatMap(([state, symbol, , reasons, others]) => {
+    const status = (reason) => ({
+      state,
+      ...(reason !== null && {reason}),
+      ...(symbol !== null && {symbol}),
+    });
+    return [
+      ...reasons.map(([reason, launches]) => ({status: status(reason), launches})),
+      ...(others > 0 ? [{status: status('other reasons'), launches: others}] : []),
+    ];
+  });
 }
 
 // Ordinary least squares of y on x over `points` ([x, y], finite): {slope,
@@ -421,17 +501,29 @@ export function linearFit(points) {
 
 // Every promoted value of a promoted chart's plots, and the axis they make:
 // numeric when every value is a finite number (`position(value)` is the
-// value), else categorical (`position(value)` is the index of the value's
-// text among the sorted distinct texts, `categories`).
+// value), else categorical: each distinct typed value (true and "true", 1
+// and "1" differ) is a category, `position(value)` its index among the
+// `categories` labels, sorted by text. A label is the value's text, or its
+// JSON when another value has the same text.
 export function promotedAxis(plots, promote) {
   const values = plots.map((plot) => own(plot.params, promote));
   if (values.every((value) => typeof value === 'number' && Number.isFinite(value)))
     return {categories: null, position: (value) => value};
-  const categories = [...new Set(values.map(String))].sort((a, b) =>
-    a.localeCompare(b, 'en', {numeric: true}),
-  );
-  const index = new Map(categories.map((text, i) => [text, i]));
-  return {categories, position: (value) => index.get(String(value))};
+  const typed = (value) => JSON.stringify(value) ?? 'undefined';
+  const distinct = new Map(values.map((value) => [typed(value), value]));
+  const texts = Map.groupBy(distinct.values(), String);
+  // Sorted by text, values of the same text by their JSON.
+  const entries = Array.from(distinct, ([key, value]) => ({
+    key,
+    text: String(value),
+    label: texts.get(String(value)).length > 1 ? key : String(value),
+  })).sort((a, b) => a.text.localeCompare(b.text, 'en', {numeric: true}) ||
+    (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const index = new Map(entries.map(({key}, i) => [key, i]));
+  return {
+    categories: entries.map(({label}) => label),
+    position: (value) => index.get(typed(value)),
+  };
 }
 
 // The rows of a promoted chart: one per plot (`plots`, each {params, rows}

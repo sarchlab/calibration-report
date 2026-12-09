@@ -10,6 +10,7 @@ import {
   buildSummary,
   comparisonPairs,
   isVisibleRow,
+  launchSum,
   summaryLimits,
   unitErrorTotals,
 } from '../site/model.js';
@@ -143,6 +144,13 @@ function plotPage(group, bump = 0, sameParams = false) {
   });
   return {revision: 1, total: 2, plots, next: null};
 }
+
+// With `launchSums`, each chart row is the sum of two launches of kernel k.
+const launchesOf = (row) => [1, 2].map((index) => ({
+  ...row,
+  launch: {kernel: 'k', index},
+  values: {hw: row.values.hw / 2, sim: row.values.sim / 2},
+}));
 
 // A plot page's error totals, as the server computes them from its rows.
 const withTotals = (plot) => ({...plot, totals: unitErrorTotals(comparisonPairs(plot.rows, benchmarks))});
@@ -315,6 +323,23 @@ function stubApi(state) {
           : {...body, plots: body.plots.slice(0, 1), next: '100:4'};
       }
     }
+    else if (path.includes('/launches/')) {
+      // One launch per page; `launchRevisions` answers successive pages at
+      // these revisions.
+      const [plot, x] = path.split('?')[0].split('/').slice(-2).map(Number);
+      const row = plotPage(rows.find((r) => r.plot === plot).group).plots
+        .find((p) => p.id === plot).rows.find((r) => r.x === x);
+      const after = Number(query.get('after') ?? 0);
+      body = {
+        revision: state.launchRevisions?.shift() ?? state.revision,
+        rows: launchesOf(row).slice(after, after + 1),
+        next: after === 0 ? '1' : null,
+      };
+    }
+    if (path.includes('/plots') && body?.plots && state.launchSums)
+      body = {...body, plots: body.plots.map((plot) => ({
+        ...plot, kernel: 'k', rows: plot.rows.map((row) => launchSum(launchesOf(row))),
+      }))};
     if (path.includes('/plots') && body?.plots) body = {...body, plots: body.plots.map(withTotals)};
     const text = JSON.stringify(body);
     return {ok: true, status: 200, json: async () => JSON.parse(text)};
@@ -1853,5 +1878,55 @@ describe('project card statistics', () => {
     await advance(30);
     expect(statsCalls(calls)).toHaveLength(count);
     unmount();
+  });
+});
+
+describe('launches of a hosted sum', () => {
+  const disclose = (summary) => {
+    const disclosure = summary.closest('details');
+    disclosure.open = true;
+    fireEvent(disclosure, new Event('toggle'));
+  };
+  const details = () => screen.queryByRole('group', {name: 'Point details'});
+  const listed = () => [...details().querySelectorAll('tbody th')].map((th) => th.textContent);
+  const open = async (state) => {
+    const calls = stubApi(state);
+    mount(<HostedReport runKey="demo" />);
+    fireEvent.click(await screen.findByRole('tab', {name: 'Device A'}));
+    await waitFor(() => expect(document.querySelectorAll('.series')).toHaveLength(2));
+    const canvas = document.querySelector('.series canvas');
+    canvas.focus();
+    fireEvent.keyDown(canvas, {key: 'End'});
+    disclose(within(details()).getByText('Launches (2)'));
+    return {calls, canvas};
+  };
+
+  test('discards a launch page written after its sum and says so', async () => {
+    // The second launch page comes from revision 2: a write between pages.
+    const {calls} = await open({revision: 1, computedAt: new Date().toISOString(), launchSums: true,
+      launchRevisions: [1, 2]});
+    await within(details()).findByText(/The data changed since this chart loaded/);
+    expect(listed()).toEqual(['#1']);
+    expect(calls.filter((c) => c.includes('/launches/'))).toEqual([
+      'api/v1/runs/demo/launches/10/4?rid=7',
+      'api/v1/runs/demo/launches/10/4?rid=7&after=1',
+    ]);
+  });
+
+  test('a new selection clears the old launches at once', async () => {
+    const state = {revision: 1, computedAt: new Date().toISOString(), launchSums: true, holds: []};
+    const {canvas} = await open(state);
+    await waitFor(() => expect(listed()).toEqual(['#1', '#2']));
+    // The launches of the newly selected sum are still loading.
+    const gate = deferred();
+    state.holds.push({match: 'api/v1/runs/demo/launches/10/2', promise: gate.promise});
+    fireEvent.keyDown(canvas, {key: 'ArrowLeft'});
+    await waitFor(() => expect(details().textContent).toContain('2'));
+    const list = details().querySelector('.point-launch-list');
+    if (list?.open) expect(listed()).toEqual([]);
+    else disclose(within(details()).getByText('Launches (2)'));
+    expect(listed()).toEqual([]);
+    gate.resolve();
+    await waitFor(() => expect(listed()).toEqual(['#1', '#2']));
   });
 });

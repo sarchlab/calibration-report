@@ -41,12 +41,21 @@ function seriesCell(row, id, unit) {
 
 const shortName = (name) => name.replace(/ kernel time(?: \(median\))?$/i, '');
 
+// A launch page of a later revision than its sum's (Hosted.jsx).
+export class LaunchesChanged extends Error {
+  constructor() {
+    super('The data changed since this chart loaded. Refresh the page to see its launches.');
+    this.name = 'LaunchesChanged';
+  }
+}
+
 // The launches of a launch sum: `row.launches.rows` when kept (file
 // source), else read page by page with `load(after, signal)` ({rows, next})
-// while mounted.
+// while mounted. The state belongs to one sum: another sum's rows are never
+// shown, even before its first page arrives.
 function useLaunchRows(row, load) {
   const kept = row.launches.rows;
-  const [state, setState] = useState({rows: [], done: false, error: null});
+  const [state, setState] = useState({row: null, rows: [], done: false, error: null});
   useEffect(() => {
     if (kept || !load) return;
     const controller = new AbortController();
@@ -59,15 +68,16 @@ function useLaunchRows(row, load) {
           if (controller.signal.aborted) return;
           rows.push(...page.rows);
           after = page.next;
-          setState({rows: [...rows], done: !after, error: null});
+          setState({row, rows: [...rows], done: !after, error: null});
         } while (after);
       } catch (error) {
-        if (!controller.signal.aborted) setState({rows, done: false, error});
+        if (!controller.signal.aborted) setState({row, rows, done: false, error});
       }
     })();
     return () => controller.abort();
-  }, [kept, load]);
-  return kept ? {rows: kept, done: true, error: null} : state;
+  }, [row, kept, load]);
+  if (kept) return {rows: kept, done: true, error: null};
+  return state.row === row ? state : {rows: [], done: false, error: null};
 }
 
 function LaunchTable({row, series, load}) {
@@ -82,7 +92,9 @@ function LaunchTable({row, series, load}) {
       )}
       {error && (
         <p className="muted" role="alert">
-          Could not load the launches: {error.message}
+          {error instanceof LaunchesChanged
+            ? error.message
+            : 'Could not load the launches: ' + error.message}
         </p>
       )}
       <table>
