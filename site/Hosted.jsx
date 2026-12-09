@@ -853,6 +853,10 @@ export function HostedReport({runKey}) {
       unit,
       // The row of the plot at x: the point, or the sum of its launches.
       matches: (row, curve) => curve === series && row.x === x && rowPlot.get(row) === plot,
+      // A launch sum of the plot at x whose series draws no point (a null
+      // sum) opens its details as its status marker does.
+      series,
+      matchesSum: (row) => Boolean(row.launches) && row.x === x && rowPlot.get(row) === plot,
       done: (found) => {
         cancelTarget(target);
         setJump(null);

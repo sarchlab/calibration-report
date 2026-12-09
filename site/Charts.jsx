@@ -514,7 +514,9 @@ export function PlotCanvas({
   }, [zoomable, allowed]);
   const plot = {id, canvas, wrapper, points, summary, linked, detailsTarget, anchor};
   // A requested point of this chart (PointProvider `request`): scroll to the
-  // chart, select the point and focus its details, or report it missing.
+  // chart, select the point and focus its details, or, for a launch sum
+  // without that point (`request.matchesSum`), the sum's details as its
+  // status marker opens them; else report it missing.
   const latestPlot = useRef(plot);
   latestPlot.current = plot;
   useEffect(() => {
@@ -525,8 +527,16 @@ export function PlotCanvas({
     );
     document.getElementById(anchor)?.scrollIntoView?.({block: 'start'});
     if (index >= 0) select(current, index, true);
-    request.done(index >= 0);
-  }, [request, anchor, drawing, select]);
+    const sum = index < 0 && request.matchesSum && spec.rows?.find(request.matchesSum);
+    if (sum)
+      select(
+        {...current, points: [...current.points,
+          {description: pointDescription(sum, [], {}, request.series)}]},
+        current.points.length,
+        true,
+      );
+    request.done(index >= 0 || Boolean(sum));
+  }, [request, anchor, drawing, select, spec.rows]);
   const pinned = selection?.id === id;
   const active = pinned
     ? selection

@@ -25,15 +25,17 @@ const PAGE_ROWS = 20000;
 // Rows read per query of a plot chunk, so a chunk never buffers more than
 // this many points beyond its budget.
 const PAGE_BATCH = 256;
-// Launches read per query and per response of a summed plot page: a sum
-// needs every launch at its x, so batches are larger, and a response stops
+// Launches read per query and per response of a summed plot page: a
+// response stops
 // at the first sum after the first that would read past RAW_ROWS, drawn or
 // not. A sum is built incrementally (launchAccumulator), so its size and
 // memory do not grow with its launches.
-const RAW_BATCH = 2048;
+const RAW_BATCH = 256;
 const RAW_ROWS = 200000;
-// Launches per /launches page, at most; PAGE_BYTES also bounds a page.
+// Launches per /launches page, at most; PAGE_BYTES also bounds a page,
+// which reads LAUNCH_BATCH launches per query until it is full.
 const LAUNCH_PAGE = 1000;
+const LAUNCH_BATCH = 250;
 const SUMMARY_MAX_BYTES = 2 * 1024 * 1024;
 // Total serialized pages of one scope's pairs (§5 Pairs); a larger scope
 // keeps its sampled charts. `PAIRS_MAX_BYTES` in the environment lowers it.
@@ -671,31 +673,43 @@ async function launchPage(pool, key, query, plot, x) {
       const run = await currentRun(client, key, query.get('rid'));
       const found = await runPlot(client, run, plot);
       if (found.kernel === null) throw new HttpError(404, 'Not a launch plot');
-      const points = await rows(
-        client,
-        `SELECT ${pointColumns} ${pointJoins}
-         WHERE p.plot_id = $1 AND p.x = $2 AND p.launch > $3::integer
-         GROUP BY p.id ORDER BY p.launch LIMIT ${LAUNCH_PAGE + 1}`,
-        [plot, Number(x), after === null ? 0 : Number(after)],
-      );
       // At most LAUNCH_PAGE launches within PAGE_BYTES, the envelope with
       // the longest cursor included; a launch is bounded, so one always fits.
+      // Each query reads one launch beyond the batch, to tell whether more
+      // follow.
       let bytes = encoder.encode(
         JSON.stringify({revision: run.revision, rows: [], next: '9'.repeat(10)}),
       ).length;
       const page = [];
-      for (const row of points.slice(0, LAUNCH_PAGE)) {
-        const point = toPoint(row, found.group_key, found.benchmark_key, found.params, found.kernel);
-        const size = encoder.encode(JSON.stringify(point)).length + 1;
-        if (page.length && bytes + size > PAGE_BYTES) break;
-        bytes += size;
-        page.push(point);
+      let more = true,
+        full = false,
+        position = after === null ? 0 : Number(after);
+      while (more && !full) {
+        const batch = await rows(
+          client,
+          `SELECT ${pointColumns} ${pointJoins}
+           WHERE p.plot_id = $1 AND p.x = $2 AND p.launch > $3::integer
+           GROUP BY p.id ORDER BY p.launch LIMIT ${LAUNCH_BATCH + 1}`,
+          [plot, Number(x), position],
+        );
+        more = batch.length > LAUNCH_BATCH;
+        for (const row of batch.slice(0, LAUNCH_BATCH)) {
+          const point = toPoint(row, found.group_key, found.benchmark_key, found.params, found.kernel);
+          const size = encoder.encode(JSON.stringify(point)).length + 1;
+          if (page.length === LAUNCH_PAGE || (page.length && bytes + size > PAGE_BYTES)) {
+            full = more = true;
+            break;
+          }
+          bytes += size;
+          page.push(point);
+          position = row.launch;
+        }
       }
       return json(
         {
           revision: run.revision,
           rows: page,
-          next: page.length < points.length ? String(page.at(-1).launch.index) : null,
+          next: more ? String(page.at(-1).launch.index) : null,
         },
         {immutable: run.state === 'completed'},
       );

@@ -404,6 +404,8 @@ export function launchAccumulator(keep = false) {
       const statuses = Object.create(null);
       const unavailable = Object.create(null);
       const marks = Object.create(null);
+      // The sum draws when any series has a value or a drawn status here.
+      const drawable = [...series.values()].some(({finite, states}) => finite > 0 || states.size > 0);
       for (const [id, {sum, finite, states}] of series) {
         if (finite === count) {
           values[id] = sum;
@@ -419,7 +421,7 @@ export function launchAccumulator(keep = false) {
           mark.others,
         ]);
         const unmarked = count - finite - list.reduce((n, mark) => n + mark[2], 0);
-        if (unmarked > 0 && (finite > 0 || list.length > 0))
+        if (unmarked > 0 && drawable)
           list.push(['unavailable', null, unmarked, [[null, unmarked]], 0]);
         if (!list.length) continue;
         marks[id] = list;

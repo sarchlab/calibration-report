@@ -91,6 +91,11 @@ describe('launch sums', () => {
     expect(partly.values.hw).toBeNull();
     expect(partly.statuses).toEqual({hw: {state: 'unavailable'}});
     expect(rowMarks(partly, 'hw')).toEqual([{status: {state: 'unavailable'}, launches: 1}]);
+    // Complete hardware makes the sum drawable, so two statusless simulated
+    // nulls are marked too.
+    const statusless = launchSum([launch(1, {hw: 1, sim: null}), launch(2, {hw: 2, sim: null})]);
+    expect({...statusless.values}).toEqual({hw: 3, sim: null});
+    expect(rowMarks(statusless, 'sim')).toEqual([{status: {state: 'unavailable'}, launches: 2}]);
     const plain = {group: 'gpu', benchmark: 'b', x: 1, non_scaling_params: {}, values: {hw: 1}};
     expect(launchSum([plain])).toBe(plain);
     expect(rowMarks({...plain, values: {hw: null}, statuses: {hw: {state: 'timeout'}}}, 'hw')).toEqual([

@@ -148,12 +148,15 @@ function plotPage(group, bump = 0, sameParams = false) {
 // With `launchSums`, each chart row is the sum of two launches of kernel k.
 // With `statusOnlyX`, the launches at that x have no value and a failed
 // simulation.
-const launchesOf = (row, statusOnlyX) => [1, 2].map((index) => ({
+// With `failedSibling`, launch 2 of every sum has a failed simulation.
+const launchesOf = (row, statusOnlyX, failedSibling = false) => [1, 2].map((index) => ({
   ...row,
   launch: {kernel: 'k', index},
   ...(row.x === statusOnlyX
     ? {values: {hw: null, sim: null}, statuses: {sim: {state: 'failed', reason: 'crash ' + index}}}
-    : {values: {hw: row.values.hw / 2, sim: row.values.sim / 2}}),
+    : failedSibling && index === 2
+      ? {values: {hw: row.values.hw / 2, sim: null}, statuses: {sim: {state: 'failed', reason: 'crash'}}}
+      : {values: {hw: row.values.hw / 2, sim: row.values.sim / 2}}),
 }));
 
 // A plot page's error totals, as the server computes them from its rows.
@@ -336,13 +339,13 @@ function stubApi(state) {
       const after = Number(query.get('after') ?? 0);
       body = {
         revision: state.launchRevisions?.shift() ?? state.revision,
-        rows: launchesOf(row, state.statusOnlyX).slice(after, after + 1),
+        rows: launchesOf(row, state.statusOnlyX, state.failedSibling).slice(after, after + 1),
         next: after === 0 ? '1' : null,
       };
     }
     if (path.includes('/plots') && body?.plots && state.launchSums)
       body = {...body, plots: body.plots.map((plot) => ({
-        ...plot, kernel: 'k', rows: plot.rows.map((row) => launchSum(launchesOf(row, state.statusOnlyX))),
+        ...plot, kernel: 'k', rows: plot.rows.map((row) => launchSum(launchesOf(row, state.statusOnlyX, state.failedSibling))),
       }))};
     if (path.includes('/plots') && body?.plots) body = {...body, plots: body.plots.map(withTotals)};
     const text = JSON.stringify(body);
@@ -1944,5 +1947,21 @@ describe('launches of a hosted sum', () => {
     disclose(within(details()).getByText('Launches (2)'));
     await waitFor(() => expect(listed()).toEqual(['#1', '#2']));
     expect(details().querySelector('.point-launch-list tbody').textContent).toContain('failed · crash 2');
+  });
+
+  test('Show in chart opens a sum whose simulated value is unavailable', async () => {
+    stubApi({revision: 1, pageParams: true, computedAt: new Date().toISOString(), launchSums: true,
+      failedSibling: true});
+    render(<MantineProvider env="test"><HostedReport runKey="demo" /></MantineProvider>);
+    fireEvent.click(await screen.findByRole('button', {name: /^Expand S-curve/}));
+    const canvas = within(screen.getByRole('dialog')).getByRole('img');
+    canvas.focus();
+    fireEvent.keyDown(canvas, {key: 'End'});
+    fireEvent.click(within(details()).getByRole('link', {name: 'Show in chart'}));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await waitFor(() => expect(within(details() ?? document.body).queryByText('Launches (2)')).toBeTruthy());
+    expect(screen.queryByText('The linked point is no longer in this chart.')).toBeNull();
+    disclose(within(details()).getByText('Launches (2)'));
+    await waitFor(() => expect(listed()).toEqual(['#1', '#2']));
   });
 });
