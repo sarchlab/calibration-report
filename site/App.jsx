@@ -273,7 +273,6 @@ export function Report({snapshot, revision = 0, waiting = false}) {
               scope={group}
               groups={report.groups}
               named={overview && overviewKeys.size > 1}
-              benchmarks={benchmarks}
               theme={theme}
               preferences={preferences}
               setPreference={setPreference}

@@ -1,10 +1,10 @@
 import {MantineProvider} from '@mantine/core';
-import {fireEvent, render, screen, waitFor, within} from '@testing-library/react';
+import {fireEvent, render, screen, within} from '@testing-library/react';
 import {afterEach, expect, test} from 'vitest';
 import {Report} from '../site/App.jsx';
-import {benchmarkAnchor, chartAnchor} from '../site/ReportLinks.jsx';
-import {plotKey} from '../site/model.js';
-import {swarm, WeightedChart, weightedSuite} from '../site/WeightedChart.jsx';
+import {benchmarkAnchor} from '../site/ReportLinks.jsx';
+import {seriesBox} from '../site/model.js';
+import {WeightedChart, weightedSuite} from '../site/WeightedChart.jsx';
 
 const values = {
   hw: {name: 'Measured', unit: 'ns', role: 'hardware_measurement'},
@@ -118,7 +118,7 @@ test('the weighted chart expands to a full-screen overlay like the other summary
   fireEvent.click(screen.getByRole('button', {name: 'Expand Benchmark error (weighted)'}));
   const dialog = () => screen.getByRole('dialog');
   expect(within(dialog()).getByText('Benchmark error (weighted)')).toBeTruthy();
-  expect(within(dialog()).getByText('Parameter series')).toBeTruthy();
+  expect(within(dialog()).getByText('Outlier series')).toBeTruthy();
   const plot = within(dialog()).getByRole('img');
   expect(plot.closest('.chart-overlay-plot')).toBeTruthy();
   fireEvent.keyDown(document.activeElement ?? document.body, {key: 'Escape'});
@@ -138,36 +138,39 @@ test('a suite ranks by decreasing error, equal errors by group order, then bench
   const group = (key, names) => ({
     group: key,
     error: 10,
-    benchmarks: names.map((benchmark) => ({benchmark, error: 10, count: 1, series: []})),
+    benchmarks: names.map((benchmark) => ({benchmark, error: 10, count: 1})),
   });
-  const top = {group: 'x', error: 50, benchmarks: [{benchmark: 'c', error: 50, count: 1, series: []}]};
+  const top = {group: 'x', error: 50, benchmarks: [{benchmark: 'c', error: 50, count: 1}]};
   const {error, columns} = weightedSuite([group('z', ['b', 'a']), group('y', ['a']), top]);
   expect(columns.map((column) => column.group + ' ' + column.benchmark)).toEqual(['x c', 'z a', 'z b', 'y a']);
   expect(error).toBe(20);
 });
 
-test('hovering shows a benchmark or a series, and clicking jumps to it', () => {
+test('a column is one link to its benchmark, whose tooltip gives its box plot', () => {
   mount();
   fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
   const chart = figure('Benchmark error (weighted)');
   const svg = within(chart).getByRole('img');
-  // Columns by decreasing benchmark error: wide (50%), then narrow (20%).
+  // Columns by decreasing benchmark error: wide (50%), then narrow (20%);
+  // besides the section link, they are the chart's only links.
   const links = within(chart).getAllByRole('link', {name: /over \d series/});
   expect(links.map((link) => link.getAttribute('aria-label'))).toEqual([
     'wide: 50% over 2 series',
     'narrow: 20% over 1 series',
   ]);
+  expect(within(chart).getAllByRole('link')).toHaveLength(3);
   expect(links[0].getAttribute('href')).toBe('#' + benchmarkAnchor('a', 'wide'));
+  // Series at 10% and 90%: quartiles 30, 50, 70; whiskers at the extremes.
   fireEvent.mouseEnter(links[0]);
-  expect(within(chart).getByRole('status').textContent).toBe('wideSeries2Error50%');
-  // The p=2 series sits far above its benchmark's dot.
-  const small = [...svg.querySelectorAll('.weighted-series')]
-    .reduce((top, circle) => (Number(circle.getAttribute('cy')) < Number(top.getAttribute('cy')) ? circle : top));
+  expect(within(chart).getByRole('status').textContent).toBe(
+    'wideSeries2Mean (weighted)50%Median50%Q1–Q330% – 70%Whiskers10% – 90%',
+  );
   fireEvent.mouseLeave(links[0]);
-  fireEvent.mouseEnter(small);
-  expect(within(chart).getByRole('status').textContent).toBe('widep=2 BError90%');
-  fireEvent.click(small);
-  expect(window.location.hash).toBe('#' + chartAnchor('a', 'wide', plotKey({p: 2}), 'ns'));
+  // A lone series has no box; its dot is the benchmark's.
+  fireEvent.focus(links[1]);
+  expect(within(chart).getByRole('status').textContent).toBe('narrowSeries1Error20%');
+  expect(links[0].querySelector('.weighted-box')).toBeTruthy();
+  expect(links[1].querySelector('.weighted-box')).toBeNull();
   fireEvent.mouseLeave(svg);
   expect(within(chart).queryByRole('status')).toBeNull();
 });
@@ -177,22 +180,23 @@ const column = (benchmark, errors) => ({
   benchmark,
   error: errors.reduce((a, b) => a + b, 0) / errors.length,
   count: errors.length,
-  series: errors.map((error, i) => ({error, params: {p: i}, kernel: null, unit: 'ns'})),
+  ...seriesBox(errors),
 });
 const dots = () => screen.getAllByRole('link', {name: /over \d+ series$/});
 const groupName = (key) => key;
 const chart = (data) => (
   <MantineProvider>
-    <WeightedChart data={[data]} count={1} groupName={groupName} scope="a" benchmarks={{}} theme={theme} />
+    <WeightedChart data={[data]} count={1} groupName={groupName} scope="a" theme={theme} />
   </MantineProvider>
 );
+const num = (element, name) => Number(element.getAttribute(name));
 
-test('a live update drops a hover whose mark moved or went away', () => {
+test('a live update drops a hover whose column moved or went away', () => {
   const first = {group: 'a', error: 30, benchmarks: [column('x', [10, 30]), column('y', [40])]};
   const view = render(chart(first));
-  fireEvent.mouseEnter(view.container.querySelectorAll('.weighted-series')[1]);
+  fireEvent.mouseEnter(dots()[1]);
   expect(screen.getByRole('status').textContent).toContain('x');
-  // Reordered: the hovered series' index now names another mark.
+  // Reordered: the hovered index now names another column.
   view.rerender(chart({...first, benchmarks: [column('y', [5]), column('x', [10, 30])]}));
   expect(screen.queryByRole('status')).toBeNull();
   fireEvent.mouseEnter(dots()[0]);
@@ -202,153 +206,53 @@ test('a live update drops a hover whose mark moved or went away', () => {
   expect(screen.queryByRole('status')).toBeNull();
 });
 
-test('a lone series sits at the center of its column, under its benchmark', () => {
-  const data = {group: 'a', error: 20, benchmarks: Array.from({length: 40}, (_, i) => column('b' + i, [10 + i]))};
-  const {container} = render(chart(data));
-  const big = dots()[0].querySelector('circle');
-  const small = container.querySelectorAll('.weighted-series')[0];
-  expect([small.getAttribute('cx'), small.getAttribute('cy')]).toEqual([big.getAttribute('cx'), big.getAttribute('cy')]);
-  // The benchmark's dot, painted later, is on top.
-  expect(small.compareDocumentPosition(big) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+test('a box spans the quartiles, its whiskers 1.5 IQR, and outliers beyond are inert circles', () => {
+  const errors = [1, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 90];
+  const {container} = render(chart({group: 'a', error: 20, benchmarks: [column('s', errors)]}));
+  const [link] = dots();
+  const box = link.querySelector('.weighted-box rect');
+  const [upper, lower, top, bottom] = link.querySelectorAll('.weighted-box line');
+  const median = link.querySelectorAll('.weighted-box line')[4];
+  // Pixels grow downward: hi above q3, the median inside the box, lo below q1.
+  expect(num(upper, 'y1')).toBeLessThan(num(box, 'y'));
+  expect(num(upper, 'y2')).toBeCloseTo(num(box, 'y'), 9);
+  expect(num(median, 'y1')).toBeGreaterThan(num(box, 'y'));
+  expect(num(median, 'y1')).toBeLessThan(num(box, 'y') + num(box, 'height'));
+  expect(num(lower, 'y1')).toBeCloseTo(num(box, 'y') + num(box, 'height'), 9);
+  expect(num(top, 'y1')).toBe(num(upper, 'y1'));
+  expect(num(bottom, 'y1')).toBe(num(lower, 'y2'));
+  // Outliers 1% and 90%, beyond the whiskers, outside the link.
+  const outliers = [...container.querySelectorAll('.weighted-outliers circle')];
+  expect(outliers).toHaveLength(2);
+  expect(outliers.map((c) => num(c, 'cy')).sort((a, b) => a - b)[0]).toBeLessThan(num(top, 'y1'));
+  expect(outliers.map((c) => num(c, 'cy')).sort((a, b) => b - a)[0]).toBeGreaterThan(num(bottom, 'y1'));
+  expect(container.querySelector('.weighted-outliers').getAttribute('pointer-events')).toBe('none');
+  expect(outliers.some((c) => c.closest('a'))).toBe(false);
 });
 
-// The drawn series dots of each column of a rendered chart, {cx, cy}, and
-// the columns' centers and band.
-const swarmOf = (container) => {
-  const centers = [...container.querySelectorAll('a > circle')].map((c) => Number(c.getAttribute('cx')));
-  const series = [...container.querySelectorAll('.weighted-plot svg > g')].filter((g) => g.querySelector('.weighted-series'));
-  return {
-    centers,
-    band: centers.length > 1 ? centers[1] - centers[0] : null,
-    columns: series.map((g) =>
-      [...g.querySelectorAll('.weighted-series')].map((c) => ({cx: Number(c.getAttribute('cx')), cy: Number(c.getAttribute('cy'))})),
-    ),
-  };
-};
-
-test('series dots form a swarm: no two overlap, and equal errors spread evenly to both sides', () => {
-  // A spread of errors, a run of equal ones and a near tie.
-  const errors = [5, 8, 8.2, 12, 12, 12, 12, 12, 15, 15.1, 15.2, 30, 31, 45];
-  const data = {group: 'a', error: 20, benchmarks: [column('s', errors), column('t', [20])]};
-  const {container} = render(chart(data));
-  const {centers: all, columns} = swarmOf(container);
-  // Column s is second: its error (17.3%) is below t's.
-  const dotsOf = columns[1];
-  const centers = [all[1]];
-  for (let a = 0; a < dotsOf.length; a++)
-    for (let b = a + 1; b < dotsOf.length; b++)
-      expect(Math.hypot(dotsOf[a].cx - dotsOf[b].cx, dotsOf[a].cy - dotsOf[b].cy)).toBeGreaterThanOrEqual(5);
-  // The five 12% dots: the center, then pairs at equal distances either side.
-  const twelve = dotsOf.filter((dot, j) => errors[j] === 12).map((dot) => +(dot.cx - centers[0]).toFixed(6));
-  expect(twelve[0]).toBe(0);
-  const d = Math.abs(twelve[1]);
-  expect(twelve.map(Math.abs).sort((x, y) => x - y)).toEqual([0, d, d, 2 * d, 2 * d]);
-  expect(twelve.reduce((sum, x) => sum + x, 0)).toBeCloseTo(0);
-  // A lone error sits at the center.
-  expect(dotsOf[errors.indexOf(45)].cx).toBe(centers[0]);
+test('equal series draw a flat box at their error', () => {
+  render(chart({group: 'a', error: 4, benchmarks: [column('e', [4, 4, 4])]}));
+  const [link] = dots();
+  const box = link.querySelector('.weighted-box rect');
+  expect(num(box, 'height')).toBe(0);
+  expect(num(link.querySelectorAll('.weighted-box line')[4], 'y1')).toBe(num(box, 'y'));
+  expect(num(link.querySelector(':scope > circle'), 'cy')).toBe(num(box, 'y'));
+  expect(document.querySelectorAll('.weighted-outliers circle')).toHaveLength(0);
 });
 
-test('the swarm is deterministic and alternates sides by distance', () => {
-  const offsets = swarm([50, 50, 50, 50, 50], 100);
-  expect(offsets).toEqual(swarm([50, 50, 50, 50, 50], 100));
-  expect(offsets[0]).toBe(0);
-  expect(offsets[1]).toBeCloseTo(-5.5);
-  expect(offsets[2]).toBeCloseTo(5.5);
-  expect(offsets.slice(3).map(Math.abs)).toEqual([11, 11]);
-  expect(Math.sign(offsets[3])).toBe(-Math.sign(offsets[4]));
-  // Far apart heights: every dot at the center.
-  expect(swarm([10, 30, 50], 100)).toEqual([0, 0, 0]);
+test('exact matches sit at the floor of a log axis', () => {
+  // Errors over five decades choose a log axis.
+  const errors = [0, 0, 0, 0.01, 0.1, 1, 10, 100, 1000];
+  const {container} = render(chart({group: 'a', error: 123, benchmarks: [column('z', errors)]}));
+  const ticks = [...container.querySelectorAll('.weighted-tick')].map((t) => t.textContent);
+  // Decades from the least drawn positive value, the median 0.1%.
+  expect(ticks.slice(0, 4)).toEqual(['0.1%', '1%', '10%', '100%']);
+  const grid = [...container.querySelectorAll('.weighted-plot svg > g > line')].map((line) => num(line, 'y1'));
+  const floor = Math.max(...grid);
+  const [link] = dots();
+  // q1 and the low whisker are 0: at the floor.
+  const box = link.querySelector('.weighted-box rect');
+  expect(num(box, 'y') + num(box, 'height')).toBeCloseTo(floor, 9);
+  expect(num(link.querySelectorAll('.weighted-box line')[1], 'y2')).toBeCloseTo(floor, 9);
 });
 
-test('a crowded swarm stays inside its band, at the edges', () => {
-  const data = {
-    group: 'a',
-    error: 20,
-    benchmarks: Array.from({length: 40}, (_, i) => column('b' + i, Array.from({length: 30}, () => 10 + i))),
-  };
-  const {container} = render(chart(data));
-  const {centers, band, columns} = swarmOf(container);
-  columns.forEach((column, i) => {
-    for (const dot of column) expect(Math.abs(dot.cx - centers[i])).toBeLessThanOrEqual(band / 2 - 2.5 + 1e-9);
-    // Unclamped dots never overlap.
-    const free = column.filter((dot) => Math.abs(dot.cx - centers[i]) < band / 2 - 2.5 - 1e-9);
-    for (let a = 0; a < free.length; a++)
-      for (let b = a + 1; b < free.length; b++)
-        expect(Math.hypot(free[a].cx - free[b].cx, free[a].cy - free[b].cy)).toBeGreaterThanOrEqual(5);
-    expect(column.some((dot) => Math.abs(Math.abs(dot.cx - centers[i]) - (band / 2 - 2.5)) < 1e-9)).toBe(true);
-  });
-});
-
-test('a sampled column says how many of its series it draws', () => {
-  const many = column('m', Array.from({length: 300}, (_, i) => i + 1));
-  const data = {group: 'a', error: many.error, benchmarks: [{...many, series: many.series.slice(0, 200)}]};
-  render(chart(data));
-  fireEvent.mouseEnter(dots()[0]);
-  expect(screen.getByRole('status').textContent).toBe('mSeries300Drawn200 of 300Error151%');
-  expect(screen.getByText(/draws a sample of them/)).toBeTruthy();
-});
-
-test('a series tooltip counts the other drawn series of its column with the same error', () => {
-  // 10.06% sits well under half a pixel from 10% but is another error.
-  const data = {group: 'a', error: 15, benchmarks: [column('t', [10, 10, 10, 10.06, 30])]};
-  const {container} = render(chart(data));
-  const [first, , , close, last] = container.querySelectorAll('.weighted-series');
-  expect(Math.abs(Number(close.getAttribute('cy')) - Number(first.getAttribute('cy')))).toBeLessThan(0.5);
-  fireEvent.mouseEnter(first);
-  expect(screen.getByRole('status').textContent).toBe('tp=0Error10%+2 more series with the same error');
-  fireEvent.mouseEnter(close);
-  expect(screen.getByRole('status').textContent).toBe('tp=3Error10.1%');
-  fireEvent.mouseEnter(last);
-  expect(screen.getByRole('status').textContent).toBe('tp=4Error30%');
-});
-
-test('a series dot whose promoted chart draws nothing opens its benchmark', async () => {
-  // One x per parameter set: the promoted chart has no slope to draw.
-  const oneX = {
-    report: {title: 'One x', groups: {a: {name: 'Device A'}}},
-    benchmarks: {promo: {scaling_param: 'x', params: {x: {unit: ''}, p: {unit: ''}}, values, promote: 'p'}},
-    data: [1, 2].map((p) => ({group: 'a', benchmark: 'promo', x: 1, non_scaling_params: {p}, values: {hw: 100, sim: 100 + 10 * p}})),
-  };
-  render(<MantineProvider><Report snapshot={oneX} /></MantineProvider>);
-  fireEvent.click(document.querySelector('.weighted-chart .weighted-series'));
-  const card = '#' + benchmarkAnchor('a', 'promo');
-  await waitFor(() => expect(window.location.hash).toBe(card));
-  expect(document.getElementById(card.slice(1))).toBeTruthy();
-});
-
-test('a series dot whose chart draws opens it', async () => {
-  mount();
-  fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
-  const chart = figure('Benchmark error (weighted)');
-  fireEvent.click(chart.querySelector('.weighted-series'));
-  await waitFor(() => expect(document.getElementById(window.location.hash.slice(1))).toBeTruthy());
-  expect(window.location.hash).not.toBe('#' + benchmarkAnchor('a', 'narrow'));
-});
-
-test('a series lookup answered after a newer click or a navigation sets no target', async () => {
-  // Lookups that ignore their abort signal, answered in reverse order.
-  const answers = [];
-  const locateSeries = (group, benchmark, series) =>
-    new Promise((resolve) => answers.push(() => resolve('key-' + series.params.p)));
-  const data = {group: 'a', error: 20, benchmarks: [column('x', [10, 30])]};
-  data.benchmarks[0].series.forEach((one, i) => (one.plot = 100 + i));
-  const {container} = render(
-    <MantineProvider>
-      <WeightedChart data={[data]} count={1} groupName={groupName} scope="a" benchmarks={{}} theme={theme} locateSeries={locateSeries} />
-    </MantineProvider>,
-  );
-  const [first, second] = container.querySelectorAll('.weighted-series');
-  fireEvent.click(first);
-  fireEvent.click(second);
-  answers[1]();
-  await waitFor(() => expect(window.location.hash).toBe('#' + chartAnchor('a', 'x', 'key-1', 'ns')));
-  answers[0]();
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  expect(window.location.hash).toBe('#' + chartAnchor('a', 'x', 'key-1', 'ns'));
-  // A lookup outlived by the reader's own navigation is dropped too.
-  fireEvent.click(first);
-  window.location.hash = 'elsewhere';
-  answers[2]();
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  expect(window.location.hash).toBe('#elsewhere');
-});

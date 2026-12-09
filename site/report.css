@@ -171,7 +171,7 @@ a { color: var(--link); text-underline-offset: 3px; }
 .weighted-tick { font-size: 11px; font-variant-numeric: tabular-nums; }
 .weighted-tick.active { font-weight: 700; }
 .weighted-hover { fill: var(--track); }
-.weighted-series { cursor: pointer; }
+.weighted-column { cursor: pointer; }
 .sample-note { text-align: right; }
 .empty-sample { display: grid; place-items: center; min-height: 120px; border: 1px dashed var(--divider); border-radius: 6px; }
 

@@ -878,21 +878,10 @@ async function fillPlotParams(client, plots, known = new Map()) {
   for (const id of Object.keys(plots)) plots[id][2] = known.get(id);
 }
 
-// Whether a summary keeps the parameters of its drawn weighted series,
-// from the sizes of its body without samples with them (`withParams`) and
-// without: only if they take at most half the room the rest leaves in the
-// budget, so the body fits with as much again for samples. Parameters may be
-// 2 kB each. Exported for tests.
-export function keepWeightedDetail(withParams, withoutParams, budget = SUMMARY_MAX_BYTES) {
-  return withParams - withoutParams <= (budget - withoutParams) / 2;
-}
-
 // The summary of one resolved scope, read and sized in one snapshot. The
 // sample is halved until the complete body (envelope and sampled plot
 // parameters included) fits the budget; the exact part never changes, and at
-// limit 0 only the exact part remains. The parameters of the drawn weighted
-// series are left out unless they fit with room for samples
-// (keepWeightedDetail). Returns null when `requested` no
+// limit 0 only the exact part remains. Returns null when `requested` no
 // longer resolves to `resolved`.
 async function computeSummary(pool, key, rid, requested, resolved, envelope) {
   return read(
@@ -904,21 +893,14 @@ async function computeSummary(pool, key, rid, requested, resolved, envelope) {
       const pointProgress = await runPointProgress(client, run, scoped.all);
       const sample = buildSummary(scoped.input);
       const plotParams = new Map();
-      const size = async (limits, detail) => {
-        const summary = sample(limits, detail);
+      for (let limits = {...summaryLimits}; ; limits = halve(limits)) {
+        const summary = sample(limits);
         await fillPlotParams(client, summary.plots, plotParams);
         const body = envelope(run, {...summary, point_progress: pointProgress});
-        return [body, encoder.encode(JSON.stringify(body)).length];
-      };
-      const exactOnly = Object.fromEntries(Object.keys(summaryLimits).map((k) => [k, 0]));
-      const detail = keepWeightedDetail(
-        (await size(exactOnly, true))[1],
-        (await size(exactOnly, false))[1],
-      );
-      for (let limits = {...summaryLimits}; ; limits = halve(limits)) {
-        const [body, bytes] = await size(limits, detail);
-        if (bytes <= SUMMARY_MAX_BYTES) return body;
-        if (!Object.values(limits).some(Boolean)) {
+        const exactOnly = !Object.values(limits).some(Boolean);
+        if (encoder.encode(JSON.stringify(body)).length <= SUMMARY_MAX_BYTES)
+          return body;
+        if (exactOnly) {
           console.error('Summary over budget', key, resolved.scope);
           throw new HttpError(500, 'Summary over budget');
         }

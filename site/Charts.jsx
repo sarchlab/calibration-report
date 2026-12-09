@@ -1091,7 +1091,6 @@ export function Benchmark({
             withBorder
             className="series"
             key={chart.parameters}
-            data-chart={chart.parameters}
           >
             <h3>{chart.label}</h3>
             {chart.plots.map((plot) => {
@@ -1252,8 +1251,6 @@ export function Summary({
   scope,
   groups,
   named = false,
-  benchmarks,
-  locateSeries,
   theme,
   preferences,
   setPreference,
@@ -1490,9 +1487,7 @@ export function Summary({
             groupName={groupName}
             named={named}
             scope={scope}
-            benchmarks={benchmarks}
             theme={theme}
-            locateSeries={locateSeries}
           />
         )}
       </div>

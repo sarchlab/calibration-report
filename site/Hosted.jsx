@@ -839,15 +839,6 @@ export function HostedReport({runKey}) {
     retry: retrySummary,
   } = useSummary(runKey, manifest, polls, scope, refresh);
   const loadPairs = usePairsLoader(runKey, summary);
-  // The key of a weighted series' chart: its plot's chart as the
-  // benchmark shows it by default (promoted when it declares `promote`),
-  // located by the server like a summary sample's point.
-  const locateSeries = useCallback(async (group, benchmark, series, signal) => {
-    const promote = promotedParam(undefined, manifest.benchmarks[benchmark]);
-    const query = new URLSearchParams({rid, group, benchmark, format: PLOTS_FORMAT,
-      ...(promote && {promote}), point: JSON.stringify([series.plot, 0])});
-    return (await fetchJson(`${runPath(runKey)}/plots?${query}`, signal)).chart_key;
-  }, [manifest, rid, runKey]);
   // The located point's chart selects it once the summary of the new view
   // has loaded, whose arrival would otherwise drop the selection.
   const ready = summary !== null;
@@ -1070,8 +1061,6 @@ export function HostedReport({runKey}) {
                 scope={group}
                 groups={report.groups}
                 named={group === null && overviewKeys.size > 1}
-                benchmarks={manifest.benchmarks}
-                locateSeries={locateSeries}
                 theme={theme}
                 preferences={preferences}
                 setPreference={setPreference}

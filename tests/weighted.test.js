@@ -1,10 +1,11 @@
 import {expect, test} from 'vitest';
 import {
-  SERIES_DOTS,
-  SERIES_DOTS_TOTAL,
+  OUTLIER_DOTS,
+  OUTLIER_DOTS_TOTAL,
   buildSummary,
-  seriesDots,
+  outlierDots,
   comparisonPairs,
+  seriesBox,
   weightedAccuracy,
   weightedCharts,
   weightedFromPairs,
@@ -47,7 +48,7 @@ test('nests launches in x, x in series, series in benchmarks and benchmarks in t
   const [group] = weighted(rows);
   const [b, a] = [group.benchmarks.find((x) => x.benchmark === 'b'), group.benchmarks.find((x) => x.benchmark === 'a')];
   // Series p=1: mean(20, 40) = 30; p=2: 10; a = mean(30, 10) = 20.
-  expect(a.series.map((s) => [s.params, s.error])).toEqual([[{p: 2}, 10], [{p: 1}, 30]]);
+  expect([a.count, a.lo, a.hi]).toEqual([2, 10, 30]);
   expect(a.error).toBe(20);
   expect(b.error).toBe(100);
   expect(group.error).toBe(60);
@@ -62,7 +63,7 @@ test('removes the launch-count bias across x', () => {
     row('g', 'b', 2, 50, launch('k', 0)),
   ];
   const [group] = weighted(rows);
-  expect(group.benchmarks[0].series[0].error).toBe(30);
+  expect(group.benchmarks[0].median).toBe(30);
   expect(group.error).toBe(30);
 });
 
@@ -73,9 +74,9 @@ test('pools all kernels of a parameter set in one series', () => {
     row('g', 'b', 2, 20, launch('k2', 0)),
   ];
   const [group] = weighted(rows);
-  expect(group.benchmarks[0].series).toHaveLength(1);
+  expect(group.benchmarks[0].count).toBe(1);
   // x=1: mean(10, 30) = 20; x=2: 20.
-  expect(group.benchmarks[0].series[0]).toMatchObject({error: 20, kernel: 'k1', unit: 'ns'});
+  expect(group.benchmarks[0].error).toBe(20);
 });
 
 test('skips invalid launches, and x, series, benchmarks and groups left without one', () => {
@@ -103,7 +104,7 @@ test('does not depend on the order of the comparisons', () => {
   expect(weighted([...rows].reverse())).toEqual(weighted(rows));
 });
 
-test('the summary encodes them compactly with the series plots, as the file viewer has them', () => {
+test('the summary encodes the box plot of each benchmark compactly, as the file viewer has it', () => {
   // Plots 1 and 2 are two kernels of one parameter set (series 1); plot 3 another.
   const rows = [
     row('g', 'a', 1, 10, {plot: 1, series: 1, non_scaling_params: {p: 1}, ...launch('k1', 0)}),
@@ -115,25 +116,26 @@ test('the summary encodes them compactly with the series plots, as the file view
   const summary = buildSummary(input)({scurve: 0, cdf: 0, scatter: 0});
   const [first] = summary.weighted;
   expect(first[0]).toBe(0);
-  const [[benchmarkIndex, error, count, refs, errors, pairs]] = first[2];
-  expect(count).toBe(2);
+  // Series 12.35% and 20%: [benchmark, error, count, q1, median, q3, lo, hi, outliers].
+  const [[benchmarkIndex, ...rest]] = first[2];
   expect(summary.benchmarks[benchmarkIndex]).toBe('a');
-  expect(refs).toEqual([3, 1]);
-  expect(errors).toEqual([12.35, 20]);
-  expect(error).toBe(16.17);
-  expect(pairs).toEqual([0, 0]);
-  expect(summary.plots[1]).toEqual([0, benchmarkIndex, {p: 1}, 'k1']);
+  expect(rest).toEqual([16.17, 2, 14.26, 16.17, 18.09, 12.35, 20, []]);
+  // No plots beyond the samples' (none here).
+  expect(summary.plots).toEqual({});
   const file = weightedFromPairs(comparisonPairs(rows, benchmarks), ['g', 'h']);
   const decoded = weightedCharts(summary);
-  expect(decoded.map((g) => g.group)).toEqual(['g', 'h']);
-  expect(decoded[0].benchmarks[0].series).toEqual(
-    file[0].benchmarks[0].series.map((s) => ({...s, error: Number(s.error.toPrecision(4)), plot: expect.any(Number)})),
+  const compact = (value) => Number(value.toPrecision(4));
+  expect(decoded).toEqual(
+    file.map((group) => ({
+      ...group,
+      error: compact(group.error),
+      benchmarks: group.benchmarks.map((b) => ({
+        ...b,
+        ...Object.fromEntries(['error', 'q1', 'median', 'q3', 'lo', 'hi'].map((k) => [k, compact(b[k])])),
+        outliers: b.outliers.map(compact),
+      })),
+    })),
   );
-  // Without detail the series name no plot.
-  const bare = buildSummary(input)({scurve: 0, cdf: 0, scatter: 0}, false);
-  expect(bare.weighted[0][2][0][3]).toBeNull();
-  expect(Object.keys(bare.plots)).toEqual([]);
-  expect(weightedCharts(bare)[0].benchmarks[0].series[0].params).toBeNull();
 });
 
 test('weightedAccuracy groups series by the given parameter-set name', () => {
@@ -142,37 +144,59 @@ test('weightedAccuracy groups series by the given parameter-set name', () => {
     benchmarks,
   );
   const [group] = weightedAccuracy(pairs, (pair) => pair.point.series, ['g']);
-  expect(group.benchmarks[0].series.map((s) => s.error)).toEqual([10, 30]);
+  expect([group.benchmarks[0].count, group.benchmarks[0].lo, group.benchmarks[0].hi]).toEqual([2, 10, 30]);
 });
 
-test('a benchmark with more series than dots keeps exact errors and draws a rank sample', () => {
-  // 1000 series at 1%, 2%, ... 1000%, each at two x.
-  const rows = Array.from({length: 1000}, (_, i) => [1, 2].map((x) =>
-    row('g', 'a', x, i + 1, {non_scaling_params: {p: i}}))).flat();
+test('a box plot has linearly interpolated quartiles, whiskers at 1.5 IQR and outliers on both sides', () => {
+  // numpy: percentile(values, [25, 50, 75]) = 5.25, 8.5, 11.75; IQR 6.5,
+  // fences -4.5 and 21.5.
+  const values = [-10, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 40];
+  // Out of order, as series come.
+  const box = seriesBox([...values].reverse());
+  expect(box.q1).toBeCloseTo(5.25, 12);
+  expect(box.median).toBeCloseTo(8.5, 12);
+  expect(box.q3).toBeCloseTo(11.75, 12);
+  expect([box.lo, box.hi, box.outliers]).toEqual([3, 14, [-10, 40]]);
+  // One series: everything is its error.
+  expect(seriesBox([7])).toEqual({q1: 7, median: 7, q3: 7, lo: 7, hi: 7, outliers: []});
+  // All equal: a flat box and no outliers.
+  expect(seriesBox([4, 4, 4, 4])).toEqual({q1: 4, median: 4, q3: 4, lo: 4, hi: 4, outliers: []});
+  // Exact matches are values like any other.
+  expect(seriesBox([0, 0, 0, 1])).toEqual({q1: 0, median: 0, q3: 0.25, lo: 0, hi: 0, outliers: [1]});
+});
+
+test('a benchmark with many outliers keeps exact statistics and draws a rank sample, extremes included', () => {
+  // 1000 series at 10%, and 300 outliers on either side of them.
+  const errors = [
+    ...Array.from({length: 1000}, () => 10),
+    ...Array.from({length: 300}, (_, i) => 0.001 * (i + 1)),
+    ...Array.from({length: 300}, (_, i) => 1000 + i),
+  ];
+  const rows = errors.flatMap((error, i) => [1, 2].map((x) => row('g', 'a', x, error, {non_scaling_params: {p: i}})));
   const [group] = weighted(rows);
   const [a] = group.benchmarks;
-  expect(a.count).toBe(1000);
-  expect(a.series).toHaveLength(SERIES_DOTS);
-  // The extremes are always drawn, and the rest evenly spaced by rank.
-  expect(a.series[0].error).toBeCloseTo(1, 9);
-  expect(a.series.at(-1).error).toBeCloseTo(1000, 9);
-  expect(a.series[100].params).toEqual({p: Math.round((100 * 999) / 199)});
-  // Means over all 1000 series, not the drawn ones.
-  expect(a.error).toBeCloseTo(500.5, 9);
-  expect(group.error).toBeCloseTo(500.5, 9);
-  // The summary encodes the count and only the drawn series' plots.
+  expect(a.count).toBe(1600);
+  expect([a.q1, a.median, a.q3, a.lo, a.hi]).toEqual([10, 10, 10, 10, 10]);
+  expect(a.outliers).toHaveLength(OUTLIER_DOTS);
+  // The extremes are always drawn, the rest evenly spaced by rank.
+  expect(a.outliers[0]).toBeCloseTo(0.001, 9);
+  expect(a.outliers.at(-1)).toBeCloseTo(1299, 9);
+  expect(a.outliers).toEqual([...a.outliers].sort((x, y) => x - y));
+  // The mean counts every series.
+  const mean = errors.reduce((sum, e) => sum + e, 0) / errors.length;
+  expect(a.error).toBeCloseTo(mean, 6);
+  // The summary encodes the count and the sampled outliers.
   const summary = buildSummary({
     rows: rows.map((r, i) => ({...r, plot: Math.floor(i / 2) + 1})),
     benchmarks, groups: [[1, 'g', 'G']], overview: false,
   })({scurve: 0, cdf: 0, scatter: 0});
-  const [[, , [[, benchmarkError, count, refs, errors]]]] = summary.weighted;
-  expect([benchmarkError, count, refs.length, errors.length]).toEqual([500.5, 1000, SERIES_DOTS, SERIES_DOTS]);
-  expect(Object.keys(summary.plots)).toHaveLength(SERIES_DOTS);
-  expect(weightedCharts(summary)[0].benchmarks[0].count).toBe(1000);
+  const [decoded] = weightedCharts(summary)[0].benchmarks;
+  expect([decoded.count, decoded.outliers.length]).toEqual([1600, OUTLIER_DOTS]);
+  expect(decoded.outliers.at(-1)).toBe(1299);
 });
 
 test('many benchmarks share the dot budget, each keeping its extremes', () => {
-  expect(seriesDots(10)).toBe(SERIES_DOTS);
-  expect(seriesDots(1000)).toBe(SERIES_DOTS_TOTAL / 1000);
-  expect(seriesDots(16000)).toBe(2);
+  expect(outlierDots(10)).toBe(OUTLIER_DOTS);
+  expect(outlierDots(1000)).toBe(OUTLIER_DOTS_TOTAL / 1000);
+  expect(outlierDots(16000)).toBe(2);
 });
