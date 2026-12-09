@@ -87,11 +87,12 @@ test('report indexes preserve all eligible pairs, parameter groups and status-on
   const index = indexReport(data, {b: meta});
   expect(index.pairs).toEqual(comparisonPairs(data, {b: meta}));
   expect(index.pairs).toHaveLength(3);
-  expect(index.groups.get('a').benchmarks[0].series).toHaveLength(2);
-  expect(index.groups.get('a').benchmarks[0].series[0].rows).toEqual(data.slice(0, 2));
-  expect(index.groups.get('a').benchmarks[0].series[0].pairs).toHaveLength(2);
-  expect(index.groups.get('a').benchmarks[0].series[1].rows).toEqual([data[2]]);
-  expect(index.groups.get('b').benchmarks[0].series).toHaveLength(1);
+  // `launch` here is an ordinary parameter: one plot per parameter values.
+  expect(index.groups.get('a').benchmarks[0].plots).toHaveLength(2);
+  expect(index.groups.get('a').benchmarks[0].plots[0].points).toEqual(data.slice(0, 2));
+  expect(index.groups.get('a').benchmarks[0].plots[0].pairs).toHaveLength(2);
+  expect(index.groups.get('a').benchmarks[0].plots[1].points).toEqual([data[2]]);
+  expect(index.groups.get('b').benchmarks[0].plots).toHaveLength(1);
   const ambiguous = {...meta, values: {...meta.values, hw2: {...meta.values.hw}}};
   expect(comparisonPairs(data, {b: ambiguous})).toEqual([]);
 });

@@ -10,8 +10,13 @@ import {
   SUMMARY_FORMAT,
   buildPairs,
   buildSummary,
+  addPointErrors,
   canonicalScope,
   defaultGroups,
+  isVisibleRow,
+  launchAccumulator,
+  mergeUnitTotals,
+  seriesComparisons,
   summaryLimits,
 } from '../../site/model.js';
 
@@ -20,18 +25,23 @@ const PAGE_ROWS = 20000;
 // Rows read per query of a plot chunk, so a chunk never buffers more than
 // this many points beyond its budget.
 const PAGE_BATCH = 256;
+// Launches read per query and per response of a summed plot page: a
+// response stops
+// at the first sum after the first that would read past RAW_ROWS, drawn or
+// not. A sum is built incrementally (launchAccumulator), so its size and
+// memory do not grow with its launches.
+const RAW_BATCH = 256;
+const RAW_ROWS = 200000;
+// Launches per /launches page, at most; PAGE_BYTES also bounds a page,
+// which reads LAUNCH_BATCH launches per query until it is full.
+const LAUNCH_PAGE = 1000;
+const LAUNCH_BATCH = 250;
 const SUMMARY_MAX_BYTES = 2 * 1024 * 1024;
 // Total serialized pages of one scope's pairs (§5 Pairs); a larger scope
 // keeps its sampled charts. `PAIRS_MAX_BYTES` in the environment lowers it.
 const PAIRS_MAX_BYTES = 64 * 1024 * 1024;
 const encoder = new TextEncoder();
 const MAX_PLOTS_PER_PAGE = 48;
-// The chart of a plot: chartParams (site/model.js) in SQL. Plots whose
-// params name a `launch_group` share a chart across `launch` values; any
-// other plot is its own chart.
-const chartKey = `CASE WHEN params ? 'launch_group' THEN params - 'launch' ELSE params END`;
-// parseLaunch (site/model.js) in SQL: `.` matches any character.
-const launchLabel = `'^#[0-9]+ .+$'`;
 const drawnStates = [
   'failed',
   'verification_failed',
@@ -43,39 +53,6 @@ const drawnStates = [
 // The indexReport row filter: a value or a drawn status.
 const drawnPoint = `EXISTS (SELECT 1 FROM cr.observations o WHERE o.point_id = p.id
   AND (o.value IS NOT NULL OR o.state = ANY ($DRAWN::text[])))`;
-
-// Launch-ordinal benchmarks (launchOrdinalBenchmarks in site/model.js) among
-// the visible plots matching `scope` (SQL over cr.plots with parameters from
-// `values`), with their chart counts, keyed `group_id:benchmark_id`. A
-// candidate's visible plots all have an ordinal `launch` and no
-// `launch_group`; it is launch-ordinal when, for some params - 'launch', its
-// launch counts (drawn points) differ between x values. Each
-// (params - 'launch', x) is one chart.
-async function launchOrdinalCharts(client, scope, values) {
-  const drawn = drawnPoint.replace('$DRAWN', '$' + (values.length + 1));
-  const found = await rows(
-    client,
-    `WITH candidates AS (
-       SELECT group_id, benchmark_id FROM cr.plots WHERE ${scope} AND visible
-       GROUP BY group_id, benchmark_id
-       HAVING bool_and(coalesce(params->>'launch' ~ ${launchLabel}, false)
-                       AND NOT params ? 'launch_group')),
-     charts AS (
-       SELECT pl.group_id, pl.benchmark_id, pl.params - 'launch' AS rest, count(*) AS launches
-       FROM candidates c
-       JOIN cr.plots pl USING (group_id, benchmark_id)
-       JOIN cr.points p ON p.plot_id = pl.id
-       WHERE pl.visible AND ${drawn}
-       GROUP BY pl.group_id, pl.benchmark_id, pl.params - 'launch', p.x),
-     varying AS (
-       SELECT group_id, benchmark_id, min(launches) <> max(launches) AS varies, count(*) AS n
-       FROM charts GROUP BY group_id, benchmark_id, rest)
-     SELECT group_id, benchmark_id, sum(n)::int AS charts FROM varying
-     GROUP BY group_id, benchmark_id HAVING bool_or(varies)`,
-    [...values, drawnStates],
-  );
-  return new Map(found.map((r) => [r.group_id + ':' + r.benchmark_id, r.charts]));
-}
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -183,7 +160,7 @@ async function manifest(pool, key) {
       const groups = await runGroups(client, run.id);
       const benchmarks = await rows(
         client,
-        `SELECT id, key, scaling_param FROM cr.benchmarks
+        `SELECT id, key, scaling_param, promote FROM cr.benchmarks
          WHERE run_id = $1 ORDER BY id`,
         [run.id],
       );
@@ -203,13 +180,11 @@ async function manifest(pool, key) {
       );
       const counts = await rows(
         client,
-        `SELECT group_id, benchmark_id, count(DISTINCT ${chartKey})::int AS plots,
-                min(id) AS first
+        `SELECT group_id, benchmark_id, count(*)::int AS plots, min(id) AS first
          FROM cr.plots WHERE run_id = $1 AND visible
          GROUP BY group_id, benchmark_id ORDER BY first`,
         [run.id],
       );
-      const ordinal = await launchOrdinalCharts(client, 'run_id = $1', [run.id]);
       // Keys are producer-chosen (`constructor`, `__proto__`, "10"): build
       // objects without a prototype and carry order in arrays.
       const record = () => Object.create(null);
@@ -219,6 +194,7 @@ async function manifest(pool, key) {
         benchmarkById.set(String(benchmark.id), {key: benchmark.key, index});
         benchmarkMeta[benchmark.key] = {
           scaling_param: benchmark.scaling_param,
+          ...(benchmark.promote !== null && {promote: benchmark.promote}),
           params: record(),
           values: record(),
         };
@@ -243,10 +219,7 @@ async function manifest(pool, key) {
           plots[group] = [];
           groupOrder.push(group);
         }
-        plots[group].push([
-          benchmarkById.get(String(count.benchmark_id)).index,
-          ordinal.get(count.group_id + ':' + count.benchmark_id) ?? count.plots,
-        ]);
+        plots[group].push([benchmarkById.get(String(count.benchmark_id)).index, count.plots]);
       }
       const reportGroups = record();
       const groupIds = record();
@@ -280,9 +253,9 @@ async function manifest(pool, key) {
 }
 
 // One data.json point per row: values and statuses aggregated from
-// observations.
+// observations, and the point's launch index (null without one).
 const pointColumns = `
-  p.plot_id, p.x,
+  p.plot_id, p.x, p.launch,
   coalesce(jsonb_object_agg(s.key, o.value) FILTER (WHERE o.in_values), '{}') AS values,
   jsonb_object_agg(s.key, jsonb_strip_nulls(jsonb_build_object(
     'state', o.state, 'reason', o.reason, 'symbol', o.symbol)))
@@ -291,27 +264,42 @@ const pointJoins = `
   FROM cr.points p
   JOIN cr.observations o ON o.point_id = p.id
   JOIN cr.series s ON s.id = o.series_id`;
+// Points in identity order within a plot: x, then launch index.
+const pointOrder = 'p.plot_id, p.x, p.launch NULLS FIRST';
+// Points after the cursor ($2 plot, $3 x, $4 launch index or 0; $2 null
+// for the first page).
+const afterCursor = `($2::bigint IS NULL OR (p.plot_id, p.x) > ($2::bigint, $3::float8)
+  OR ((p.plot_id, p.x) = ($2::bigint, $3::float8) AND coalesce(p.launch, 0) > $4::integer))`;
 
-function toPoint(row, group, benchmark, params) {
+function toPoint(row, group, benchmark, params, kernel) {
   const point = {
     group,
     benchmark,
     x: row.x,
     non_scaling_params: params,
+    ...(kernel !== null && {launch: {kernel, index: row.launch}}),
     values: row.values,
   };
   if (row.statuses) point.statuses = row.statuses;
   return point;
 }
 
-function parseCursor(after) {
+// `plot:x`, or with `launch` `plot:x:index` (index empty for a point
+// without a launch), else a 400. A `plot:x` cursor follows every launch at
+// its x.
+function parseCursor(after, launch = false) {
   if (after === null) return null;
-  const split = after.indexOf(':');
-  const plot = after.slice(0, split);
-  const x = Number(after.slice(split + 1));
-  if (split < 1 || !/^\d+$/.test(plot) || !Number.isFinite(x))
+  const parts = after.split(':');
+  const [plot, x] = parts;
+  const index = launch ? parts[2] : '';
+  if (parts.length !== (launch ? 3 : 2) || !/^\d+$/.test(plot) || x === '' ||
+      !Number.isFinite(Number(x)) || !/^\d*$/.test(index))
     throw new HttpError(400, 'Invalid cursor');
-  return {plot, x};
+  return {
+    plot,
+    x: Number(x),
+    launch: !launch ? 2147483647 : index === '' ? 0 : Number(index),
+  };
 }
 
 function nonNegativeInteger(value, fallback, name) {
@@ -320,15 +308,21 @@ function nonNegativeInteger(value, fallback, name) {
   return Number(value);
 }
 
-// JSONB equality ignores numeric scale. Emit the same text for equivalent
-// charts even if a different launch supplies their first visible row.
-function chartKeyText(params, ordinal) {
-  const exact = `coalesce((
+// The chart token of a plot (jsonb): its parameters, or [parameters,
+// kernel] for a launch plot; with a promoted parameter ($3),
+// [parameters without it, kernel, parameter]. Numbers drop their scale,
+// since JSONB equality ignores it, so equivalent charts have one text
+// whichever plot supplies it.
+function chartToken(promote) {
+  const exact = (params) => `coalesce((
     SELECT jsonb_object_agg(key, CASE WHEN jsonb_typeof(value) = 'number'
       THEN to_jsonb(trim_scale(value::numeric)) ELSE value END)
     FROM jsonb_each(${params})
   ), '{}'::jsonb)`;
-  return ordinal ? `jsonb_build_array(${exact}, x)::text` : `${exact}::text`;
+  return promote
+    ? `jsonb_build_array(${exact('params - $3::text')}, kernel, $3::text)`
+    : `CASE WHEN kernel IS NULL THEN ${exact('params')}
+       ELSE jsonb_build_array(${exact('params')}, kernel) END`;
 }
 
 // A `point` token: [plot id, x], a non-negative safe integer and a finite
@@ -346,14 +340,31 @@ function parsePointToken(token) {
   return point;
 }
 
-async function plotPage(pool, key, query) {
+// The series of a benchmark as data.json `values` metadata.
+async function benchmarkSeries(client, benchmarkId) {
+  const values = Object.create(null);
+  for (const {key, name, unit, role} of await rows(
+    client,
+    'SELECT key, name, unit, role FROM cr.series WHERE benchmark_id = $1 ORDER BY id',
+    [benchmarkId],
+  ))
+    values[key] = role ? {name, unit, role} : {name, unit};
+  return values;
+}
+
+// One page of charts of a (group, benchmark) (docs/backend-design.md §5,
+// "Plot pages"). Each visible plot is its own chart, unless `promote` names
+// a non-scaling parameter: then the plots that differ only in it share a
+// chart. Rows are chart rows, one launchSum (site/model.js) per plot and
+// x over all of its points there; with `raw=1`, the drawn points
+// themselves, in identity order (the CSV).
+async function plotPage(pool, key, query, env = {}) {
   const rid = query.get('rid');
   const groupKey = query.get('group');
   const benchmarkKey = query.get('benchmark');
   if (groupKey === null || benchmarkKey === null)
     throw new HttpError(400, 'group and benchmark are required');
-  // A request without the current format comes from an older viewer, whose
-  // offsets count plots rather than charts.
+  // A request without the current format comes from an older viewer.
   if (query.get('format') !== String(PLOTS_FORMAT))
     throw new HttpError(400, 'Unsupported plots format; reload the page');
   const offset = nonNegativeInteger(query.get('offset'), 0, 'offset');
@@ -361,54 +372,50 @@ async function plotPage(pool, key, query) {
     MAX_PLOTS_PER_PAGE,
     nonNegativeInteger(query.get('limit'), 6, 'limit'),
   );
-  const cursor = parseCursor(query.get('after'));
+  const raw = query.get('raw') === '1';
+  // `PLOT_RAW_ROWS` and `PLOT_PAGE_BYTES` in the environment lower the read
+  // and byte budgets (tests).
+  const rawRows = Number(env.PLOT_RAW_ROWS ?? RAW_ROWS);
+  const pageBytes = Number(env.PLOT_PAGE_BYTES ?? PAGE_BYTES);
+  const promote = query.get('promote') || null;
+  if (raw && promote) throw new HttpError(400, 'raw pages are not promoted');
+  const cursor = parseCursor(query.get('after'), raw);
   return read(
     pool,
     async (client) => {
       const run = await currentRun(client, key, rid);
       const [ids] = await rows(
         client,
-        `SELECT g.id AS group_id, b.id AS benchmark_id FROM cr.groups g, cr.benchmarks b
+        `SELECT g.id AS group_id, b.id AS benchmark_id, b.scaling_param
+         FROM cr.groups g, cr.benchmarks b
          WHERE g.run_id = $1 AND b.run_id = $1 AND g.key = $2 AND b.key = $3`,
         [run.id, groupKey, benchmarkKey],
       );
       if (!ids) throw new HttpError(404, 'Unknown group or benchmark');
-      const ordinal =
-        (
-          await launchOrdinalCharts(client, 'group_id = $1 AND benchmark_id = $2', [
-            ids.group_id,
-            ids.benchmark_id,
-          ])
-        ).size > 0;
+      if (promote) {
+        const [declared] = await rows(
+          client,
+          'SELECT 1 FROM cr.params WHERE benchmark_id = $1 AND key = $2',
+          [ids.benchmark_id, promote],
+        );
+        if (!declared || promote === ids.scaling_param)
+          throw new HttpError(400, 'Unknown promoted parameter');
+      }
       // Charts are paged; each is named by its first plot id and lists its
-      // plots, which page together. A launch-ordinal chart is one
-      // (params - 'launch', x), named by its first drawn point id, and lists
-      // each of its plots at that x, so a plot spans the charts of its xs.
-      const scope = [ids.group_id, ids.benchmark_id];
-      const visible = ordinal
-        ? `SELECT pl.id, pl.params, p.x,
-                  min(p.id) OVER (PARTITION BY pl.params - 'launch', p.x) AS chart
-           FROM cr.plots pl JOIN cr.points p ON p.plot_id = pl.id
-           WHERE pl.group_id = $1 AND pl.benchmark_id = $2 AND pl.visible
-             AND ${drawnPoint.replace('$DRAWN', '$3')}`
-        : `SELECT id, params, NULL::float8 AS x,
-                  min(id) OVER (PARTITION BY ${chartKey}) AS chart
-           FROM cr.plots WHERE group_id = $1 AND benchmark_id = $2 AND visible`;
-      if (ordinal) scope.push(drawnStates);
-      const params = ordinal ? "params - 'launch'" : chartKey;
+      // plots, which page together.
+      const scope = [ids.group_id, ids.benchmark_id, ...(promote ? [promote] : [])];
+      const visible = `SELECT id, params, kernel,
+          ${promote ? 'min(id) OVER (PARTITION BY params - $3::text, kernel)' : 'id'} AS chart
+        FROM cr.plots WHERE group_id = $1 AND benchmark_id = $2 AND visible`;
+      const token = chartToken(promote);
       // `locate` names a chart by its chart_key; `point` by one of its
       // points, [plot id, x] (the plot that a summary sample names), and also
-      // answers the chart_key. x matters only where a chart is one x. Plot
-      // ids are run-scoped: `visible` holds only this run's plots.
+      // answers the chart_key. Plot ids are run-scoped: `visible` holds only
+      // this run's plots.
       const byPoint = !query.has('locate') && query.has('point');
       if (query.has('locate') || byPoint) {
         const point = byPoint && parsePointToken(query.get('point'));
-        const first = scope.length + 1;
-        const match = byPoint
-          ? `id = $${first}::bigint` + (ordinal ? ` AND x = $${first + 1}::float8` : '')
-          : ordinal
-            ? `(${params}) = (token -> 0) AND x = (token ->> 1)::float8`
-            : `(${params}) = token`;
+        const at = scope.length + 1;
         let chart;
         try {
           [chart] = await rows(
@@ -416,11 +423,11 @@ async function plotPage(pool, key, query) {
             `WITH visible AS (${visible}), ranked AS (
                SELECT chart, (row_number() OVER (ORDER BY chart) - 1)::int AS index
                FROM visible GROUP BY chart),
-             wanted AS (SELECT ${byPoint ? 'NULL' : `$${first}`}::jsonb AS token),
-             found AS (SELECT chart, params, x FROM visible CROSS JOIN wanted WHERE ${match} LIMIT 1)
-             SELECT index${byPoint ? `, ${chartKeyText(params, ordinal)} AS chart_key` : ''}
+             found AS (SELECT chart, params, kernel FROM visible
+                       WHERE ${byPoint ? `id = $${at}::bigint` : `${token} = $${at}::jsonb`} LIMIT 1)
+             SELECT index${byPoint ? `, (${token})::text AS chart_key` : ''}
              FROM ranked JOIN found USING (chart)`,
-            [...scope, ...(byPoint ? (ordinal ? point : [point[0]]) : [query.get('locate')])],
+            [...scope, byPoint ? point[0] : query.get('locate')],
           );
         } catch (error) {
           if (error.code?.startsWith('22')) throw new HttpError(400, 'Invalid chart');
@@ -435,96 +442,168 @@ async function plotPage(pool, key, query) {
         scope,
       );
       const links = query.get('links') === '1';
-      const pageColumns = links ? 'DISTINCT ON (chart) chart, params, x' : 'DISTINCT chart';
+      const pageColumns = links ? 'DISTINCT ON (chart) chart, params, kernel' : 'DISTINCT chart';
       const tokens = links ? `, tokens AS MATERIALIZED (
-        SELECT chart, ${chartKeyText(params, ordinal)} AS chart_key FROM page
+        SELECT chart, (${token})::text AS chart_key FROM page
       )` : '';
       const plots = await rows(
         client,
         `WITH v AS (${visible}),
               page AS (SELECT ${pageColumns} FROM v ORDER BY chart
                        OFFSET $${scope.length + 1} LIMIT $${scope.length + 2})${tokens}
-         SELECT v.id, v.params, v.x, v.chart${links ? ', chart_key' : ''}
+         SELECT v.id, v.params, v.kernel, v.chart${links ? ', chart_key' : ''}
          FROM v JOIN ${links ? 'tokens' : 'page'} USING (chart)
-         ORDER BY v.id, v.x`,
+         ORDER BY v.id`,
         [...scope, offset, limit],
       );
-      // The chart entry of a row: its plot, or its plot at its x.
-      const entryKey = (id, x) => (ordinal ? id + ':' + x : id);
-      const entryOf = new Map(plots.map((p) => [entryKey(String(p.id), p.x), p]));
+      const plotOf = new Map(plots.map((p) => [String(p.id), p]));
+      const meta = {[benchmarkKey]: {values: await benchmarkSeries(client, ids.benchmark_id)}};
+      const comparisons = seriesComparisons(Object.entries(meta[benchmarkKey].values));
+      // Rows and (summed pages) error totals per plot of the response.
       const byPlot = new Map();
       // The envelope counts against the budget: the longest cursor, and each
-      // plot of the response with its parameters once it has a row.
+      // plot of the response with its parameters once it has an entry.
       const envelope = encoder.encode(
         JSON.stringify({
           revision: run.revision,
           total,
-          ...(ordinal && {launch_ordinal: true}),
           plots: [],
-          next: '9'.repeat(20) + ':' + '-1.0000000000000000e+308',
+          next: '9'.repeat(20) + ':' + '-1.0000000000000000e+308' + (raw ? ':' + '9'.repeat(10) : ''),
         }),
       ).length;
-      const plotEntry = (plot, pagePoints) => ({
+      const plotEntry = (plot, pageRows, totals) => ({
         id: Number(plot.id),
         chart: Number(plot.chart),
         ...(links && {chart_key: plot.chart_key}),
         non_scaling_params: plot.params,
-        rows: pagePoints,
+        kernel: plot.kernel,
+        rows: pageRows,
+        ...(totals && {totals}),
       });
+      // A plot entry's size is counted once, with error totals of its own
+      // size for each unit (counts and sums of bounded digits).
+      const entrySize = (plot) =>
+        encoder.encode(JSON.stringify(plotEntry(plot, [], raw ? null : {}))).length + 1 +
+        (raw ? 0 : 64 * Object.keys(meta[benchmarkKey].values).length);
+      // `position` is the last point read, `last` the last point of the
+      // last row (or undrawn sum) consumed: the cursor of a continuation.
       let bytes = envelope,
         emitted = 0,
+        scanned = 0,
         next = null,
         position = cursor,
+        last = null,
         done = plots.length === 0;
-      // Bounded batches inside this snapshot, stopping at the first row that
-      // does not fit; `next` names the last emitted row.
+      const newEntry = (id) => (byPlot.has(id) ? 0 : entrySize(plotOf.get(id)));
+      const entry = (id) => {
+        if (!byPlot.has(id)) byPlot.set(id, {rows: [], totals: Object.create(null)});
+        return byPlot.get(id);
+      };
+      const cursorOf = (point) =>
+        point.plot_id + ':' + point.x + (raw ? ':' + (point.launch ?? '') : '');
+      // Consumes one chart row (a sum, or a raw point; null for a sum that
+      // draws nothing) of plot `id`, made of `reads` points ending at `end`
+      // with error totals `totals`, unless the page is full: then `next`
+      // names the last consumed and false is returned. Every sum counts
+      // against the read budget and moves the cursor past it, drawn or not,
+      // and its totals count, so a long undrawn stretch still progresses.
+      // The byte budget applies to every row; a row is bounded (a sum lists
+      // at most SUM_REASONS reasons per series), so the first always fits.
+      const add = (id, row, reads, end, totals) => {
+        const counted = row !== null || Object.keys(totals ?? {}).length > 0;
+        const size = (row === null ? 0 : encoder.encode(JSON.stringify(row)).length + 1) + // comma
+          (counted ? newEntry(id) : 0);
+        if (
+          bytes + size > pageBytes ||
+          (last !== null &&
+            ((row !== null && emitted === PAGE_ROWS) || scanned + reads > rawRows))
+        ) {
+          if (last === null) throw new Error('A chart row exceeds the page budget');
+          next = cursorOf(last);
+          return false;
+        }
+        if (counted) {
+          const target = entry(id);
+          if (totals) target.totals = mergeUnitTotals([target.totals, totals]);
+          if (row !== null) {
+            target.rows.push(row);
+            emitted++;
+          }
+        }
+        bytes += size;
+        scanned += reads;
+        last = end;
+        return true;
+      };
+      // The sum being read: its plot, x, accumulator, points read, last
+      // point, and error totals.
+      let current = null;
+      const flush = () => {
+        if (!current) return true;
+        const {id, sum, reads, end, totals} = current;
+        current = null;
+        const row = sum.row();
+        // A sum that draws nothing (no value, no drawn status) is no row.
+        return add(id, isVisibleRow(row) ? row : null, reads, end, totals);
+      };
+      // Bounded batches inside this snapshot. Summed pages read every point
+      // (an undrawn launch makes its sum unavailable); raw pages read every
+      // launch and the drawn points without one (the CSV).
+      const batchSize = raw ? PAGE_BATCH : RAW_BATCH;
       while (!done) {
         const batch = await rows(
           client,
           `SELECT ${pointColumns} ${pointJoins}
-           WHERE p.plot_id = ANY ($1::bigint[])
-             AND ($5::float8[] IS NULL
-                  OR (p.plot_id, p.x) IN (SELECT * FROM unnest($1::bigint[], $5::float8[])))
-             AND ($2::bigint IS NULL OR (p.plot_id, p.x) > ($2::bigint, $3::float8))
+           WHERE p.plot_id = ANY ($1::bigint[]) AND ${afterCursor}
            GROUP BY p.id
-           HAVING bool_or(o.value IS NOT NULL OR o.state = ANY ($4::text[]))
-           ORDER BY p.plot_id, p.x
-           LIMIT ${PAGE_BATCH}`,
+           ${raw ? 'HAVING p.launch IS NOT NULL OR bool_or(o.value IS NOT NULL OR o.state = ANY ($5::text[]))' : ''}
+           ORDER BY ${pointOrder}
+           LIMIT ${batchSize}`,
           [
             plots.map((p) => p.id),
             position?.plot ?? null,
             position?.x ?? 0,
-            drawnStates,
-            ordinal ? plots.map((p) => p.x) : null,
+            position?.launch ?? 0,
+            ...(raw ? [drawnStates] : []),
           ],
         );
         for (const row of batch) {
           const id = String(row.plot_id);
-          const key = entryKey(id, row.x);
-          const plot = entryOf.get(key);
-          const point = toPoint(row, groupKey, benchmarkKey, plot.params);
-          let size = encoder.encode(JSON.stringify(point)).length + 1; // comma
-          if (!byPlot.has(key))
-            size += encoder.encode(JSON.stringify(plotEntry(plot, []))).length + 1;
-          if (emitted === PAGE_ROWS || (emitted > 0 && bytes + size > PAGE_BYTES)) {
-            next = position.plot + ':' + position.x;
+          const plot = plotOf.get(id);
+          const point = toPoint(row, groupKey, benchmarkKey, plot.params, plot.kernel);
+          if (raw) {
+            if (!add(id, point, 1, row, null)) {
+              done = true;
+              break;
+            }
+            continue;
+          }
+          if (current && (current.id !== id || current.x !== row.x) && !flush()) {
             done = true;
             break;
           }
-          if (!byPlot.has(key)) byPlot.set(key, []);
-          byPlot.get(key).push(point);
-          bytes += size;
-          emitted++;
-          position = {plot: id, x: row.x};
+          current ??= {id, x: row.x, sum: launchAccumulator(), reads: 0, end: null,
+            totals: Object.create(null)};
+          current.sum.add(point);
+          current.reads++;
+          current.end = row;
+          addPointErrors(current.totals, point, comparisons);
         }
-        if (batch.length < PAGE_BATCH) done = true;
+        // The next batch starts after the last point read.
+        const end = batch.at(-1);
+        if (end) position = {plot: String(end.plot_id), x: end.x, launch: end.launch ?? 0};
+        if (batch.length < batchSize) {
+          if (!done) flush();
+          done = true;
+        }
       }
       return json(
         {
           revision: run.revision,
           total,
-          ...(ordinal && {launch_ordinal: true}),
-          plots: [...byPlot].map(([key, pagePoints]) => plotEntry(entryOf.get(key), pagePoints)),
+          plots: [...byPlot].map(([id, {rows: pageRows, totals}]) =>
+            plotEntry(plotOf.get(id), pageRows, raw ? null : totals),
+          ),
           next,
         },
         {immutable: run.state === 'completed'},
@@ -534,29 +613,105 @@ async function plotPage(pool, key, query) {
   );
 }
 
+// The plot `plot` of the current run with its group and benchmark keys, or
+// a 404.
+async function runPlot(client, run, plot) {
+  const [found] = await rows(
+    client,
+    `SELECT pl.id, pl.params, pl.kernel, g.key AS group_key, b.key AS benchmark_key
+     FROM cr.plots pl
+     JOIN cr.groups g ON g.id = pl.group_id
+     JOIN cr.benchmarks b ON b.id = pl.benchmark_id
+     WHERE pl.run_id = $1 AND pl.id = $2`,
+    [run.id, plot],
+  );
+  if (!found) throw new HttpError(404, 'Unknown point');
+  return found;
+}
+
+// One point: (plot, x), and for a launch plot its launch index `launch=`.
 async function singlePoint(pool, key, query, plot, x) {
-  if (!/^\d+$/.test(plot) || !Number.isFinite(Number(x)))
+  const launch = query.get('launch');
+  if (!/^\d+$/.test(plot) || !Number.isFinite(Number(x)) ||
+      (launch !== null && !/^[1-9]\d{0,9}$/.test(launch)))
     throw new HttpError(400, 'Invalid point');
   return read(
     pool,
     async (client) => {
       const run = await currentRun(client, key, query.get('rid'));
+      const found = await runPlot(client, run, plot);
+      if ((found.kernel === null) !== (launch === null)) throw new HttpError(404, 'Unknown point');
       const [row] = await rows(
         client,
-        `SELECT ${pointColumns}, g.key AS group_key, b.key AS benchmark_key,
-                pl.params ${pointJoins}
-         JOIN cr.plots pl ON pl.id = p.plot_id
-         JOIN cr.groups g ON g.id = pl.group_id
-         JOIN cr.benchmarks b ON b.id = pl.benchmark_id
-         WHERE pl.run_id = $1 AND p.plot_id = $2 AND p.x = $3
-         GROUP BY p.id, g.key, b.key, pl.params`,
-        [run.id, plot, Number(x)],
+        `SELECT ${pointColumns} ${pointJoins}
+         WHERE p.plot_id = $1 AND p.x = $2 AND p.launch IS NOT DISTINCT FROM $3::integer
+         GROUP BY p.id`,
+        [plot, Number(x), launch === null ? null : Number(launch)],
       );
       if (!row) throw new HttpError(404, 'Unknown point');
       return json(
         {
           revision: run.revision,
-          point: toPoint(row, row.group_key, row.benchmark_key, row.params),
+          point: toPoint(row, found.group_key, found.benchmark_key, found.params, found.kernel),
+        },
+        {immutable: run.state === 'completed'},
+      );
+    },
+    'REPEATABLE READ',
+  );
+}
+
+// The launches of a launch plot at one x, in index order, LAUNCH_PAGE at a
+// time: `after` is the last index of the previous page, and `next` that of
+// this page when more follow.
+async function launchPage(pool, key, query, plot, x) {
+  const after = query.get('after');
+  if (!/^\d+$/.test(plot) || !Number.isFinite(Number(x)) ||
+      (after !== null && !/^\d{1,10}$/.test(after)))
+    throw new HttpError(400, 'Invalid point');
+  return read(
+    pool,
+    async (client) => {
+      const run = await currentRun(client, key, query.get('rid'));
+      const found = await runPlot(client, run, plot);
+      if (found.kernel === null) throw new HttpError(404, 'Not a launch plot');
+      // At most LAUNCH_PAGE launches within PAGE_BYTES, the envelope with
+      // the longest cursor included; a launch is bounded, so one always fits.
+      // Each query reads one launch beyond the batch, to tell whether more
+      // follow.
+      let bytes = encoder.encode(
+        JSON.stringify({revision: run.revision, rows: [], next: '9'.repeat(10)}),
+      ).length;
+      const page = [];
+      let more = true,
+        full = false,
+        position = after === null ? 0 : Number(after);
+      while (more && !full) {
+        const batch = await rows(
+          client,
+          `SELECT ${pointColumns} ${pointJoins}
+           WHERE p.plot_id = $1 AND p.x = $2 AND p.launch > $3::integer
+           GROUP BY p.id ORDER BY p.launch LIMIT ${LAUNCH_BATCH + 1}`,
+          [plot, Number(x), position],
+        );
+        more = batch.length > LAUNCH_BATCH;
+        for (const row of batch.slice(0, LAUNCH_BATCH)) {
+          const point = toPoint(row, found.group_key, found.benchmark_key, found.params, found.kernel);
+          const size = encoder.encode(JSON.stringify(point)).length + 1;
+          if (page.length === LAUNCH_PAGE || (page.length && bytes + size > PAGE_BYTES)) {
+            full = more = true;
+            break;
+          }
+          bytes += size;
+          page.push(point);
+          position = row.launch;
+        }
+      }
+      return json(
+        {
+          revision: run.revision,
+          rows: page,
+          next: more ? String(page.at(-1).launch.index) : null,
         },
         {immutable: run.state === 'completed'},
       );
@@ -660,10 +815,21 @@ async function readScope(client, run, requested, scope) {
     benchmarks[benchmark].values[key] = role ? {name, unit, role} : {name, unit};
   }
   const groupKey = new Map(groups.map(([id, key]) => [String(id), key]));
+  // The kernel of each launch plot of the scope.
+  const kernels = new Map(
+    (
+      await rows(
+        client,
+        `SELECT id, kernel FROM cr.plots
+         WHERE group_id = ANY ($1::bigint[]) AND kernel IS NOT NULL`,
+        [groups.map(([id]) => id)],
+      )
+    ).map(({id, kernel}) => [String(id), kernel]),
+  );
   // One row per point: the values of its role-tagged series.
   const points = await rows(
     client,
-    `SELECT p.group_id, p.benchmark_id, p.plot_id, p.x,
+    `SELECT p.group_id, p.benchmark_id, p.plot_id, p.x, p.launch,
             array_agg(s.key ORDER BY s.id) AS keys,
             array_agg(o.value ORDER BY s.id) AS vals
      FROM cr.points p
@@ -681,6 +847,9 @@ async function readScope(client, run, requested, scope) {
         benchmark: benchmarkKey.get(String(point.benchmark_id)),
         plot: Number(point.plot_id),
         x: point.x,
+        ...(point.launch !== null && {
+          launch: {kernel: kernels.get(String(point.plot_id)), index: point.launch},
+        }),
         values: Object.fromEntries(point.keys.map((k, i) => [k, point.vals[i]])),
       })),
       benchmarks,
@@ -745,7 +914,7 @@ const byteLength = (value) => encoder.encode(JSON.stringify(value)).length;
 // bytes in all. Exported for tests, which pass small budgets.
 export function pairPages(body, envelope, limit = PAGE_BYTES, total = PAIRS_MAX_BYTES) {
   const {plots, samples, ...tables} = body;
-  const empty = () => ({plot: [], x: [], pair: [], actual: [], prediction: []});
+  const empty = () => ({plot: [], x: [], launch: [], pair: [], actual: [], prediction: []});
   // Sized with the longest offset and next.
   const base =
     byteLength({
@@ -1192,9 +1361,11 @@ export async function handleApi(
     if (resource === 'pairs' && rest.length === 0)
       return await pairsResponse(pool, store, key, query, env, now);
     if (resource === 'plots' && rest.length === 0)
-      return await plotPage(pool, key, query);
+      return await plotPage(pool, key, query, env);
     if (resource === 'points' && rest.length === 2)
       return await singlePoint(pool, key, query, rest[0], rest[1]);
+    if (resource === 'launches' && rest.length === 2)
+      return await launchPage(pool, key, query, rest[0], rest[1]);
     throw new HttpError(404, 'Not found');
   } catch (error) {
     if (error instanceof HttpError)

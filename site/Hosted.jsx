@@ -4,8 +4,18 @@ import {Anchor, Badge, Button, Paper, Tabs} from '@mantine/core';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {PendingProgress, ReportBreadcrumb, ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
 import {Benchmark, Summary} from './Charts.jsx';
-import {PointProvider} from './PointDetails.jsx';
-import {API_VERSION, PAIRS_FORMAT, PLOTS_FORMAT, STALE_MS, SUMMARY_FORMAT, canonicalScope} from './model.js';
+import {LaunchesChanged, PointProvider} from './PointDetails.jsx';
+import {
+  API_VERSION,
+  PAIRS_FORMAT,
+  PLOTS_FORMAT,
+  STALE_MS,
+  SUMMARY_FORMAT,
+  canonicalScope,
+  chartPromote,
+  mergeUnitTotals,
+  promotedParam,
+} from './model.js';
 import {OverviewGroups, useOverviewGroups} from './OverviewGroups.jsx';
 import {fullCharts} from './resample.js';
 import {runCsv} from './csv.js';
@@ -22,8 +32,12 @@ const PAGE_ATTEMPTS = 3;
 class ReplacedRun extends Error {}
 
 // The plot id of each loaded plot-page row, which "Show in chart" matches
-// exactly (decoded parameters may round large integers).
+// exactly (decoded parameters may round large integers), and the launches
+// of a launch sum load from.
 const rowPlot = new WeakMap();
+// The plot page revision of each hosted chart row, so that its launches are
+// read from the same data.
+const rowRevision = new WeakMap();
 
 async function fetchJson(path, signal, resource = 'runs') {
   const response = await fetch(`api/${API_VERSION}/${resource}${path}`, {
@@ -472,9 +486,11 @@ function useSummary(runKey, manifest, polls, scope, onReplaced) {
   return {summary: current, received, error: request.error, retry: load};
 }
 
-// One page of series of a benchmark, following continuation cursors. After a
-// failed refresh the previous page of the same query stays, marked stale.
-function usePlotPage(runKey, manifest, group, benchmark, window, onReplaced) {
+// One page of charts of a benchmark, following continuation cursors, with
+// the promoted parameter `promote` (or none). After a failed refresh the
+// previous page of the same query stays, marked stale. `total` is the
+// page's chart count.
+function usePlotPage(runKey, manifest, group, benchmark, window, promote, onReplaced) {
   const [page, setPage] = useState(null);
   const [attempt, setAttempt] = useState(0);
   const request = useRequest();
@@ -489,6 +505,7 @@ function usePlotPage(runKey, manifest, group, benchmark, window, onReplaced) {
     format: PLOTS_FORMAT,
     // Completed pages are immutable. Request the cache variant with keys.
     links: '1',
+    ...(promote && {promote}),
   }).toString();
   const revision = manifest.state === 'running' ? manifest.revision : 'final';
   const wanted = useRef(revision);
@@ -497,14 +514,15 @@ function usePlotPage(runKey, manifest, group, benchmark, window, onReplaced) {
     const loading = wanted.current;
     start(
       async (signal) => {
-        // One series per chart: a launch-group chart gathers its plots, and
-        // a launch-ordinal chart gathers its plots' rows at one x. All
-        // chunks of a page must come from one revision, or a write between
-        // them could split a chart; a mixed page is read again.
+        // Each chart gathers its plots, and each plot its rows and error
+        // totals over the chunks. All chunks of a page must come from one
+        // revision, or a write between them could split a chart; a mixed
+        // page is read again.
         for (let attempt = 0; attempt < PAGE_ATTEMPTS; attempt++) {
           const charts = new Map();
           let after = null,
             first = null,
+            total = 0,
             mixed = false;
           do {
             const body = await fetchJson(
@@ -516,23 +534,47 @@ function usePlotPage(runKey, manifest, group, benchmark, window, onReplaced) {
               mixed = true;
               break;
             }
+            total = body.total;
             for (const plot of body.plots) {
-              if (!charts.has(plot.chart)) charts.set(plot.chart, {
-                parameters: plot.chart_key,
-                rows: [],
-                launchOrdinal: body.launch_ordinal,
-              });
-              for (const row of plot.rows) rowPlot.set(row, plot.id);
-              charts.get(plot.chart).rows.push(...plot.rows);
+              if (!charts.has(plot.chart))
+                charts.set(plot.chart, {parameters: plot.chart_key, plots: new Map()});
+              const {plots} = charts.get(plot.chart);
+              if (!plots.has(plot.id))
+                plots.set(plot.id, {
+                  params: plot.non_scaling_params,
+                  kernel: plot.kernel,
+                  rows: [],
+                  totals: [],
+                });
+              const entry = plots.get(plot.id);
+              for (const row of plot.rows) {
+                rowPlot.set(row, plot.id);
+                rowRevision.set(row, body.revision);
+              }
+              entry.rows.push(...plot.rows);
+              entry.totals.push(plot.totals);
             }
             after = body.next;
           } while (after);
-          if (!mixed)
-            return [...charts].sort(([a], [b]) => a - b).map(([, series]) => series);
+          if (mixed) continue;
+          const gathered = [...charts].sort(([a], [b]) => a - b).map(([, {parameters, plots}]) => {
+            const list = [...plots.values()].map((plot) => ({
+              ...plot,
+              totals: mergeUnitTotals(plot.totals),
+            }));
+            const {[promote]: _promoted, ...rest} = list[0].params;
+            return {
+              parameters,
+              params: promote ? rest : list[0].params,
+              kernel: list[0].kernel,
+              plots: list,
+            };
+          });
+          return {charts: gathered, total};
         }
         throw new Error('The run kept changing while its page loaded');
       },
-      (series) => setPage({query, revision: loading, series}),
+      (loaded) => setPage({query, revision: loading, ...loaded}),
     );
   }, [runKey, query, start]);
   // A new query (or Retry) replaces any load in flight.
@@ -549,8 +591,10 @@ function usePlotPage(runKey, manifest, group, benchmark, window, onReplaced) {
   useEffect(() => {
     if (request.error instanceof ReplacedRun) onReplaced();
   }, [request.error, onReplaced]);
+  const current = page?.query === query ? page : null;
   return {
-    series: page?.query === query ? page.series : null,
+    charts: current?.charts ?? null,
+    total: current?.total,
     error: request.error,
     retry: () => setAttempt((n) => n + 1),
   };
@@ -569,18 +613,26 @@ function RequestError({what, error, retry, stale = false}) {
   );
 }
 
-function HostedBenchmark({runKey, manifest, group, benchmark, count, wide, onReplaced, ...props}) {
-  const window = pageWindow(count, props.pagination, 6);
-  const {series, error, retry} = usePlotPage(
+// `count` is the benchmark's unpromoted chart count (the manifest's); a
+// promoted view counts its charts from its pages.
+function HostedBenchmark({runKey, manifest, group, benchmark, count, wide, promote, onReplaced, ...props}) {
+  const [promotedCount, setPromotedCount] = useState(null);
+  const shown = promote ? (promotedCount?.promote === promote ? promotedCount.total : count) : count;
+  const window = pageWindow(shown, props.pagination, 6);
+  const {charts, total, error, retry} = usePlotPage(
     runKey,
     manifest,
     group,
     benchmark,
     window,
+    promote,
     onReplaced,
   );
+  useEffect(() => {
+    if (promote && total !== undefined) setPromotedCount({promote, total});
+  }, [promote, total]);
   const failed = error && !(error instanceof ReplacedRun);
-  if (!series)
+  if (!charts)
     return (
       <Paper component="article" className="chart card" withBorder radius="md" p="md">
         {failed ? (
@@ -596,8 +648,9 @@ function HostedBenchmark({runKey, manifest, group, benchmark, count, wide, onRep
       <Benchmark
         id={benchmark}
         groupId={group}
-        series={series}
-        count={count}
+        charts={charts}
+        count={promote ? (total ?? shown) : count}
+        promote={promote}
         meta={manifest.benchmarks[benchmark]}
         paged
         wide={wide}
@@ -696,6 +749,9 @@ export function HostedReport({runKey}) {
       : 'Could not locate the linked point; showing its benchmark.');
   }, [redirect]);
   const [pages, setPages] = useState(() => new Map());
+  // The viewer's promotion choice per benchmark ('' for none); a benchmark
+  // without one uses its declared default (promotedParam).
+  const [promotions, setPromotions] = useState(() => new Map());
   const rid = manifest?.id;
   const revision = manifest?.revision;
   const completed = manifest?.state === 'completed';
@@ -722,8 +778,14 @@ export function HostedReport({runKey}) {
     setPages((current) => pageContaining(current, JSON.stringify([group]), targetBenchmark, 10));
     if (kind !== 'chart' && !point) return;
 
+    // A point is drawn in its unpromoted chart; a chart link names its
+    // promotion, if any.
+    const promote = point ? null : chartPromote(parameters);
+    setPromotions((current) =>
+      (current.get(name) ?? null) === (promote ?? '') ? current : new Map(current).set(name, promote ?? ''));
     const controller = new AbortController();
     const query = new URLSearchParams({rid, group, benchmark: name, format: PLOTS_FORMAT,
+      ...(promote && {promote}),
       ...(point ? {point: JSON.stringify([target.plot, target.x])} : {locate: parameters})});
     fetchJson(`${runPath(runKey)}/plots?${query}`, controller.signal).then(
       ({index, chart_key: chartKey}) => {
@@ -789,13 +851,12 @@ export function HostedReport({runKey}) {
       benchmark: name,
       chartKey: jump.chartKey,
       unit,
-      // The row of the plot at x; in a launch-group chart, the median row
-      // whose dispatches include it.
-      matches: (row, curve) =>
-        curve === series && row.x === x &&
-        (row.launches
-          ? row.launches.rows.some((dispatch) => rowPlot.get(dispatch) === plot)
-          : rowPlot.get(row) === plot),
+      // The row of the plot at x: the point, or the sum of its launches.
+      matches: (row, curve) => curve === series && row.x === x && rowPlot.get(row) === plot,
+      // A launch sum of the plot at x whose series draws no point (a null
+      // sum) opens its details as its status marker does.
+      series,
+      matchesSum: (row) => Boolean(row.launches) && row.x === x && rowPlot.get(row) === plot,
       done: (found) => {
         cancelTarget(target);
         setJump(null);
@@ -818,6 +879,17 @@ export function HostedReport({runKey}) {
     return '#' + pointAnchor(point.group, point.benchmark, plot, point.x,
       comparisons[0].unit, series);
   }, [manifest]);
+  // The launches of a loaded launch sum, page by page, from the revision of
+  // its plot page: a page of another revision is discarded.
+  const loadLaunches = useCallback(async (row, after, signal) => {
+    const query = new URLSearchParams({rid: manifest.id, ...(after && {after})});
+    const page = await fetchJson(
+      `${runPath(runKey)}/launches/${rowPlot.get(row)}/${row.x}?${query}`,
+      signal,
+    );
+    if (page.revision !== rowRevision.get(row)) throw new LaunchesChanged();
+    return page;
+  }, [runKey, manifest?.id]);
   const benchmarkStats = useMemo(
     () =>
       new Map(
@@ -883,6 +955,7 @@ export function HostedReport({runKey}) {
       request={request}
       pointHref={pointHref}
       dismiss={restored}
+      loadLaunches={loadLaunches}
     >
       <main>
         {manifest.project && <ReportBreadcrumb project={manifest.project} title={report.title} />}
@@ -1019,6 +1092,12 @@ export function HostedReport({runKey}) {
                           benchmark={key}
                           count={count}
                           wide={benchmarkStats.get(key)}
+                          promote={promotedParam(promotions.get(key), manifest.benchmarks[key])}
+                          onPromote={(choice) => {
+                            cancelTarget();
+                            setPromotions((current) => new Map(current).set(key, choice));
+                            setPage(pageKey, {page: 1, size: pages.get(pageKey)?.size ?? 6});
+                          }}
                           onReplaced={refresh}
                           theme={theme}
                           preferences={preferences}

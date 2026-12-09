@@ -16,7 +16,7 @@ import {Benchmark, Summary} from './Charts.jsx';
 import {HostedReport, RunList} from './Hosted.jsx';
 import {ReportHeader, RunProgress, SiteHeader, useChartTheme} from './Layout.jsx';
 import {PointProvider} from './PointDetails.jsx';
-import {indexReport} from './model.js';
+import {chartPromote, groupCharts, indexReport, promotedParam} from './model.js';
 import {OverviewGroups, useOverviewGroups} from './OverviewGroups.jsx';
 import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
 import {useReportTarget} from './ReportLinks.jsx';
@@ -113,6 +113,23 @@ export function Report({snapshot, revision = 0, waiting = false}) {
   );
   const {pairs} = index;
   const groupIds = [...index.groups.keys()];
+  // The viewer's promotion choice per benchmark ('' for none); a benchmark
+  // without one uses its declared default (promotedParam).
+  const [promotions, setPromotions] = useState(() => new Map());
+  // The charts of each benchmark of each group, under its promotion.
+  const charts = useMemo(() => {
+    const all = new Map();
+    for (const [groupId, view] of index.groups)
+      for (const benchmark of view.benchmarks)
+        all.set(
+          JSON.stringify([groupId, benchmark.id]),
+          groupCharts(
+            benchmark.plots,
+            promotedParam(promotions.get(benchmark.id), benchmarks[benchmark.id]),
+          ),
+        );
+    return all;
+  }, [index, promotions, benchmarks]);
   // Clamp every remembered page on a live update, including inactive views.
   // Persist the clamp so later growth does not unexpectedly restore an old page.
   useEffect(() => {
@@ -124,8 +141,7 @@ export function Report({snapshot, revision = 0, waiting = false}) {
         const count =
           benchmarkId === undefined
             ? view.benchmarks.length
-            : (view.benchmarks.find((benchmark) => benchmark.id === benchmarkId)
-                ?.series.length ?? 0);
+            : (charts.get(key)?.length ?? 0);
         const {page} = pageWindow(count, settings, settings.size);
         if (page !== settings.page) {
           if (next === previous) next = new Map(previous);
@@ -134,7 +150,7 @@ export function Report({snapshot, revision = 0, waiting = false}) {
       }
       return next;
     });
-  }, [index]);
+  }, [index, charts]);
   const group =
     (chosenGroup === null && pairs.length) || groupIds.includes(chosenGroup)
       ? chosenGroup
@@ -160,8 +176,15 @@ export function Report({snapshot, revision = 0, waiting = false}) {
       return;
     }
     setGroup(group);
+    // A chart link names its promotion, if any.
+    const promote = kind === 'chart' ? chartPromote(parameters) : null;
+    if (kind === 'chart')
+      setPromotions((current) =>
+        (current.get(name) ?? null) === (promote ?? '') ? current : new Map(current).set(name, promote ?? ''));
     const j = kind === 'chart'
-      ? view.benchmarks[i].series.findIndex((series) => series.parameters === parameters)
+      ? groupCharts(view.benchmarks[i].plots, promote).findIndex(
+          (chart) => chart.parameters === parameters,
+        )
       : -1;
     if (kind === 'chart' && j < 0 && report.live !== true) cancelTarget(target);
     setPages((current) => {
@@ -280,9 +303,15 @@ export function Report({snapshot, revision = 0, waiting = false}) {
                           key={pageKey}
                           id={benchmark.id}
                           groupId={group}
-                          series={benchmark.series}
+                          charts={charts.get(pageKey)}
                           meta={benchmarks[benchmark.id]}
                           pairs={benchmark.pairs}
+                          promote={promotedParam(promotions.get(benchmark.id), benchmarks[benchmark.id])}
+                          onPromote={(choice) => {
+                            cancelTarget();
+                            setPromotions((current) => new Map(current).set(benchmark.id, choice));
+                            setPage(pageKey, {page: 1, size: pages.get(pageKey)?.size ?? 6});
+                          }}
                           theme={theme}
                           preferences={preferences}
                           setPreference={setPreference}

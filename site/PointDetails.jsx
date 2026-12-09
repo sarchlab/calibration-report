@@ -10,7 +10,7 @@ import {
 } from 'react';
 import {createPortal} from 'react-dom';
 import {useMediaQuery} from '@mantine/hooks';
-import {displayName, displayUnit, launchBands} from './model.js';
+import {displayName, displayUnit} from './model.js';
 
 const PointContext = createContext(null);
 export const desktopQuery =
@@ -30,118 +30,222 @@ const formatValue = (value, unit) =>
   detailNumber.format(unit === 'ns' ? value / 1e6 : value) +
   (unit ? ' ' + displayUnit(unit) : '');
 
-const percent = (q) => 'P' + Math.round(q * 100);
+// A table cell of one series of a point: its value, or its status, with its
+// reason when `reason` is set.
+function seriesCell(row, id, unit, reason = false) {
+  const value = Object.hasOwn(row.values, id) ? row.values[id] : undefined;
+  if (Number.isFinite(value)) return formatValue(value, unit);
+  const status =
+    row.statuses && Object.hasOwn(row.statuses, id) ? row.statuses[id] : null;
+  if (!status) return '—';
+  return displayName(status.state) + (reason && status.reason ? ' · ' + status.reason : '');
+}
 
-// Details of a launch-group median point: dispatch and pair counts, each
-// curve's spread over the dispatches its median was taken from, and every
-// dispatch at this X.
-function LaunchGroupDetails({launches, meta}) {
-  const {rows, comparisons, curves} = launches;
-  // The dispatch table mounts only while its disclosure is open.
-  const [listed, setListed] = useState(false);
-  const series = Object.entries(meta.values).filter(([id]) =>
-    rows.some(
-      (row) =>
-        Object.hasOwn(row.values, id) ||
-        (row.statuses && Object.hasOwn(row.statuses, id)),
-    ),
+const shortName = (name) => name.replace(/ kernel time(?: \(median\))?$/i, '');
+
+// A launch page of a later revision than its sum's (Hosted.jsx).
+export class LaunchesChanged extends Error {
+  constructor() {
+    super('The data changed since this chart loaded. Refresh the page to see its launches.');
+    this.name = 'LaunchesChanged';
+  }
+}
+
+// The launches of a launch sum: `row.launches.rows` when kept (file
+// source), else read page by page with `load(after, signal)` ({rows, next})
+// while mounted. The state belongs to one sum: another sum's rows are never
+// shown, even before its first page arrives.
+function useLaunchRows(row, load) {
+  const kept = row.launches.rows;
+  const [state, setState] = useState({row: null, rows: [], done: false, error: null});
+  useEffect(() => {
+    if (kept || !load) return;
+    const controller = new AbortController();
+    (async () => {
+      const rows = [];
+      let after = null;
+      try {
+        do {
+          const page = await load(after, controller.signal);
+          if (controller.signal.aborted) return;
+          rows.push(...page.rows);
+          after = page.next;
+          setState({row, rows: [...rows], done: !after, error: null});
+        } while (after);
+      } catch (error) {
+        if (!controller.signal.aborted) setState({row, rows, done: false, error});
+      }
+    })();
+    return () => controller.abort();
+  }, [row, kept, load]);
+  if (kept) return {rows: kept, done: true, error: null};
+  return state.row === row ? state : {rows: [], done: false, error: null};
+}
+
+function LaunchTable({row, series, load}) {
+  const {rows, done, error} = useLaunchRows(row, load);
+  const {count} = row.launches;
+  return (
+    <>
+      {!done && !error && (
+        <p className="muted" role="status">
+          Loading launches: {rows.length.toLocaleString('en-US')} of {count.toLocaleString('en-US')}
+        </p>
+      )}
+      {error && (
+        <p className="muted" role="alert">
+          {error instanceof LaunchesChanged
+            ? error.message
+            : 'Could not load the launches: ' + error.message}
+        </p>
+      )}
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Launch</th>
+            {series.map(([id, info]) => (
+              <th scope="col" key={id} title={info.name}>
+                {shortName(info.name)}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((launch) => (
+            <tr key={launch.launch.index}>
+              <th scope="row">#{launch.launch.index}</th>
+              {series.map(([id, info]) => (
+                <td key={id}>{seriesCell(launch, id, info.unit, true)}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+        <tfoot>
+          <tr>
+            <th scope="row">Sum</th>
+            {series.map(([id, info]) => (
+              <td key={id}>{seriesCell(row, id, info.unit)}</td>
+            ))}
+          </tr>
+        </tfoot>
+      </table>
+    </>
   );
-  const cell = (row, id, unit) => {
-    const value = Object.hasOwn(row.values, id) ? row.values[id] : undefined;
-    if (Number.isFinite(value)) return formatValue(value, unit);
-    const status =
-      row.statuses && Object.hasOwn(row.statuses, id) ? row.statuses[id] : null;
-    return status ? displayName(status.state) : '—';
-  };
+}
+
+// Details of a launch sum: the launch count, the launches each unavailable
+// sum lacks, and, on request, every launch at this X with the sum.
+function LaunchDetails({row, meta, load}) {
+  const {count, unavailable} = row.launches;
+  // The launch table mounts (and loads) only while its disclosure is open.
+  const [listed, setListed] = useState(false);
+  const series = Object.entries(meta.values).filter(
+    ([id]) =>
+      Object.hasOwn(row.values, id) || (row.statuses && Object.hasOwn(row.statuses, id)),
+  );
   return (
     <div className="point-launches">
-      <div className="point-section-label">Launch group</div>
+      <div className="point-section-label">Sum of launches</div>
       <dl className="point-parameters">
         <div>
-          <dt>Dispatches at this X</dt>
-          <dd>{rows.length.toLocaleString('en-US')}</dd>
+          <dt>Launches at this X</dt>
+          <dd>{count.toLocaleString('en-US')}</dd>
         </div>
-        {comparisons.map((comparison) => (
-          <div key={comparison.name}>
-            <dt>
-              Paired
-              {comparisons.length > 1 ? ' · ' + comparison.name : ''}
-            </dt>
-            <dd>
-              {comparison.count.toLocaleString('en-US')} of{' '}
-              {rows.length.toLocaleString('en-US')}
-            </dd>
-          </div>
-        ))}
-        {series.flatMap(([id, info]) => {
-          const set = Object.hasOwn(curves, id) ? curves[id] : null;
-          if (!set) return [];
-          const {sorted, bands} = set;
-          const range = (low, high) =>
-            formatValue(low, info.unit) + ' – ' + formatValue(high, info.unit);
-          return [
-            <div key={id} className="point-launch-series">
-              <dt>{info.name}</dt>
-              <dd>median of {sorted.length.toLocaleString('en-US')}</dd>
-            </div>,
-            ...bands
-              .map((band, level) => [band, launchBands[level]])
-              .filter(([band]) => band)
-              .reverse()
-              .map(([[low, high], {low: lq, high: hq}]) => (
-                <div key={id + ':' + lq} className="point-launch-spread">
-                  <dt>
-                    {percent(lq)}–{percent(hq)}
-                  </dt>
-                  <dd>{range(low, high)}</dd>
-                </div>
-              )),
-            <div key={id + ':range'} className="point-launch-spread">
-              <dt>Range</dt>
-              <dd>{range(sorted[0], sorted.at(-1))}</dd>
-            </div>,
-          ];
-        })}
+        {series
+          .filter(([id]) => Object.hasOwn(unavailable, id))
+          .map(([id, info]) => (
+            <div key={id}>
+              <dt>Unavailable · {shortName(info.name)}</dt>
+              <dd>
+                {unavailable[id].toLocaleString('en-US')} of {count.toLocaleString('en-US')}
+              </dd>
+            </div>
+          ))}
       </dl>
       <details
-        className="point-dispatches"
+        className="point-launch-list"
         onToggle={(event) => setListed(event.currentTarget.open)}
       >
-        <summary>Dispatches ({rows.length.toLocaleString('en-US')})</summary>
-        {listed && (
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Launch</th>
-                {series.map(([id, info]) => (
-                  <th scope="col" key={id} title={info.name}>
-                    {info.name.replace(/ kernel time(?: \(median\))?$/i, '')}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((row, i) => (
-                <tr key={i}>
-                  <th scope="row">{String(row.non_scaling_params.launch ?? '—')}</th>
-                  {series.map(([id, info]) => (
-                    <td key={id}>{cell(row, id, info.unit)}</td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
+        <summary>Launches ({count.toLocaleString('en-US')})</summary>
+        {listed && <LaunchTable row={row} series={series} load={load} />}
       </details>
     </div>
   );
 }
 
-export function PointDescription({description, benchmarks, groups}) {
+// Details of a slope point of a promoted chart: each curve's fit and the
+// (summed) points it was fitted to.
+function SlopeDetails({row, meta}) {
+  const {rows, fits} = row.promoted;
+  const scaling = meta.scaling_param;
+  const series = Object.entries(meta.values).filter(([id]) => Object.hasOwn(fits, id));
+  return (
+    <div className="point-launches">
+      <div className="point-section-label">
+        Linear fit over {displayName(scaling)}
+      </div>
+      <dl className="point-parameters">
+        {series.flatMap(([id, info]) => {
+          const {slope, intercept, n} = fits[id];
+          return [
+            <div key={id} className="point-launch-series">
+              <dt>{shortName(info.name)}</dt>
+              <dd>{n.toLocaleString('en-US')} points</dd>
+            </div>,
+            <div key={id + ':slope'}>
+              <dt>Slope</dt>
+              <dd>{detailNumber.format(slope)}</dd>
+            </div>,
+            <div key={id + ':intercept'}>
+              <dt>Intercept</dt>
+              <dd>{detailNumber.format(intercept)}</dd>
+            </div>,
+          ];
+        })}
+      </dl>
+      <details className="point-launch-list">
+        <summary>Points ({rows.length.toLocaleString('en-US')})</summary>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">{displayName(scaling)}</th>
+              {series.map(([id, info]) => (
+                <th scope="col" key={id} title={info.name}>
+                  {shortName(info.name)}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((point) => (
+              <tr key={point.x}>
+                <th scope="row">{parameterNumber.format(point.x)}</th>
+                {series.map(([id, info]) => (
+                  <td key={id}>{seriesCell(point, id, info.unit)}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </details>
+    </div>
+  );
+}
+
+// `loadLaunches(point, after, signal)`, when given, reads the launches of a
+// launch sum (API source).
+export function PointDescription({description, benchmarks, groups, loadLaunches = null}) {
   const {point, comparisons = [], extra = {}, selectedSeries} = description;
   const meta = benchmarks[point.benchmark];
-  // A launch-group median names its group where a dispatch names its launch.
-  const kernel = point.launches ? 'launch_group' : 'launch';
+  const {promoted} = point;
+  const load = useCallback(
+    (after, signal) => loadLaunches(point, after, signal),
+    [loadLaunches, point],
+  );
+  // A slope's unit: its series' unit per the scaling parameter's.
+  const scalingUnit = meta.params[meta.scaling_param].unit;
+  const unitOf = (unit) =>
+    promoted && scalingUnit ? (displayUnit(unit) || '1') + '/' + scalingUnit : displayUnit(unit);
   const title = displayName(point.benchmark).replace(
     /\b(fp\d+|int\d+)\b/gi,
     (word) => word.toUpperCase(),
@@ -152,9 +256,10 @@ export function PointDescription({description, benchmarks, groups}) {
         <strong className="point-title">{title}</strong>
         <span className="point-group">{groups[point.group].name}</span>
       </div>
-      {point.non_scaling_params[kernel] !== undefined && (
+      {point.launch && (
         <div className="point-kernel">
-          {String(point.non_scaling_params[kernel])}
+          {point.launch.kernel}
+          {point.launch.index !== undefined && ' · launch #' + point.launch.index}
         </div>
       )}
       <dl className="point-measurements">
@@ -169,11 +274,11 @@ export function PointDescription({description, benchmarks, groups}) {
                 : undefined;
           if (!measured && !status) return null;
           const role =
-            series.role === 'hardware_measurement'
+            (series.role === 'hardware_measurement'
               ? 'Measured'
               : series.role === 'simulator_output'
                 ? 'Simulated'
-                : 'Value';
+                : 'Value') + (promoted ? ' slope' : '');
           return (
             <div
               key={id}
@@ -189,7 +294,7 @@ export function PointDescription({description, benchmarks, groups}) {
               >
                 {role}
                 <span className="point-measurement-source" title={series.name}>
-                  {series.name.replace(/ kernel time(?: \(median\))?$/i, '')}
+                  {shortName(series.name)}
                 </span>
               </dt>
               {Number.isFinite(value) ? (
@@ -202,10 +307,8 @@ export function PointDescription({description, benchmarks, groups}) {
                       series.unit === 'ns' ? value / 1e6 : value,
                     )}
                   </strong>
-                  {series.unit && (
-                    <span className="point-unit">
-                      {displayUnit(series.unit)}
-                    </span>
+                  {unitOf(series.unit) && (
+                    <span className="point-unit">{unitOf(series.unit)}</span>
                   )}
                 </dd>
               ) : (
@@ -229,7 +332,11 @@ export function PointDescription({description, benchmarks, groups}) {
               )}
               <div className="point-metric-row">
                 <span className="point-metric-label">
-                  {point.launches ? 'Error between medians' : 'Signed error'}
+                  {promoted
+                    ? 'Error between slopes'
+                    : point.launches
+                      ? 'Error between sums'
+                      : 'Signed error'}
                 </span>
                 <span className="point-error-result">
                   <strong className="point-error-value">
@@ -260,16 +367,17 @@ export function PointDescription({description, benchmarks, groups}) {
         </div>
       )}
       {point.launches && (
-        <LaunchGroupDetails launches={point.launches} meta={meta} />
+        <LaunchDetails row={point} meta={meta} load={loadLaunches ? load : null} />
       )}
+      {promoted && <SlopeDetails row={point} meta={meta} />}
       <div className="point-configuration">
         <div className="point-section-label">Configuration</div>
         <dl className="point-parameters">
+          {/* A slope spans the scaling parameter. */}
           {Object.entries({
-            [meta.scaling_param]: point.x,
+            ...(!promoted && {[meta.scaling_param]: point.x}),
             ...point.non_scaling_params,
           }).map(([key, value]) => {
-            if (key === kernel && key !== meta.scaling_param) return null;
             const label = displayName(key)
               .replace(
                 /\b(fmas|mads)\b/gi,
@@ -302,6 +410,7 @@ export function PointDescription({description, benchmarks, groups}) {
 // `matches` and focus its details; `pointHref(description)` gives the
 // "Show in chart" link of a point of a `linked` (summary) plot, or null. A
 // new non-null `dismiss` (a restored summary target) closes the details.
+// `loadLaunches` reads the launches of a launch sum (PointDescription).
 export function PointProvider({
   children,
   benchmarks,
@@ -311,6 +420,7 @@ export function PointProvider({
   request = null,
   pointHref = null,
   dismiss = null,
+  loadLaunches = null,
 }) {
   const [selection, setSelection] = useState(null);
   const [hover, setHover] = useState(null);
@@ -540,6 +650,7 @@ export function PointProvider({
           description={description}
           benchmarks={benchmarks}
           groups={groups}
+          loadLaunches={loadLaunches}
         />
         {href && (
           <a
