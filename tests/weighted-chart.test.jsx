@@ -4,7 +4,7 @@ import {afterEach, expect, test} from 'vitest';
 import {Report} from '../site/App.jsx';
 import {benchmarkAnchor, chartAnchor} from '../site/ReportLinks.jsx';
 import {plotKey} from '../site/model.js';
-import {WeightedChart, weightedSuite} from '../site/WeightedChart.jsx';
+import {swarm, WeightedChart, weightedSuite} from '../site/WeightedChart.jsx';
 
 const values = {
   hw: {name: 'Measured', unit: 'ns', role: 'hardware_measurement'},
@@ -202,27 +202,81 @@ test('a live update drops a hover whose mark moved or went away', () => {
   expect(screen.queryByRole('status')).toBeNull();
 });
 
-test('a lone series in the narrowest column can be pointed at beside its benchmark', () => {
+test('a lone series sits at the center of its column, under its benchmark', () => {
+  const data = {group: 'a', error: 20, benchmarks: Array.from({length: 40}, (_, i) => column('b' + i, [10 + i]))};
+  const {container} = render(chart(data));
+  const big = dots()[0].querySelector('circle');
+  const small = container.querySelectorAll('.weighted-series')[0];
+  expect([small.getAttribute('cx'), small.getAttribute('cy')]).toEqual([big.getAttribute('cx'), big.getAttribute('cy')]);
+  // The benchmark's dot, painted later, is on top.
+  expect(small.compareDocumentPosition(big) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+// The drawn series dots of each column of a rendered chart, {cx, cy}, and
+// the columns' centers and band.
+const swarmOf = (container) => {
+  const centers = [...container.querySelectorAll('a > circle')].map((c) => Number(c.getAttribute('cx')));
+  const series = [...container.querySelectorAll('.weighted-plot svg > g')].filter((g) => g.querySelector('.weighted-series'));
+  return {
+    centers,
+    band: centers.length > 1 ? centers[1] - centers[0] : null,
+    columns: series.map((g) =>
+      [...g.querySelectorAll('.weighted-series')].map((c) => ({cx: Number(c.getAttribute('cx')), cy: Number(c.getAttribute('cy'))})),
+    ),
+  };
+};
+
+test('series dots form a swarm: no two overlap, and equal errors spread evenly to both sides', () => {
+  // A spread of errors, a run of equal ones and a near tie.
+  const errors = [5, 8, 8.2, 12, 12, 12, 12, 12, 15, 15.1, 15.2, 30, 31, 45];
+  const data = {group: 'a', error: 20, benchmarks: [column('s', errors), column('t', [20])]};
+  const {container} = render(chart(data));
+  const {centers: all, columns} = swarmOf(container);
+  // Column s is second: its error (17.3%) is below t's.
+  const dotsOf = columns[1];
+  const centers = [all[1]];
+  for (let a = 0; a < dotsOf.length; a++)
+    for (let b = a + 1; b < dotsOf.length; b++)
+      expect(Math.hypot(dotsOf[a].cx - dotsOf[b].cx, dotsOf[a].cy - dotsOf[b].cy)).toBeGreaterThanOrEqual(5);
+  // The five 12% dots: the center, then pairs at equal distances either side.
+  const twelve = dotsOf.filter((dot, j) => errors[j] === 12).map((dot) => +(dot.cx - centers[0]).toFixed(6));
+  expect(twelve[0]).toBe(0);
+  const d = Math.abs(twelve[1]);
+  expect(twelve.map(Math.abs).sort((x, y) => x - y)).toEqual([0, d, d, 2 * d, 2 * d]);
+  expect(twelve.reduce((sum, x) => sum + x, 0)).toBeCloseTo(0);
+  // A lone error sits at the center.
+  expect(dotsOf[errors.indexOf(45)].cx).toBe(centers[0]);
+});
+
+test('the swarm is deterministic and alternates sides by distance', () => {
+  const offsets = swarm([50, 50, 50, 50, 50], 100);
+  expect(offsets).toEqual(swarm([50, 50, 50, 50, 50], 100));
+  expect(offsets[0]).toBe(0);
+  expect(offsets[1]).toBeCloseTo(-5.5);
+  expect(offsets[2]).toBeCloseTo(5.5);
+  expect(offsets.slice(3).map(Math.abs)).toEqual([11, 11]);
+  expect(Math.sign(offsets[3])).toBe(-Math.sign(offsets[4]));
+  // Far apart heights: every dot at the center.
+  expect(swarm([10, 30, 50], 100)).toEqual([0, 0, 0]);
+});
+
+test('a crowded swarm stays inside its band, at the edges', () => {
   const data = {
     group: 'a',
     error: 20,
-    benchmarks: Array.from({length: 40}, (_, i) => column('b' + i, [10 + i])),
+    benchmarks: Array.from({length: 40}, (_, i) => column('b' + i, Array.from({length: 30}, () => 10 + i))),
   };
   const {container} = render(chart(data));
-  const svg = container.querySelector('.weighted-plot svg');
-  const band = (Number(svg.getAttribute('width')) - 100) / 40;
-  expect(band).toBeLessThan(20);
-  const big = dots()[0].querySelector('circle');
-  const small = container.querySelectorAll('.weighted-series')[0];
-  // Same error, so same height: the series dot's target (radius plus half
-  // its transparent stroke) reaches past the benchmark dot and its ring.
-  expect(small.getAttribute('cy')).toBe(big.getAttribute('cy'));
-  const gap = Math.abs(Number(small.getAttribute('cx')) - Number(big.getAttribute('cx')));
-  const target = Number(small.getAttribute('r')) + Number(small.getAttribute('stroke-width')) / 2;
-  const benchmarkDot = Number(big.getAttribute('r')) + Number(big.getAttribute('stroke-width')) / 2;
-  expect(gap + target).toBeGreaterThan(benchmarkDot + 2);
-  fireEvent.mouseEnter(small);
-  expect(screen.getByRole('status').textContent).toBe('b39p=0Error49%');
+  const {centers, band, columns} = swarmOf(container);
+  columns.forEach((column, i) => {
+    for (const dot of column) expect(Math.abs(dot.cx - centers[i])).toBeLessThanOrEqual(band / 2 - 2.5 + 1e-9);
+    // Unclamped dots never overlap.
+    const free = column.filter((dot) => Math.abs(dot.cx - centers[i]) < band / 2 - 2.5 - 1e-9);
+    for (let a = 0; a < free.length; a++)
+      for (let b = a + 1; b < free.length; b++)
+        expect(Math.hypot(free[a].cx - free[b].cx, free[a].cy - free[b].cy)).toBeGreaterThanOrEqual(5);
+    expect(column.some((dot) => Math.abs(Math.abs(dot.cx - centers[i]) - (band / 2 - 2.5)) < 1e-9)).toBe(true);
+  });
 });
 
 test('a sampled column says how many of its series it draws', () => {

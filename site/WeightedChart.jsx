@@ -1,6 +1,6 @@
 // The weighted benchmark-error chart of an accuracy summary (README,
 // "Weighted accuracy"): one column per benchmark, from the largest error to
-// the smallest, with a large dot for the benchmark and a strip of small dots
+// the smallest, with a large dot for the benchmark and a swarm of small dots
 // for its parameter series, and a line at the weighted error. The Overview
 // ranks its selected groups' benchmarks together, as one suite.
 import {Paper} from '@mantine/core';
@@ -129,6 +129,63 @@ function errorAxis(data) {
 }
 
 const MAX_CHARS = 16;
+// Least distance between the centers of two series dots in a swarm.
+const SPACING = 2 * SMALL + 0.5;
+
+// The horizontal offsets, from the column's center, of dots at heights `ys`
+// (pixels) in a swarm, as seaborn's swarmplot lays them out (its Beeswarm):
+// from the top down, each dot goes at the center if it overlaps no placed
+// dot, else at the free position nearest the center among those touching a
+// placed dot it could overlap, on either side. So the swarm is as wide as
+// its dots are dense at each height, like a violin. A dot that finds no
+// free position within `half` of the center goes to an edge, alternately
+// right and left (seaborn's gutters), where it may overlap others; such
+// dots are not avoided. Deterministic: ties keep their order.
+export function swarm(ys, half) {
+  const order = ys.map((_, j) => j).sort((a, b) => ys[a] - ys[b] || a - b);
+  const offsets = new Array(ys.length);
+  // Placed dots inside the gutters, by height.
+  const placed = [];
+  let near = 0;
+  let edge = 0;
+  const limit = SPACING * SPACING - 1e-6;
+  for (const j of order) {
+    const y = ys[j];
+    // Only dots within SPACING above can overlap.
+    while (near < placed.length && y - placed[near].y >= SPACING) near++;
+    // Candidates: the center, then each nearby dot's touching positions,
+    // nearest dot first, alternately left and right first.
+    const candidates = [0];
+    let leftFirst = true;
+    for (let k = placed.length - 1; k >= near; k--) {
+      const other = placed[k];
+      const dx = Math.sqrt(Math.max(SPACING * SPACING - (y - other.y) ** 2, 0));
+      if (leftFirst) candidates.push(other.x - dx, other.x + dx);
+      else candidates.push(other.x + dx, other.x - dx);
+      leftFirst = !leftFirst;
+    }
+    // Array sort is stable: equal distances keep candidate order.
+    candidates.sort((a, b) => Math.abs(a) - Math.abs(b));
+    let x = null;
+    for (const candidate of candidates) {
+      if (Math.abs(candidate) > half + 1e-9) break;
+      let free = true;
+      for (let k = near; k < placed.length && free; k++)
+        if ((candidate - placed[k].x) ** 2 + (y - placed[k].y) ** 2 < limit) free = false;
+      if (free) {
+        x = candidate;
+        break;
+      }
+    }
+    if (x === null) {
+      offsets[j] = edge++ % 2 ? -half : half;
+      continue;
+    }
+    offsets[j] = x;
+    placed.push({x, y});
+  }
+  return offsets;
+}
 
 // The groups `data` as one suite: every benchmark (with its `group`) in one
 // list by decreasing error, ties by group order and then benchmark, and the suite's
@@ -162,19 +219,17 @@ function layout(data, width, height) {
   const band = (W - left - RIGHT) / columns.length;
   const plotHeight = height - TOP - BOTTOM;
   const y = (value) => TOP + plotHeight * (1 - axis.share(value));
-  // Series dots sit beside their benchmark's dot, alternately left and
-  // right, spread by the golden ratio so a strip sorted by error scatters
-  // evenly; the inner edge clears the benchmark dot, so even a lone series
-  // in the narrowest column can be pointed at.
-  const inner = BIG + 1;
-  const outer = Math.max(inner, Math.min(band / 2 - SMALL, 14));
-  const offset = (j) => (j % 2 ? 1 : -1) * (inner + ((j * 0.6180339887) % 1) * (outer - inner));
+  // Each column's series dots form a swarm around its center (swarm), as
+  // wide as they are dense; the benchmark's dot sits on top at the center.
+  const half = band / 2 - SMALL;
   const marks = columns.map((column, i) => {
     const cx = left + band * (i + 0.5);
+    const ys = column.series.map((series) => y(series.error));
+    const offsets = swarm(ys, half);
     return {
       cx,
       cy: y(column.error),
-      series: column.series.map((series, j) => ({cx: cx + offset(j), cy: y(series.error)})),
+      series: ys.map((cy, j) => ({cx: cx + offsets[j], cy})),
     };
   });
   return {axis, error, columns, labels, left, W, band, plotHeight, y, marks};
@@ -456,7 +511,8 @@ export function WeightedChart({data, count, groupName, named = false, scope, ben
           equally within its x; errors are absolute.
           {sampled &&
             ' A benchmark with many series draws a sample of them, evenly spaced by error from the least to the most; its error counts them all.'}
-          {' '}Click a dot to show its benchmark or series.
+          {' '}A benchmark's series dots spread sideways where many have similar errors. Click a dot
+          to show its benchmark or series.
         </p>
       </PlotDetails>
     </Paper>
