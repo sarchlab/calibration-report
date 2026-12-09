@@ -31,6 +31,7 @@ import {
   PAIRS_FORMAT,
   rankingStats,
   relabelPairs,
+  mergeUnitTotals,
   rowMarks,
   STALE_MS,
   SUM_REASONS,
@@ -1316,10 +1317,10 @@ describe.skipIf(!dsn)('hosted backend', () => {
   });
 
   describe('budgets and producer-chosen keys', () => {
-    const api = async (path, {store = memoryStore(), pool: p = pool} = {}) => {
+    const api = async (path, {store = memoryStore(), pool: p = pool, env = {}} = {}) => {
       const response = await handleApi(
         new Request('http://localhost/api/v1/runs' + path),
-        {pool: p, store},
+        {pool: p, store, env},
       );
       const text = await response.text();
       return {status: response.status, bytes: Buffer.byteLength(text), body: JSON.parse(text)};
@@ -1705,12 +1706,73 @@ describe.skipIf(!dsn)('hosted backend', () => {
         Array.from({length: 63}, (_, s) => ['s' + (s + 1), null]))});
       const [[state, , launches, reasons, others]] = wide.launches.marks.s7;
       expect([state, launches, reasons.length, others]).toEqual(['failed', 400, SUM_REASONS, 400 - SUM_REASONS]);
+      // The longest JSON escapes: a sum with these reasons over three states
+      // stays complete within the budget.
+      const escaped = wideLaunches(300, [1]);
+      const states = ['failed', 'timeout', 'unsupported'];
+      for (const point of escaped.data)
+        for (const [s, status] of Object.entries(point.statuses)) {
+          status.state = states[(point.launch.index + Number(s.slice(1))) % 3];
+          status.reason = (point.launch.index + '\u0001\u001f"\\').padEnd(1000, '\u0001');
+        }
+      const escapedRun = await seed('escaped-sum', escaped);
+      const {body: escapedPage, bytes: escapedBytes} = await api(
+        `/escaped-sum/plots?format=4&rid=${escapedRun.id}&group=g&benchmark=b`);
+      expect(escapedBytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+      expect(escapedPage.next).toBeNull();
+      const [escapedRow] = escapedPage.plots[0].rows;
+      expect(escapedRow.launches.count).toBe(300);
+      for (const marks of Object.values(escapedRow.launches.marks)) {
+        expect(marks.map(([state, , n]) => [state, n]).sort()).toEqual(states.map((state) => [state, 100]));
+        expect(marks.reduce((n, [, , , reasons]) => n + reasons.length, 0)).toBe(SUM_REASONS);
+      }
       expect(reasons[0]).toEqual(['1'.padEnd(1000, 'r'), 1]);
       // A continuation after the wide sum returns the rest.
       const {body: tail} = await api(path + `&after=${plot.id}:1`);
       expect(tail.plots[0].rows.map((row) => row.x)).toEqual([2, 3]);
       expect(tail.next).toBeNull();
     }, 60_000);
+
+    it('counts undrawn sums against the read budget and continues after them', async () => {
+      const at = (x, index, values, statuses) => ({
+        group: 'g', benchmark: 'b', x, non_scaling_params: {}, launch: {kernel: 'k', index}, values,
+        ...(statuses && {statuses}),
+      });
+      const queued = {sim: {state: 'queued'}};
+      const data = [
+        at(1, 1, {hw: 10, sim: 11}), at(1, 2, {hw: 20, sim: 25}),
+        // A long stretch of sums that draw nothing.
+        ...Array.from({length: 40}, (_, i) => [at(2 + i, 1, {hw: null}, queued), at(2 + i, 2, {hw: null}, queued)]).flat(),
+        at(50, 1, {hw: 30, sim: 33}), at(50, 2, {hw: 40, sim: 38}),
+      ];
+      const report = runReport({g: {name: 'G'}},
+        {b: {scaling_param: 'x', params: {x: {unit: ''}}, values: timing}}, data);
+      const manifest = await seed('undrawn-budget', report);
+      const rows = [],
+        totals = [],
+        cursors = [];
+      let after = null;
+      do {
+        const {body} = await api(
+          `/undrawn-budget/plots?format=4&rid=${manifest.id}&group=g&benchmark=b` +
+            (after ? '&after=' + after : ''),
+          {env: {PLOT_RAW_ROWS: '10'}},
+        );
+        for (const plot of body.plots) {
+          rows.push(...plot.rows);
+          totals.push(plot.totals);
+        }
+        if (body.next) cursors.push(body.next);
+        after = body.next;
+      } while (after && cursors.length < 100);
+      // Each chunk reads at most 10 points (5 sums), so the cursor moves
+      // through the undrawn stretch, past sums that emitted no row.
+      expect(cursors.length).toBeGreaterThanOrEqual(8);
+      expect(new Set(cursors).size).toBe(cursors.length);
+      expect(rows.map((row) => row.x)).toEqual([1, 50]);
+      const [filePlot] = indexReport(report.data, report.benchmarks).groups.get('g').benchmarks[0].plots;
+      expect(mergeUnitTotals(totals)).toEqual(unitErrorTotals(comparisonPairs(filePlot.points, report.benchmarks)));
+    });
 
     it('pages the launches of a wide sum within the byte budget', async () => {
       const report = wideLaunches(300, [1]);

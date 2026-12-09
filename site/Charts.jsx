@@ -12,6 +12,7 @@ import {
   isMarked,
   mergeErrorTotals,
   parameterLabel,
+  pointDescription,
   preferErrorLog,
   preferLogScale,
   promotedAxis,
@@ -191,9 +192,10 @@ const OVERLAY_TEXT_SCALE = 1.25;
 const OVERLAY_HINT_HEIGHT = 24;
 // The same drawn row: the same object, or a summary comparison of the same
 // plot (its exact id, where decoded parameters may round), point, values and
-// rank (the sample and the full data decode their own objects), so a pin
-// survives full data that draws the same points.
-function sameRow(a, b) {
+// rank (the sample and the full data decode their own objects) and launch,
+// so a pin survives full data that draws the same points, but not an
+// equal-valued sibling launch.
+export function sameRow(a, b) {
   if (a === b) return true;
   if (!a?.point || !b?.point || a.id !== b.id || a.plot !== b.plot) return false;
   return (
@@ -203,6 +205,7 @@ function sameRow(a, b) {
     a.point.group === b.point.group &&
     a.point.benchmark === b.point.benchmark &&
     a.point.x === b.point.x &&
+    a.point.launch?.index === b.point.launch?.index &&
     JSON.stringify(a.point.non_scaling_params) === JSON.stringify(b.point.non_scaling_params)
   );
 }
@@ -566,11 +569,15 @@ export function PlotCanvas({
               of ? line + ' · ' + launches + ' of ' + of + ' launches' : line,
             ),
           ].join('\n');
+          // A launch sum that draws no point opens its details from the marker.
+          const unpointed = marked.find(({row}) => row.launches &&
+            !spec.series.some((curve) => Number.isFinite(row.values[curve.id])));
           return {
             xFraction,
             state,
             symbol: symbol ?? visibleStates.get(state).symbol,
             message,
+            detail: unpointed && pointDescription(unpointed.row, [], {}, unpointed.curve.id),
           };
         },
       ).filter(Boolean)
@@ -728,7 +735,7 @@ export function PlotCanvas({
             aria-label="Unavailable results"
             style={{top: 100 * drawing.statusPosition + '%'}}
           >
-            {markers.map(({xFraction, state, symbol, message}, i) => (
+            {markers.map(({xFraction, state, symbol, message, detail}, i) => (
               <button
                 type="button"
                 className="plot-status-marker"
@@ -740,7 +747,12 @@ export function PlotCanvas({
                 style={{left: 100 * xFraction + '%'}}
                 title={message}
                 aria-label={message}
-                onClick={() => setStatusDetail(message)}
+                onClick={() => {
+                  setStatusDetail(message);
+                  // Selected past the drawn points, so no point is highlighted.
+                  if (detail)
+                    select({...plot, points: [...points, {description: detail}]}, points.length);
+                }}
               >
                 {symbol}
               </button>

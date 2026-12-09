@@ -146,10 +146,14 @@ function plotPage(group, bump = 0, sameParams = false) {
 }
 
 // With `launchSums`, each chart row is the sum of two launches of kernel k.
-const launchesOf = (row) => [1, 2].map((index) => ({
+// With `statusOnlyX`, the launches at that x have no value and a failed
+// simulation.
+const launchesOf = (row, statusOnlyX) => [1, 2].map((index) => ({
   ...row,
   launch: {kernel: 'k', index},
-  values: {hw: row.values.hw / 2, sim: row.values.sim / 2},
+  ...(row.x === statusOnlyX
+    ? {values: {hw: null, sim: null}, statuses: {sim: {state: 'failed', reason: 'crash ' + index}}}
+    : {values: {hw: row.values.hw / 2, sim: row.values.sim / 2}}),
 }));
 
 // A plot page's error totals, as the server computes them from its rows.
@@ -332,13 +336,13 @@ function stubApi(state) {
       const after = Number(query.get('after') ?? 0);
       body = {
         revision: state.launchRevisions?.shift() ?? state.revision,
-        rows: launchesOf(row).slice(after, after + 1),
+        rows: launchesOf(row, state.statusOnlyX).slice(after, after + 1),
         next: after === 0 ? '1' : null,
       };
     }
     if (path.includes('/plots') && body?.plots && state.launchSums)
       body = {...body, plots: body.plots.map((plot) => ({
-        ...plot, kernel: 'k', rows: plot.rows.map((row) => launchSum(launchesOf(row))),
+        ...plot, kernel: 'k', rows: plot.rows.map((row) => launchSum(launchesOf(row, state.statusOnlyX))),
       }))};
     if (path.includes('/plots') && body?.plots) body = {...body, plots: body.plots.map(withTotals)};
     const text = JSON.stringify(body);
@@ -1928,5 +1932,17 @@ describe('launches of a hosted sum', () => {
     expect(listed()).toEqual([]);
     gate.resolve();
     await waitFor(() => expect(listed()).toEqual(['#1', '#2']));
+  });
+
+  test('a status-only sum opens its details and launches from its marker', async () => {
+    stubApi({revision: 1, computedAt: new Date().toISOString(), launchSums: true, statusOnlyX: 4});
+    mount(<HostedReport runKey="demo" />);
+    fireEvent.click(await screen.findByRole('tab', {name: 'Device A'}));
+    await waitFor(() => expect(document.querySelectorAll('.series')).toHaveLength(2));
+    const series = document.querySelector('.series');
+    fireEvent.click(within(series).getByRole('button', {name: /Failed/}));
+    disclose(within(details()).getByText('Launches (2)'));
+    await waitFor(() => expect(listed()).toEqual(['#1', '#2']));
+    expect(details().querySelector('.point-launch-list tbody').textContent).toContain('failed · crash 2');
   });
 });

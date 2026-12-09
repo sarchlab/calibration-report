@@ -30,13 +30,15 @@ const formatValue = (value, unit) =>
   detailNumber.format(unit === 'ns' ? value / 1e6 : value) +
   (unit ? ' ' + displayUnit(unit) : '');
 
-// A table cell of one series of a point: its value, or its status.
-function seriesCell(row, id, unit) {
+// A table cell of one series of a point: its value, or its status, with its
+// reason when `reason` is set.
+function seriesCell(row, id, unit, reason = false) {
   const value = Object.hasOwn(row.values, id) ? row.values[id] : undefined;
   if (Number.isFinite(value)) return formatValue(value, unit);
   const status =
     row.statuses && Object.hasOwn(row.statuses, id) ? row.statuses[id] : null;
-  return status ? displayName(status.state) : '—';
+  if (!status) return '—';
+  return displayName(status.state) + (reason && status.reason ? ' · ' + status.reason : '');
 }
 
 const shortName = (name) => name.replace(/ kernel time(?: \(median\))?$/i, '');
@@ -113,7 +115,7 @@ function LaunchTable({row, series, load}) {
             <tr key={launch.launch.index}>
               <th scope="row">#{launch.launch.index}</th>
               {series.map(([id, info]) => (
-                <td key={id}>{seriesCell(launch, id, info.unit)}</td>
+                <td key={id}>{seriesCell(launch, id, info.unit, true)}</td>
               ))}
             </tr>
           ))}

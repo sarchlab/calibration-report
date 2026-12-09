@@ -7,6 +7,7 @@ import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {describe, expect, test} from 'vitest';
 import {Report} from '../site/App.jsx';
+import {sameRow} from '../site/Charts.jsx';
 import {PointDescription} from '../site/PointDetails.jsx';
 import * as model from '../site/model.js';
 import {
@@ -114,13 +115,15 @@ describe('launch sums', () => {
     expect(row.launches.count).toBe(50);
     expect(row.launches.unavailable).toEqual({sim: 50});
     const [failed, timeout] = row.launches.marks.sim;
+    // Exact counts per state; at most SUM_REASONS reasons over both states.
     expect(failed.slice(0, 3)).toEqual(['failed', null, 25]);
-    expect(failed[3]).toHaveLength(model.SUM_REASONS);
-    expect(failed[3].reduce((n, [, launches]) => n + launches, 0) + failed[4]).toBe(25);
-    expect(timeout[2]).toBe(25);
+    expect(timeout.slice(0, 3)).toEqual(['timeout', null, 25]);
+    expect(failed[3].length + timeout[3].length).toBe(model.SUM_REASONS);
+    for (const [, , launches, reasons, others] of [failed, timeout])
+      expect(reasons.reduce((n, [, k]) => n + k, 0) + others).toBe(launches);
     const marks = rowMarks(row, 'sim');
     expect(marks.at(-1)).toEqual({status: {state: 'timeout', reason: 'other reasons'}, launches: timeout[4]});
-    expect(JSON.stringify(row).length).toBeLessThan(2 * model.SUM_REASONS * 1000 + 1000);
+    expect(JSON.stringify(row).length).toBeLessThan((model.SUM_REASONS + 1) * 1000 + 1000);
   });
 
   test('a file report has one plot per parameters and kernel, summed per x', () => {
@@ -214,6 +217,21 @@ describe('slopes', () => {
     // A series with fewer than 2 valid values is left out of its point.
     const partial = promotedRows([plot(1, [row(1, 1, 1), row(2, 3, null)])], 'p', curves);
     expect({...partial[0].values}).toEqual({hw: 2});
+  });
+
+  test('a pin follows its launch, not an equal-valued sibling launch', () => {
+    const pair = (index) => ({
+      id: '["hw","sim"]', plot: 3, actual: 10, prediction: 11, rank: 0,
+      point: {...launch(index, {hw: 10, sim: 11})},
+    });
+    // A pinned comparison stays when the full data draws the same launch,
+    // and closes when it draws its sibling with the same values.
+    expect(sameRow(pair(1), pair(1))).toBe(true);
+    expect(sameRow(pair(1), pair(2))).toBe(false);
+  });
+
+  test('a fit keeps the differences of large nearby x values', () => {
+    expect(linearFit([[2 ** 53, 1], [2 ** 53 + 2, 3]])).toEqual({slope: 1, intercept: 1 - 2 ** 53, n: 2});
   });
 
   test('a categorical parameter gets a deterministic categorical axis', () => {
@@ -312,6 +330,27 @@ describe('file viewer', () => {
     expect([...table.querySelectorAll('tbody th')].map((th) => th.textContent)).toEqual(['#1', '#2']);
     expect(table.querySelector('tfoot th').textContent).toBe('Sum');
     expect(within(details).getByText('Error between sums')).toBeTruthy();
+  });
+
+  test('a status-only sum opens its details and launch list from its marker', () => {
+    const data = nwPoints({sizes: [32, 64], penalties: [1]}).map((point) =>
+      point.x === 64 && point.launch.kernel === 'nw_kernel1'
+        ? {...point, values: {hw: null, sim: null},
+          statuses: {sim: {state: 'failed', reason: 'reason ' + point.launch.index}}}
+        : point);
+    mount(launchReport(data));
+    fireEvent.click(screen.getByRole('tab', {name: 'GPU'}));
+    const series = articles()[0].querySelectorAll('.series')[0];
+    fireEvent.click(within(series).getByRole('button', {name: /Simulator kernel time · Failed/}));
+    const details = pinned();
+    expect(details.querySelector('.point-kernel').textContent).toBe('nw_kernel1');
+    expect(within(details).getByText('Launches at this X').nextSibling.textContent).toBe('4');
+    disclose(within(details).getByText('Launches (4)'));
+    const cells = [...details.querySelectorAll('.point-launch-list tbody tr')].map((tr) => tr.textContent);
+    // Each launch's own reason, beside its state, also the 4th distinct
+    // reason that the marker leaves out.
+    expect(within(series).getByRole('button', {name: /Failed/}).getAttribute('aria-label')).not.toContain('reason 4');
+    expect(cells[3]).toContain('failed · reason 4');
   });
 
   test('the declared default promotes a parameter; the selector overrides it, including with none', () => {

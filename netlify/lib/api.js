@@ -27,9 +27,9 @@ const PAGE_ROWS = 20000;
 const PAGE_BATCH = 256;
 // Launches read per query and per response of a summed plot page: a sum
 // needs every launch at its x, so batches are larger, and a response stops
-// at the first sum after the first that would read past RAW_ROWS. A sum is
-// built incrementally (launchAccumulator), so its size and memory do not
-// grow with its launches.
+// at the first sum after the first that would read past RAW_ROWS, drawn or
+// not. A sum is built incrementally (launchAccumulator), so its size and
+// memory do not grow with its launches.
 const RAW_BATCH = 2048;
 const RAW_ROWS = 200000;
 // Launches per /launches page, at most; PAGE_BYTES also bounds a page.
@@ -356,7 +356,7 @@ async function benchmarkSeries(client, benchmarkId) {
 // chart. Rows are chart rows, one launchSum (site/model.js) per plot and
 // x over all of its points there; with `raw=1`, the drawn points
 // themselves, in identity order (the CSV).
-async function plotPage(pool, key, query) {
+async function plotPage(pool, key, query, env = {}) {
   const rid = query.get('rid');
   const groupKey = query.get('group');
   const benchmarkKey = query.get('benchmark');
@@ -371,6 +371,8 @@ async function plotPage(pool, key, query) {
     nonNegativeInteger(query.get('limit'), 6, 'limit'),
   );
   const raw = query.get('raw') === '1';
+  // `PLOT_RAW_ROWS` in the environment lowers the read budget (tests).
+  const rawRows = Number(env.PLOT_RAW_ROWS ?? RAW_ROWS);
   const promote = query.get('promote') || null;
   if (raw && promote) throw new HttpError(400, 'raw pages are not promoted');
   const cursor = parseCursor(query.get('after'), raw);
@@ -480,7 +482,7 @@ async function plotPage(pool, key, query) {
         encoder.encode(JSON.stringify(plotEntry(plot, [], raw ? null : {}))).length + 1 +
         (raw ? 0 : 64 * Object.keys(meta[benchmarkKey].values).length);
       // `position` is the last point read, `last` the last point of the
-      // last row added.
+      // last row (or undrawn sum) consumed: the cursor of a continuation.
       let bytes = envelope,
         emitted = 0,
         scanned = 0,
@@ -488,49 +490,43 @@ async function plotPage(pool, key, query) {
         position = cursor,
         last = null,
         done = plots.length === 0;
-      // Error totals of every point read count, whether or not its sum
-      // draws. Those read since the last row added wait here: a
-      // continuation reads again everything after that row, so they belong
-      // to this response only once a later row is added or it ends.
-      let deferred = new Map();
-      const defer = (id, totals) => {
-        if (Object.keys(totals).length)
-          deferred.set(id, mergeUnitTotals([deferred.get(id), totals]));
-      };
-      const newEntries = (ids) =>
-        [...new Set(ids)].reduce((n, id) => n + (byPlot.has(id) ? 0 : entrySize(plotOf.get(id))), 0);
+      const newEntry = (id) => (byPlot.has(id) ? 0 : entrySize(plotOf.get(id)));
       const entry = (id) => {
         if (!byPlot.has(id)) byPlot.set(id, {rows: [], totals: Object.create(null)});
         return byPlot.get(id);
       };
-      const commit = () => {
-        for (const [id, totals] of deferred) entry(id).totals = mergeUnitTotals([entry(id).totals, totals]);
-        deferred = new Map();
-      };
       const cursorOf = (point) =>
         point.plot_id + ':' + point.x + (raw ? ':' + (point.launch ?? '') : '');
-      // Adds one chart row (a sum, or a raw point) of plot `id`, made of
-      // `reads` points ending at `end` with error totals `totals`, unless
-      // the page is full: then `next` names the last row added and false is
-      // returned. The byte budget applies to every row; a row is bounded
-      // (a sum lists at most SUM_REASONS reasons per state), so the first
-      // always fits.
+      // Consumes one chart row (a sum, or a raw point; null for a sum that
+      // draws nothing) of plot `id`, made of `reads` points ending at `end`
+      // with error totals `totals`, unless the page is full: then `next`
+      // names the last consumed and false is returned. Every sum counts
+      // against the read budget and moves the cursor past it, drawn or not,
+      // and its totals count, so a long undrawn stretch still progresses.
+      // The byte budget applies to every row; a row is bounded (a sum lists
+      // at most SUM_REASONS reasons per series), so the first always fits.
       const add = (id, row, reads, end, totals) => {
-        const size = encoder.encode(JSON.stringify(row)).length + 1 + // comma
-          newEntries([id, ...deferred.keys()]);
+        const counted = row !== null || Object.keys(totals ?? {}).length > 0;
+        const size = (row === null ? 0 : encoder.encode(JSON.stringify(row)).length + 1) + // comma
+          (counted ? newEntry(id) : 0);
         if (
           bytes + size > PAGE_BYTES ||
-          (emitted > 0 && (emitted === PAGE_ROWS || scanned + reads > RAW_ROWS))
+          (last !== null &&
+            ((row !== null && emitted === PAGE_ROWS) || scanned + reads > rawRows))
         ) {
-          if (emitted === 0) throw new Error('A chart row exceeds the page budget');
+          if (last === null) throw new Error('A chart row exceeds the page budget');
           next = cursorOf(last);
           return false;
         }
-        if (totals) defer(id, totals);
-        commit();
-        entry(id).rows.push(row);
+        if (counted) {
+          const target = entry(id);
+          if (totals) target.totals = mergeUnitTotals([target.totals, totals]);
+          if (row !== null) {
+            target.rows.push(row);
+            emitted++;
+          }
+        }
         bytes += size;
-        emitted++;
         scanned += reads;
         last = end;
         return true;
@@ -544,11 +540,7 @@ async function plotPage(pool, key, query) {
         current = null;
         const row = sum.row();
         // A sum that draws nothing (no value, no drawn status) is no row.
-        if (!isVisibleRow(row)) {
-          defer(id, totals);
-          return true;
-        }
-        return add(id, row, reads, end, totals);
+        return add(id, isVisibleRow(row) ? row : null, reads, end, totals);
       };
       // Bounded batches inside this snapshot. Summed pages read every point
       // (an undrawn launch makes its sum unavailable); raw pages read every
@@ -600,13 +592,6 @@ async function plotPage(pool, key, query) {
           if (!done) flush();
           done = true;
         }
-      }
-      // The response ends here: the totals read after its last row are its
-      // own, if their plots' entries fit.
-      if (next === null && deferred.size) {
-        const size = newEntries([...deferred.keys()]);
-        if (emitted > 0 && bytes + size > PAGE_BYTES) next = cursorOf(last);
-        else commit();
       }
       return json(
         {
@@ -1360,7 +1345,7 @@ export async function handleApi(
     if (resource === 'pairs' && rest.length === 0)
       return await pairsResponse(pool, store, key, query, env, now);
     if (resource === 'plots' && rest.length === 0)
-      return await plotPage(pool, key, query);
+      return await plotPage(pool, key, query, env);
     if (resource === 'points' && rest.length === 2)
       return await singlePoint(pool, key, query, rest[0], rest[1]);
     if (resource === 'launches' && rest.length === 2)

@@ -332,8 +332,8 @@ export function plotKey(params, kernel = null) {
   return JSON.stringify(kernel === null ? entries : [entries, kernel]);
 }
 
-// The distinct reasons a launch sum lists per series and state; launches
-// with other reasons are counted together.
+// The distinct reasons a launch sum lists per series, over all its states;
+// launches with other reasons are counted per state.
 export const SUM_REASONS = 3;
 
 // The chart row of one plot at one x, built from its points there one at a
@@ -344,8 +344,9 @@ export const SUM_REASONS = 3;
 // out. An unavailable sum is marked like a point: `launches` gives the
 // launch count, the unavailable launches per series and, per series, the
 // marks [state, symbol, launches, reasons, others]: each drawn state with
-// its launch count, its first SUM_REASONS distinct reasons (reason or null,
-// launches) and the number of launches with other reasons. Launches without
+// its exact launch count, its reasons (reason or null, launches) among the
+// series' first SUM_REASONS distinct (state, reason) pairs, and the number
+// of launches with other reasons. Launches without
 // a value or a drawn status are counted under the state `unavailable` when
 // the series has a value or a drawn status at this x, so that a missing
 // sum is never left unexplained. The sum's status is that of one mark (not
@@ -355,11 +356,11 @@ export function launchAccumulator(keep = false) {
     single = null,
     count = 0;
   const kept = [];
-  // Per series: {sum, finite, states: Map(state -> mark)}; producer-chosen
-  // keys (`__proto__`) need a Map.
+  // Per series: {sum, finite, listed reasons, states: Map(state -> mark)};
+  // producer-chosen keys (`__proto__`) need a Map.
   const series = new Map();
   const of = (id) => {
-    if (!series.has(id)) series.set(id, {sum: 0, finite: 0, states: new Map()});
+    if (!series.has(id)) series.set(id, {sum: 0, finite: 0, listed: 0, states: new Map()});
     return series.get(id);
   };
   return {
@@ -390,8 +391,10 @@ export function launchAccumulator(keep = false) {
         mark.launches++;
         const reason = status.reason ?? null;
         if (mark.reasons.has(reason)) mark.reasons.set(reason, mark.reasons.get(reason) + 1);
-        else if (mark.reasons.size < SUM_REASONS) mark.reasons.set(reason, 1);
-        else mark.others++;
+        else if (entry.listed < SUM_REASONS) {
+          mark.reasons.set(reason, 1);
+          entry.listed++;
+        } else mark.others++;
       }
     },
     // Series first seen at a later launch lack a value at the earlier ones.
@@ -420,7 +423,8 @@ export function launchAccumulator(keep = false) {
           list.push(['unavailable', null, unmarked, [[null, unmarked]], 0]);
         if (!list.length) continue;
         marks[id] = list;
-        const [state, symbol, , [[reason]]] = list.find(([state]) => state !== 'running') ?? list[0];
+        const [state, symbol, , reasons] = list.find(([state]) => state !== 'running') ?? list[0];
+        const reason = reasons[0]?.[0] ?? null;
         statuses[id] = {state, ...(reason !== null && {reason}), ...(symbol !== null && {symbol})};
       }
       const rows = keep
@@ -480,10 +484,13 @@ export function rowMarks(row, id) {
 export function linearFit(points) {
   const n = points.length;
   if (n < 2) return null;
+  // Centered on the first x, so that large nearby x values (2^53 and
+  // 2^53 + 2) keep their differences.
+  const x0 = points[0][0];
   let sx = 0,
     sy = 0;
   for (const [x, y] of points) {
-    sx += x;
+    sx += x - x0;
     sy += y;
   }
   const mx = sx / n,
@@ -491,12 +498,12 @@ export function linearFit(points) {
   let sxx = 0,
     sxy = 0;
   for (const [x, y] of points) {
-    sxx += (x - mx) * (x - mx);
-    sxy += (x - mx) * (y - my);
+    sxx += (x - x0 - mx) * (x - x0 - mx);
+    sxy += (x - x0 - mx) * (y - my);
   }
   if (sxx === 0) return null;
   const slope = sxy / sxx;
-  return {slope, intercept: my - slope * mx, n};
+  return {slope, intercept: my - slope * mx - slope * x0, n};
 }
 
 // Every promoted value of a promoted chart's plots, and the axis they make:
