@@ -26,22 +26,47 @@ const snapshot = {
   ],
 };
 const mount = () => render(<MantineProvider><Report snapshot={snapshot} /></MantineProvider>);
-const figure = (name) => screen.getByText(name, {selector: 'figcaption'}).closest('figure');
+const figure = (name) => screen.getByText(name, {selector: 'figcaption span'}).closest('figure');
 
 afterEach(() => {
   window.location.hash = '';
 });
 
-test('the Overview has one weighted chart per selected group, each with its own number', () => {
+test('the Overview draws one weighted chart, a section per selected group with its own number', () => {
   mount();
-  expect(within(figure('Device A · Benchmark error (weighted)')).getByText('35%')).toBeTruthy();
-  expect(within(figure('Device B · Benchmark error (weighted)')).getByText('5%')).toBeTruthy();
-  // Toggling a group off removes its panel.
+  const charts = () => document.querySelectorAll('.weighted-chart');
+  expect(charts()).toHaveLength(1);
+  const chart = figure('Benchmark error (weighted)');
+  expect(within(chart).getByText('Device A 35% · Device B 5%')).toBeTruthy();
+  // A divider between the sections, each group's name under its own, and
+  // a weighted line per group across its own columns only.
+  const svg = chart.querySelector('.weighted-plot svg');
+  expect(svg.querySelectorAll('.weighted-divider')).toHaveLength(1);
+  expect([...svg.querySelectorAll('.weighted-group')].map((t) => t.textContent)).toEqual(['Device A', 'Device B']);
+  const lines = [...svg.querySelectorAll('line[stroke-dasharray="5 3"]')];
+  expect(lines).toHaveLength(2);
+  const divider = Number(/^M([\d.]+),/.exec(svg.querySelector('.weighted-divider').getAttribute('d'))[1]);
+  expect(Number(lines[0].getAttribute('x2'))).toBe(divider);
+  expect(Number(lines[1].getAttribute('x1'))).toBe(divider);
+  // Columns in group order, each section by error; each links in its group.
+  const links = within(chart).getAllByRole('link', {name: /over \d+ series$/});
+  expect(links.map((link) => link.getAttribute('aria-label'))).toEqual([
+    'Device A · narrow: 20% over 1 series',
+    'Device A · wide: 50% over 2 series',
+    'Device B · narrow: 5% over 1 series',
+  ]);
+  expect(links[2].getAttribute('href')).toBe('#' + benchmarkAnchor('b', 'narrow'));
+  fireEvent.mouseEnter(links[2]);
+  expect(within(chart).getByRole('status').textContent).toBe('Device B · narrowSeries1Error5%');
+  // Toggling a group off leaves one chart of the other, with its number alone.
   fireEvent.click(within(screen.getByRole('group', {name: 'Groups in the summary'})).getByRole('button', {name: 'Device B'}));
-  expect(screen.queryByText('Device B · Benchmark error (weighted)')).toBeNull();
+  expect(charts()).toHaveLength(1);
+  expect(within(figure('Benchmark error (weighted)')).getByText('35%')).toBeTruthy();
+  expect(document.querySelector('.weighted-divider')).toBeNull();
+  expect(document.querySelector('.weighted-group')).toBeNull();
   // The weighted number is on the chart only, not in the statistics.
   expect(screen.getAllByText('35%')).toHaveLength(1);
-  // A group tab has its own, unprefixed.
+  // A group tab has its own.
   fireEvent.click(screen.getByRole('tab', {name: 'Device B'}));
   expect(within(figure('Benchmark error (weighted)')).getByText('5%')).toBeTruthy();
 });
@@ -80,9 +105,10 @@ const column = (benchmark, errors) => ({
   series: errors.map((error, i) => ({error, params: {p: i}, kernel: null, unit: 'ns'})),
 });
 const dots = () => screen.getAllByRole('link', {name: /over \d+ series$/});
+const groupName = (key) => key;
 const chart = (data) => (
   <MantineProvider>
-    <WeightedChart data={data} name="A" scope="a" benchmarks={{}} theme={theme} />
+    <WeightedChart data={[data]} groupName={groupName} scope="a" benchmarks={{}} theme={theme} />
   </MantineProvider>
 );
 
@@ -175,7 +201,7 @@ test('a series lookup answered after a newer click or a navigation sets no targe
   data.benchmarks[0].series.forEach((one, i) => (one.plot = 100 + i));
   const {container} = render(
     <MantineProvider>
-      <WeightedChart data={data} name="A" scope="a" benchmarks={{}} theme={theme} locateSeries={locateSeries} />
+      <WeightedChart data={[data]} groupName={groupName} scope="a" benchmarks={{}} theme={theme} locateSeries={locateSeries} />
     </MantineProvider>,
   );
   const [first, second] = container.querySelectorAll('.weighted-series');

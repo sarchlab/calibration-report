@@ -1,7 +1,8 @@
-// The weighted benchmark-error chart of a group's accuracy summary (README,
+// The weighted benchmark-error chart of an accuracy summary (README,
 // "Weighted accuracy"): one column per benchmark, ordered by its error, with
 // a large dot for the benchmark and a strip of small dots for its parameter
-// series, and a line at the group's weighted error.
+// series, and a line at the group's weighted error. The Overview draws its
+// selected groups in one chart, a section per group.
 import {Paper} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
 import {useEffect, useMemo, useRef, useState} from 'react';
@@ -85,9 +86,9 @@ function openChart(group, benchmark, chartKey, unit) {
   check();
 }
 
-// The error axis of `data`: linear from 0, or logarithmic by decades when
-// the errors spread over orders of magnitude (preferErrorLog); exact
-// matches sit at a log axis's floor.
+// The error axis shared by the groups `data`: linear from 0, or
+// logarithmic by decades when the errors spread over orders of magnitude
+// (preferErrorLog); exact matches sit at a log axis's floor.
 function errorAxis(data) {
   const values = [];
   let max = 0,
@@ -97,10 +98,12 @@ function errorAxis(data) {
     if (value > max) max = value;
     if (value > 0 && value < least) least = value;
   };
-  note(data.error);
-  for (const column of data.benchmarks) {
-    note(column.error);
-    for (const series of column.series) note(series.error);
+  for (const group of data) {
+    note(group.error);
+    for (const column of group.benchmarks) {
+      note(column.error);
+      for (const series of column.series) note(series.error);
+    }
   }
   if (max > 0 && preferErrorLog(values)) {
     const low = Math.floor(Math.log10(least));
@@ -125,12 +128,22 @@ function errorAxis(data) {
 }
 
 const MAX_CHARS = 16;
+// Height of the group names under a chart of several groups.
+const GROUP_ROW = 18;
 
-// Where everything of `data` sits in a plot `width` wide (0 before it is
-// measured): the axis, the columns' labels and the dots' centers.
+// Where everything of the groups `data` sits in a plot `width` wide (0
+// before it is measured): the axis, the columns (each benchmark with its
+// `group`) and their labels, the groups' sections of columns, and the dots'
+// centers.
 function layout(data, width) {
   const axis = errorAxis(data);
-  const columns = data.benchmarks;
+  const columns = [];
+  const sections = data.map(({group, error, benchmarks}) => {
+    const start = columns.length;
+    for (const column of benchmarks) columns.push({...column, group});
+    return {group, error, start, end: columns.length};
+  });
+  const height = H + (sections.length > 1 ? GROUP_ROW : 0);
   const labels = columns.map(({benchmark}) => {
     const label = displayName(benchmark);
     return label.length > MAX_CHARS ? label.slice(0, MAX_CHARS - 1) + '…' : label;
@@ -159,22 +172,22 @@ function layout(data, width) {
       series: column.series.map((series, j) => ({cx: cx + offset(j), cy: y(series.error)})),
     };
   });
-  return {axis, labels, left, W, band, plotHeight, y, marks};
+  return {axis, columns, sections, labels, left, W, height, band, plotHeight, y, marks};
 }
 
-// The weighted chart of one group: `data` ({group, error, benchmarks}, see
-// weightedCharts) named `name`; `benchmarks` holds the declarations. The
+// The weighted chart of the groups `data` ([{group, error, benchmarks}],
+// see weightedCharts), in sections in that order when there are several;
+// `groupName(key)` names a group and `benchmarks` holds the declarations. The
 // hosted viewer passes `locateSeries(group, benchmark, series, signal)`,
 // which resolves to the key of the chart of the series' plot (only the
 // server knows it); without it a series links by its file-viewer chart key.
-export function WeightedChart({data, name, scope, benchmarks, theme, locateSeries = null}) {
+export function WeightedChart({data, groupName, scope, benchmarks, theme, locateSeries = null}) {
   const {ref, width} = useElementSize();
   // The hovered mark, {data, i, j}: column i, and its series j or null for
   // the benchmark. It belongs to the data it was hovered in, so new data
   // (a live update may reorder or drop columns) shows none.
   const [hovered, setHover] = useState(null);
-  const {group, error, benchmarks: columns} = data;
-  const {axis, labels, left, W, band, plotHeight, y, marks} = useMemo(
+  const {axis, columns, sections, labels, left, W, height, band, plotHeight, y, marks} = useMemo(
     () => layout(data, width),
     [data, width],
   );
@@ -191,7 +204,7 @@ export function WeightedChart({data, name, scope, benchmarks, theme, locateSerie
     pending.current?.abort();
     pending.current = null;
     if (!locateSeries) {
-      openChart(group, column.benchmark, seriesChartKey(series, meta(column)), series.unit);
+      openChart(column.group, column.benchmark, seriesChartKey(series, meta(column)), series.unit);
       return;
     }
     let chartKey = null;
@@ -200,14 +213,14 @@ export function WeightedChart({data, name, scope, benchmarks, theme, locateSerie
       pending.current = controller;
       const hash = window.location.hash;
       try {
-        chartKey = await locateSeries(group, column.benchmark, series, controller.signal);
+        chartKey = await locateSeries(column.group, column.benchmark, series, controller.signal);
       } catch {
         // The benchmark, as for a series without its plot.
       }
       if (pending.current !== controller || controller.signal.aborted || window.location.hash !== hash) return;
       pending.current = null;
     }
-    openChart(group, column.benchmark, chartKey, series.unit);
+    openChart(column.group, column.benchmark, chartKey, series.unit);
   };
   const leave = () => setHover(null);
   const meta = (column) => benchmarks?.[column.benchmark];
@@ -217,17 +230,20 @@ export function WeightedChart({data, name, scope, benchmarks, theme, locateSerie
   if (hover && hover.j !== null)
     for (const other of marks[hover.i].series)
       if (other !== hoverMark && Math.abs(other.cy - hoverMark.cy) < 0.5) tied++;
-  const anchor = summaryAnchor(scope, 'weighted', scope === null ? group : null);
+  const anchor = summaryAnchor(scope, 'weighted');
   const sampled = columns.some((column) => column.series.length < column.count);
+  const several = sections.length > 1;
   const color = theme.palette[0];
+  // Each group's weighted error, named when there are several.
+  const values = sections.map(({group, error}) => (several ? groupName(group) + ' ' : '') + formatError(error));
   return (
     <Paper component="figure" className="card report-anchor weighted-chart" id={anchor} withBorder radius="md" p="md">
       <figcaption className="linked-heading">
-        {scope === null ? name + ' · ' : ''}Benchmark error (weighted)
+        <span>Benchmark error (weighted)</span>
         <span className="weighted-value" title="Mean of the benchmark errors">
-          {formatError(error)}
+          {values.join(' · ')}
         </span>
-        <SectionLink id={anchor} title={(scope === null ? name + ' ' : '') + 'benchmark error (weighted)'} />
+        <SectionLink id={anchor} title="Benchmark error (weighted)" />
       </figcaption>
       <ul className="weighted-legend">
         <li>
@@ -253,12 +269,16 @@ export function WeightedChart({data, name, scope, benchmarks, theme, locateSerie
         <div className="weighted-plot" style={{width: W}}>
           <svg
             width={W}
-            height={H}
-            viewBox={`0 0 ${W} ${H}`}
+            height={height}
+            viewBox={`0 0 ${W} ${height}`}
             role="img"
             aria-label={
-              'Benchmark error (weighted) ' + formatError(error) + ': ' +
-              columns.map((b) => displayName(b.benchmark) + ' ' + formatError(b.error)).join(', ')
+              'Benchmark error (weighted) ' +
+              sections
+                .map(({group, start, end}, k) =>
+                  values[k] + ': ' +
+                  columns.slice(start, end).map((b) => displayName(b.benchmark) + ' ' + formatError(b.error)).join(', '))
+                .join('; ')
             }
             onMouseLeave={leave}
           >
@@ -282,7 +302,7 @@ export function WeightedChart({data, name, scope, benchmarks, theme, locateSerie
             )}
             {columns.map((column, i) => (
               <text
-                key={column.benchmark}
+                key={column.group + ' ' + column.benchmark}
                 transform={`translate(${marks[i].cx + 3.5},${H - BOTTOM + 8}) rotate(-50)`}
                 textAnchor="end"
                 className={'weighted-tick' + (hover?.i === i ? ' active' : '')}
@@ -291,21 +311,38 @@ export function WeightedChart({data, name, scope, benchmarks, theme, locateSerie
                 {labels[i]}
               </text>
             ))}
-            <line
-              x1={left}
-              x2={W - RIGHT}
-              y1={y(error)}
-              y2={y(error)}
-              stroke={theme.reference}
-              strokeWidth={1.5}
-              strokeDasharray="5 3"
-              pointerEvents="none"
-            />
+            {/* Each group's weighted error across its own columns; between
+                groups, a divider, and each group's name under its section. */}
+            {sections.map(({group, error, start, end}, k) => {
+              const from = left + band * start;
+              const to = left + band * end;
+              const chars = Math.max(3, Math.floor((to - from) / 6.5));
+              const name = groupName(group);
+              return (
+                <g key={group} pointerEvents="none">
+                  <line x1={from} x2={to} y1={y(error)} y2={y(error)} stroke={theme.reference} strokeWidth={1.5} strokeDasharray="5 3" />
+                  {/* Over the plot and the names, not the slanted labels. */}
+                  {several && k > 0 && (
+                    <path
+                      className="weighted-divider"
+                      d={`M${from},${TOP}V${TOP + plotHeight}M${from},${H}V${height - 2}`}
+                      stroke={theme.reference}
+                      strokeWidth={1}
+                    />
+                  )}
+                  {several && (
+                    <text x={(from + to) / 2} y={height - 5} textAnchor="middle" className="weighted-group" fill={theme.label}>
+                      {name.length > chars ? name.slice(0, chars - 1) + '…' : name}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
             {/* Series dots under benchmark dots: where they overlap, the
                 benchmark dot, painted last, takes the pointer. A
                 transparent stroke widens each dot's target. */}
             {columns.map((column, i) => (
-              <g key={column.benchmark}>
+              <g key={column.group + ' ' + column.benchmark}>
                 {column.series.map((series, j) => (
                   <circle
                     key={j}
@@ -326,9 +363,10 @@ export function WeightedChart({data, name, scope, benchmarks, theme, locateSerie
             ))}
             {columns.map((column, i) => (
               <a
-                key={column.benchmark}
-                href={'#' + benchmarkAnchor(group, column.benchmark)}
+                key={column.group + ' ' + column.benchmark}
+                href={'#' + benchmarkAnchor(column.group, column.benchmark)}
                 aria-label={
+                  (several ? groupName(column.group) + ' · ' : '') +
                   displayName(column.benchmark) + ': ' + formatError(column.error) + ' over ' +
                   column.count + ' series'
                 }
@@ -365,7 +403,9 @@ export function WeightedChart({data, name, scope, benchmarks, theme, locateSerie
               style={{left: hoverMark.cx}}
               role="status"
             >
-              <strong>{displayName(shown.benchmark)}</strong>
+              <strong>
+                {(several ? groupName(shown.group) + ' · ' : '') + displayName(shown.benchmark)}
+              </strong>
               {hover.j === null ? (
                 <>
                   <span>Series<b>{shown.count.toLocaleString()}</b></span>

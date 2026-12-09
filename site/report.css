@@ -163,7 +163,8 @@ a { color: var(--link); text-underline-offset: 3px; }
 .summary-charts figcaption { font-weight: 650; }
 .summary-note { font-size: 12px; color: var(--muted); margin: 5px 0; }
 .summary-charts .weighted-chart { grid-column: 1 / -1; }
-.weighted-value { margin-left: 8px; font-variant-numeric: tabular-nums; color: var(--text); }
+.weighted-chart .linked-heading { flex-wrap: wrap; column-gap: 8px; row-gap: 0; }
+.weighted-value { font-variant-numeric: tabular-nums; color: var(--text); }
 .weighted-legend { display: flex; flex-wrap: wrap; gap: 2px 12px; padding: 0; margin: 4px 0 6px; list-style: none; color: var(--secondary); font-size: 11px; }
 .weighted-legend .key { width: 12px; height: 12px; margin-right: 4px; vertical-align: middle; }
 .weighted-scroll { overflow-x: auto; }
@@ -173,6 +174,8 @@ a { color: var(--link); text-underline-offset: 3px; }
 .weighted-tick.active { font-weight: 700; }
 .weighted-hover { fill: var(--track); }
 .weighted-series { cursor: pointer; }
+.weighted-group { font-size: 11px; font-weight: 650; }
+.weighted-divider { opacity: 0.6; }
 .sample-note { text-align: right; }
 .empty-sample { display: grid; place-items: center; min-height: 120px; border: 1px dashed var(--divider); border-radius: 6px; }
 

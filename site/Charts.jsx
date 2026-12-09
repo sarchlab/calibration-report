@@ -1338,6 +1338,7 @@ export function Summary({
   const rankedFull = useFullData(loadPairs, summary?.revision, rankedSpec, rankedShown);
   const cdfFull = useFullData(loadPairs, summary?.revision, cdfSpec, cdfShown);
   const {close} = usePoints();
+  const groupName = useCallback((key) => groups[key]?.name ?? key, [groups]);
   if (!count) return null;
   const legend = <Legend curves={[...colors.values()]} />;
   const rankedAnchor = summaryAnchor(scope, 'scurve');
@@ -1462,17 +1463,16 @@ export function Summary({
             />
           ))}
         </Paper>
-        {model.weighted.map((data) => (
+        {model.weighted.length > 0 && (
           <WeightedChart
-            key={data.group}
-            data={data}
-            name={groups[data.group]?.name ?? data.group}
+            data={model.weighted}
+            groupName={groupName}
             scope={scope}
             benchmarks={benchmarks}
             theme={theme}
             locateSeries={locateSeries}
           />
-        ))}
+        )}
       </div>
     </section>
   );
