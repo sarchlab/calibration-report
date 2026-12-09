@@ -1231,6 +1231,7 @@ export function Summary({
   loadPairs,
   scope,
   groups,
+  named = false,
   benchmarks,
   locateSeries,
   theme,
@@ -1467,6 +1468,7 @@ export function Summary({
           <WeightedChart
             data={model.weighted}
             groupName={groupName}
+            named={named}
             scope={scope}
             benchmarks={benchmarks}
             theme={theme}

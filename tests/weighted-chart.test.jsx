@@ -71,6 +71,21 @@ test('the Overview draws one weighted chart, a section per selected group with i
   expect(within(figure('Benchmark error (weighted)')).getByText('5%')).toBeTruthy();
 });
 
+test('an Overview of several groups names its one group with comparisons', () => {
+  // Group b is selected too but has no pair: one section, still named.
+  const onlyA = {...snapshot, data: snapshot.data.filter((point) => point.group === 'a')};
+  render(<MantineProvider><Report snapshot={onlyA} /></MantineProvider>);
+  const chart = figure('Benchmark error (weighted)');
+  expect(within(chart).getByText('Device A 35%')).toBeTruthy();
+  const svg = chart.querySelector('.weighted-plot svg');
+  expect(svg.querySelector('.weighted-divider')).toBeNull();
+  expect([...svg.querySelectorAll('.weighted-group')].map((t) => t.textContent)).toEqual(['Device A']);
+  const links = within(chart).getAllByRole('link', {name: /over \d+ series$/});
+  expect(links[0].getAttribute('aria-label')).toBe('Device A · narrow: 20% over 1 series');
+  fireEvent.mouseEnter(links[0]);
+  expect(within(chart).getByRole('status').textContent).toBe('Device A · narrowSeries1Error20%');
+});
+
 test('hovering shows a benchmark or a series, and clicking jumps to it', () => {
   mount();
   fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
@@ -160,13 +175,17 @@ test('a sampled column says how many of its series it draws', () => {
 });
 
 test('a series tooltip counts the other drawn series of its column with the same error', () => {
-  const data = {group: 'a', error: 15, benchmarks: [column('t', [10, 10, 10, 30])]};
+  // 10.06% sits well under half a pixel from 10% but is another error.
+  const data = {group: 'a', error: 15, benchmarks: [column('t', [10, 10, 10, 10.06, 30])]};
   const {container} = render(chart(data));
-  const [first, , , last] = container.querySelectorAll('.weighted-series');
+  const [first, , , close, last] = container.querySelectorAll('.weighted-series');
+  expect(Math.abs(Number(close.getAttribute('cy')) - Number(first.getAttribute('cy')))).toBeLessThan(0.5);
   fireEvent.mouseEnter(first);
   expect(screen.getByRole('status').textContent).toBe('tp=0Error10%+2 more series with the same error');
+  fireEvent.mouseEnter(close);
+  expect(screen.getByRole('status').textContent).toBe('tp=3Error10.1%');
   fireEvent.mouseEnter(last);
-  expect(screen.getByRole('status').textContent).toBe('tp=3Error30%');
+  expect(screen.getByRole('status').textContent).toBe('tp=4Error30%');
 });
 
 test('a series dot whose promoted chart draws nothing opens its benchmark', async () => {

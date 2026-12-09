@@ -376,13 +376,13 @@ Sampled charts say so ("3,000 of 212,000 comparisons shown").
   "series": [["mi300x", "MI300X kernel time", "ns"], ["mgpusim", "MGPUSim kernel time", "ns"]],
   "pairs": [[null, 0, 1]],
   "benchmarks": ["polybench_fdtd2d"],
-  "plots": {"17": [0, 0, {"tmax": 10}, "fdtd_step_kernel1"]},
+  "plots": {"17": [0, 0, {"tmax": 10}, "fdtd_step_kernel1"], "21": [0, 0, {"tmax": 20}, "fdtd_step_kernel1"]},
   "samples": {"plot": [17], "x": [64], "launch": [3], "pair": [0], "actual": [57889], "prediction": [79339]},
   "scurve": {"sample": [0], "rank": [118000]},
   "cdf": {"log": true, "sample": [0], "rank": [160500]},
   "scatter": {"ns": {"log": true, "count": 212000, "sample": [0], "stats": [["Kendall’s τ-b", "0.912"], ...]}},
   "benchmark_stats": [[0, 212000, [["Average error", "18.2%"], ["Max error", "412%"]]]],
-  "weighted": [[0, 14.7, [[0, 14.7, [17, 21], [9.81, 19.6], [0, 0]]]]]
+  "weighted": [[0, 14.71, [[0, 14.71, 2, [17, 21], [9.81, 19.6], [0, 0]]]]]
 }
 ```
 

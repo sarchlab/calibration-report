@@ -1069,6 +1069,7 @@ export function HostedReport({runKey}) {
                 loadPairs={loadPairs}
                 scope={group}
                 groups={report.groups}
+                named={group === null && overviewKeys.size > 1}
                 benchmarks={manifest.benchmarks}
                 locateSeries={locateSeries}
                 theme={theme}
