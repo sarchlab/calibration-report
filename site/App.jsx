@@ -272,6 +272,7 @@ export function Report({snapshot, revision = 0, waiting = false}) {
               pairs={groupPairs}
               scope={group}
               groups={report.groups}
+              benchmarks={benchmarks}
               theme={theme}
               preferences={preferences}
               setPreference={setPreference}

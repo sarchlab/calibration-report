@@ -37,6 +37,8 @@ import {
   SUM_REASONS,
   SUMMARY_FORMAT,
   unitErrorTotals,
+  weightedCharts,
+  weightedFromPairs,
 } from '../site/model.js';
 
 const dsn = process.env.CR_TEST_DSN;
@@ -1461,6 +1463,10 @@ describe.skipIf(!dsn)('hosted backend', () => {
       const sampled = Object.values(body.plots);
       expect(sampled.length).toBe(new Set(body.samples.plot).size);
       expect(sampled.every(([, , params]) => params.tag.length > 1900)).toBe(true);
+      // The weighted series keep their errors but not their 1.9 kB parameters.
+      const [[, , [[, , refs, errors]]]] = body.weighted;
+      expect(refs).toBeNull();
+      expect(errors).toHaveLength(3000);
     });
 
     it('returns every visible wide point once across continuations', async () => {
@@ -1555,6 +1561,68 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect(body.scope).toBe('overview');
       expect(body.groups.map(([, key]) => key)).toEqual(['first', 'second']);
       expect([...store.entries.keys()]).toEqual([`v1/summary${SUMMARY_FORMAT}/${manifest.id}/overview`]);
+    });
+
+    it('computes the weighted errors equal to the file viewer, kernels pooled per parameter set', async () => {
+      // The third launch of n=48 has no simulator result.
+      const failed = (n, k) => (n === 48 && k === 3 ? {state: 'failed', reason: 'crashed'} : null);
+      const data = [
+        ...nwPoints({penalties: [1, 10], unavailable: failed}),
+        ...gaussianPoints(),
+        ...sradPoints({iterations: [1, 2]}),
+        ...nwPoints({group: 'cpu', penalties: [1]}),
+      ];
+      const base = launchReport(data);
+      const report = {
+        ...base,
+        report: {...base.report, groups: {gpu: {name: 'GPU', headline: true}, cpu: {name: 'CPU'}}},
+        progress: {total: data.length, completed: 0, running: 0},
+      };
+      const manifest = await seed('weighted', report);
+      const {pairs} = indexReport(report.data, report.benchmarks);
+      const round = (n) => Number(n.toPrecision(4));
+      const rounded = (groups) =>
+        groups.map((g) => ({
+          ...g,
+          error: round(g.error),
+          benchmarks: g.benchmarks.map((b) => ({
+            ...b,
+            error: round(b.error),
+            series: b.series.map((one) => ({...one, error: round(one.error)})),
+          })),
+        }));
+      const {gpu, cpu} = manifest.group_ids;
+      for (const [scope, keys] of [
+        ['group:' + gpu, ['gpu']],
+        [`groups:${Math.min(gpu, cpu)},${Math.max(gpu, cpu)}`, ['gpu', 'cpu']],
+      ]) {
+        const {body} = await api(`/weighted/summary?rid=${manifest.id}&scope=${scope}`);
+        const file = weightedFromPairs(pairs.filter((pair) => keys.includes(pair.group)), keys);
+        expect(weightedCharts(body)).toEqual(rounded(file));
+      }
+      const [gpuWeighted] = weightedFromPairs(pairs, ['gpu']);
+      const nw = gpuWeighted.benchmarks.find((b) => b.benchmark === 'rodinia_nw');
+      // One series per penalty, both kernels' launches in it.
+      expect(nw.series.map((one) => one.params)).toEqual(expect.arrayContaining([{penalty: 1}, {penalty: 10}]));
+      expect(nw.series).toHaveLength(2);
+    });
+
+    it('lets a run with more groups than toggles cover all of them', async () => {
+      const groups = Object.fromEntries(
+        Array.from({length: 8}, (_, i) => ['g' + i, {name: 'G' + i, ...(i < 2 && {headline: true})}]),
+      );
+      const data = Object.keys(groups).map((group, i) => ({
+        group, benchmark: 'b', x: 1, non_scaling_params: {}, values: {hw: 100, sim: 100 + i},
+      }));
+      const manifest = await seed('many-groups', runReport(groups, {b: {scaling_param: 'x', params: {x: {unit: ''}}, values: timing}}, data));
+      const ids = Object.values(manifest.group_ids).sort((a, b) => a - b);
+      const all = await api(`/many-groups/summary?rid=${manifest.id}&scope=groups:${ids.join(',')}`);
+      expect(all.status).toBe(200);
+      expect(all.body.count).toBe(8);
+      expect(all.body.weighted).toHaveLength(8);
+      expect((await api(`/many-groups/summary?rid=${manifest.id}&scope=groups:${ids.slice(0, 3).join(',')}`)).status).toBe(400);
+      // The default (headline) set is unchanged for project pages.
+      expect((await api(`/many-groups/summary?rid=${manifest.id}&scope=overview`)).body.count).toBe(2);
     });
 
     it('sums launches per kernel and plot, with every launch in statistics, details, and the CSV', async () => {

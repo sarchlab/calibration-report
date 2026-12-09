@@ -780,10 +780,13 @@ function resolveScope(requested, groups) {
   if (!ids.length || !ids.every((id) => groups.some((group) => group.id === id)))
     throw new HttpError(404, 'Unknown scope');
   const scope = canonicalScope(ids, groups);
+  // Besides group scopes, a larger run has its default set and all groups
+  // (the run page's Overview).
   if (
     scope.startsWith('groups:') &&
     groups.length > MAX_SELECTABLE_GROUPS &&
-    scope !== canonicalScope(defaults, groups)
+    scope !== canonicalScope(defaults, groups) &&
+    new Set(ids).size !== groups.length
   )
     throw new HttpError(400, `Runs with more than ${MAX_SELECTABLE_GROUPS} groups have no other subset scopes`);
   return {scope, ids: new Set(ids)};
@@ -815,16 +818,18 @@ async function readScope(client, run, requested, scope) {
     benchmarks[benchmark].values[key] = role ? {name, unit, role} : {name, unit};
   }
   const groupKey = new Map(groups.map(([id, key]) => [String(id), key]));
-  // The kernel of each launch plot of the scope.
-  const kernels = new Map(
+  // The kernel of each plot of the scope, and its parameter set: the
+  // lowest id among the plots of its group and benchmark with the same
+  // parameters, whatever their kernel (a series of weightedAccuracy).
+  const plots = new Map(
     (
       await rows(
         client,
-        `SELECT id, kernel FROM cr.plots
-         WHERE group_id = ANY ($1::bigint[]) AND kernel IS NOT NULL`,
+        `SELECT id, kernel, min(id) OVER (PARTITION BY group_id, benchmark_id, params) AS series
+         FROM cr.plots WHERE group_id = ANY ($1::bigint[])`,
         [groups.map(([id]) => id)],
       )
-    ).map(({id, kernel}) => [String(id), kernel]),
+    ).map(({id, kernel, series}) => [String(id), {kernel, series: Number(series)}]),
   );
   // One row per point: the values of its role-tagged series.
   const points = await rows(
@@ -846,9 +851,10 @@ async function readScope(client, run, requested, scope) {
         group: groupKey.get(String(point.group_id)),
         benchmark: benchmarkKey.get(String(point.benchmark_id)),
         plot: Number(point.plot_id),
+        series: plots.get(String(point.plot_id)).series,
         x: point.x,
         ...(point.launch !== null && {
-          launch: {kernel: kernels.get(String(point.plot_id)), index: point.launch},
+          launch: {kernel: plots.get(String(point.plot_id)).kernel, index: point.launch},
         }),
         values: Object.fromEntries(point.keys.map((k, i) => [k, point.vals[i]])),
       })),
@@ -875,7 +881,8 @@ async function fillPlotParams(client, plots, known = new Map()) {
 // The summary of one resolved scope, read and sized in one snapshot. The
 // sample is halved until the complete body (envelope and sampled plot
 // parameters included) fits the budget; the exact part never changes, and at
-// limit 0 only the exact part remains. Returns null when `requested` no
+// limit 0 only the exact part remains. The weighted series' parameters are
+// left out when they would take more than half the budget. Returns null when `requested` no
 // longer resolves to `resolved`.
 async function computeSummary(pool, key, rid, requested, resolved, envelope) {
   return read(
@@ -887,14 +894,20 @@ async function computeSummary(pool, key, rid, requested, resolved, envelope) {
       const pointProgress = await runPointProgress(client, run, scoped.all);
       const sample = buildSummary(scoped.input);
       const plotParams = new Map();
-      for (let limits = {...summaryLimits}; ; limits = halve(limits)) {
-        const summary = sample(limits);
+      const size = async (limits, detail) => {
+        const summary = sample(limits, detail);
         await fillPlotParams(client, summary.plots, plotParams);
         const body = envelope(run, {...summary, point_progress: pointProgress});
-        const exactOnly = !Object.values(limits).some(Boolean);
-        if (encoder.encode(JSON.stringify(body)).length <= SUMMARY_MAX_BYTES)
-          return body;
-        if (exactOnly) {
+        return [body, encoder.encode(JSON.stringify(body)).length];
+      };
+      // The weighted series name their parameters unless those take more
+      // than half the budget, which the samples need.
+      const exactOnly = Object.fromEntries(Object.keys(summaryLimits).map((k) => [k, 0]));
+      const detail = (await size(exactOnly, true))[1] <= SUMMARY_MAX_BYTES / 2;
+      for (let limits = {...summaryLimits}; ; limits = halve(limits)) {
+        const [body, bytes] = await size(limits, detail);
+        if (bytes <= SUMMARY_MAX_BYTES) return body;
+        if (!Object.values(limits).some(Boolean)) {
           console.error('Summary over budget', key, resolved.scope);
           throw new HttpError(500, 'Summary over budget');
         }

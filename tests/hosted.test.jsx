@@ -12,6 +12,7 @@ import {
   isVisibleRow,
   launchSum,
   summaryLimits,
+  SUMMARY_FORMAT,
   unitErrorTotals,
 } from '../site/model.js';
 import {pairPages, projectStats} from '../netlify/lib/api.js';
@@ -686,13 +687,16 @@ test('a hosted run shows the server summary and server-paged series', async () =
   expect(screen.getByText('Device A · Simulated vs. Measured')).toBeTruthy();
   fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
   expect(await screen.findByText('Device A accuracy summary')).toBeTruthy();
+  // The weighted chart, decoded from the server summary.
+  const weighted = screen.getByText('Benchmark error (weighted)', {selector: 'figcaption'}).closest('figure');
+  expect(within(weighted).getAllByRole('link', {name: /^gemm: .+% over \d+ series$/})).toHaveLength(1);
   const card = await screen.findByRole('article');
   expect(within(card).getByText('Benchmark-wide error')).toBeTruthy();
   expect(card.querySelectorAll('.series')).toHaveLength(2);
   // Parameters follow declaration order, not the API's key order.
   for (const heading of card.querySelectorAll('.series h3'))
     expect(heading.textContent).toMatch(/^launch=\d · {3}proto {2}=a · constructor=b · 10=c · 2=d$/);
-  expect(calls).toContain('api/v1/runs/demo/summary?rid=7&scope=group%3A3&format=4');
+  expect(calls).toContain(`api/v1/runs/demo/summary?rid=7&scope=group%3A3&format=${SUMMARY_FORMAT}`);
   expect(calls.some((c) => c.includes('/plots?rid=7&group=a&benchmark=gemm&offset=0&limit=6&format=4'))).toBe(true);
 });
 
@@ -1568,23 +1572,27 @@ describe('Overview group toggles', () => {
     calls.filter((path) => path.includes('/' + kind + '?')).map((path) => new URLSearchParams(path.split('?')[1]).get('scope'));
   const live = (extra) => ({revision: 1, computedAt: new Date().toISOString(), ...extra});
 
-  test('start at the headline groups, choose the summary scope and survive tab switches', async () => {
+  test('start at every group, choose the summary scope and survive tab switches', async () => {
     const calls = stubApi(live({headline: ['b']}));
     mount(<HostedReport runKey="demo" />);
+    // Every group, not only the headline group the project page uses.
+    expect(await screen.findByText('12 paired measurements')).toBeTruthy();
+    expect(pressed()).toEqual(['true', 'true']);
+    fireEvent.click(button('Device A'));
     expect(await screen.findByText('6 paired measurements')).toBeTruthy();
     expect(pressed()).toEqual(['false', 'true']);
     expect(button('Device B').getAttribute('aria-disabled')).toBe('true');
     // The last active group stays on.
     fireEvent.click(button('Device B'));
     expect(pressed()).toEqual(['false', 'true']);
-    expect(scopes(calls)).toEqual(['group:4']);
+    expect(scopes(calls)).toEqual(['groups:3,4', 'group:4']);
 
     fireEvent.click(button('Device A'));
     expect(pressed()).toEqual(['true', 'true']);
     expect(await screen.findByText('12 paired measurements')).toBeTruthy();
     fireEvent.click(button('Device B'));
     expect(await screen.findByText('6 paired measurements')).toBeTruthy();
-    expect(scopes(calls)).toEqual(['group:4', 'groups:3,4', 'group:3']);
+    expect(scopes(calls)).toEqual(['groups:3,4', 'group:4', 'groups:3,4', 'group:3']);
 
     fireEvent.click(screen.getByRole('tab', {name: 'Device B'}));
     expect(await screen.findByText('Device B accuracy summary')).toBeTruthy();
@@ -1619,6 +1627,8 @@ describe('Overview group toggles', () => {
     const state = live({headline: ['b'], failures: [], emptyScope: 'group:3'});
     stubApi(state);
     mount(<HostedReport runKey="demo" />);
+    await screen.findByText('12 paired measurements');
+    fireEvent.click(button('Device A'));
     expect(await screen.findByText('6 paired measurements')).toBeTruthy();
     state.holds = [{match: 'api/v1/runs/demo/summary', promise: gate.promise}];
     fireEvent.click(button('Device A'));
@@ -1636,24 +1646,23 @@ describe('Overview group toggles', () => {
     expect(pressed()).toEqual(['true', 'false']);
   });
 
-  test('a group declared live re-requests the default summary', async () => {
+  test('a group declared headline later leaves the selection alone', async () => {
     vi.useFakeTimers({shouldAdvanceTime: true});
     const state = live({headline: ['b']});
     const calls = stubApi(state);
     mount(<HostedReport runKey="demo" />);
-    await screen.findByText('6 paired measurements');
-    Object.assign(state, {revision: 2, headline: ['a', 'b']});
+    await screen.findByText('12 paired measurements');
+    Object.assign(state, {revision: 2, headline: ['a']});
     await advance(11);
-    // Within the summary interval: the default set is now another scope.
-    expect(await screen.findByText('12 paired measurements')).toBeTruthy();
+    expect(screen.getByText('12 paired measurements')).toBeTruthy();
     expect(pressed()).toEqual(['true', 'true']);
-    expect(scopes(calls)).toEqual(['group:4', 'groups:3,4']);
+    expect(new Set(scopes(calls))).toEqual(new Set(['groups:3,4']));
   });
 
   test('a zoomed chart loads the pairs of the selection', async () => {
     const calls = stubApi(live({headline: ['b'], limits: {scurve: 2, cdf: 2, scatter: 2}}));
     render(<MantineProvider env="test"><HostedReport runKey="demo" /></MantineProvider>);
-    await screen.findByText('6 paired measurements');
+    await screen.findByText('12 paired measurements');
     const zoom = async () => {
       fireEvent.click(await screen.findByRole('button', {name: /^Expand S-curve/}));
       const canvas = within(screen.getByRole('dialog')).getByRole('img');
@@ -1664,11 +1673,11 @@ describe('Overview group toggles', () => {
       fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', {name: 'Close expanded chart'}));
       return textContent;
     };
-    expect(await zoom()).toContain('6 / 6');
-    fireEvent.click(button('Device A'));
-    await screen.findByText('12 paired measurements');
     expect(await zoom()).toContain('12 / 12');
-    expect(scopes(calls, 'pairs')).toEqual(['group:4', 'groups:3,4']);
+    fireEvent.click(button('Device A'));
+    await screen.findByText('6 paired measurements');
+    expect(await zoom()).toContain('6 / 6');
+    expect(scopes(calls, 'pairs')).toEqual(['groups:3,4', 'group:4']);
   });
 
   test('the project page shows the overview statistics and which groups they cover', async () => {

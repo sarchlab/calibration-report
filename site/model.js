@@ -699,10 +699,10 @@ export const API_VERSION = 'v1';
 export const STALE_MS = 30 * 60_000;
 // Version of the summary response within API_VERSION, bumped when only the
 // summary changes (2: point_progress; 3: the CDF's log choice ignores exact
-// matches; 4: samples name a launch, plots their kernel); part of the
-// summary URL (`format=`) and of its cache key, so cached old-format
-// summaries are never served.
-export const SUMMARY_FORMAT = 4;
+// matches; 4: samples name a launch, plots their kernel; 5: `weighted`);
+// part of the summary URL (`format=`) and of its cache key, so cached
+// old-format summaries are never served.
+export const SUMMARY_FORMAT = 5;
 // Version of the plots response within API_VERSION (2: pages charts, plots
 // carry `chart`; 3: launch-ordinal charts; 4: plots carry `kernel` and
 // error totals, rows are launch sums unless `raw=1`, charts may be
@@ -725,7 +725,8 @@ export function defaultGroups(groups) {
 
 // Most groups a run may have for its Overview to cover a chosen subset. Every
 // subset is a separate cached summary and pairs record, so this bounds them
-// to 2^6 - 1 per run; larger runs have only the default set and group scopes.
+// to 2^6 - 1 per run; larger runs have only the default set, all groups and
+// group scopes.
 export const MAX_SELECTABLE_GROUPS = 6;
 
 // The one canonical name of the summary scope covering the groups `ids` of a
@@ -771,6 +772,58 @@ export function errorPercentiles(pairs) {
       ])
     : [];
 }
+
+// The mean of `values`, summed in ascending order so that it does not depend
+// on their order: the file viewer and the server meet comparisons in
+// different orders and must agree exactly.
+function orderedMean(values) {
+  const sorted = Float64Array.from(values).sort();
+  let sum = 0;
+  for (const value of sorted) sum += value;
+  return sum / sorted.length;
+}
+
+// The weighted error of each group (README, "Weighted accuracy"): the mean
+// of its benchmarks' errors, each benchmark's the mean of its series',
+// each series' the mean of its x errors, and each x error the mean absolute
+// error of the series' comparisons at that x, one per launch (a point
+// without `launch` is one). A series is one comparison (reference and
+// simulated series) of one parameter set, all kernels' launches pooled;
+// `seriesOf(pair)` names the parameter set within its group and benchmark.
+// Only valid comparisons (comparisonPairs) count, so an x, series or
+// benchmark without one is left out. Returns, for each group of
+// `groupOrder` that has comparisons, {group, error, benchmarks}: each
+// benchmark {benchmark, error, series}, by error and then name, and each
+// series {error, pair}, by error, `pair` being its first comparison.
+export function weightedAccuracy(pairs, seriesOf, groupOrder) {
+  const groups = new Map();
+  const child = (map, key, make) => {
+    if (!map.has(key)) map.set(key, make());
+    return map.get(key);
+  };
+  for (const pair of pairs) {
+    const {benchmark, x} = pair.point;
+    const benchmarks = child(groups, pair.group, () => new Map());
+    const series = child(benchmarks, benchmark, () => new Map());
+    const one = child(series, JSON.stringify([seriesOf(pair), pair.id]), () => ({pair, xs: new Map()}));
+    child(one.xs, x, () => []).push(Math.abs(pair.signedError));
+  }
+  return groupOrder
+    .filter((group) => groups.has(group))
+    .map((group) => {
+      const benchmarks = Array.from(groups.get(group), ([benchmark, series]) => {
+        const list = Array.from(series.values(), ({pair, xs}) => ({
+          error: orderedMean(Array.from(xs.values(), orderedMean)),
+          pair,
+        })).sort((a, b) => a.error - b.error);
+        return {benchmark, error: orderedMean(list.map((s) => s.error)), series: list};
+      }).sort((a, b) => a.error - b.error || (a.benchmark < b.benchmark ? -1 : 1));
+      return {group, error: orderedMean(benchmarks.map((b) => b.error)), benchmarks};
+    });
+}
+
+// Errors in a summary's `weighted` field, to four significant digits.
+const compactError = (error) => Number(error.toPrecision(4));
 
 export const summaryLimits = {scurve: 1500, cdf: 1500, scatter: 3000};
 
@@ -886,21 +939,25 @@ function scopePairs({rows, benchmarks, groups, overview}) {
     return pairList.of(pair.id, i);
   };
   pairs.forEach(pairOf);
-  // Columns of `chosen` comparisons, with each one's plot in `plots`: its
-  // group and benchmark indices, parameters and launch kernel (null for
-  // points without `launch`). `launch` is each comparison's launch index.
+  // Adds the plot of `point` to `plots`: its group and benchmark indices,
+  // parameters and launch kernel (null for points without `launch`).
+  const addPlot = (plots, point) => {
+    if (!(point.plot in plots))
+      plots[point.plot] = [
+        groupIndex.get(point.group),
+        benchmarkList.of(point.benchmark),
+        point.non_scaling_params ?? null,
+        point.launch?.kernel ?? null,
+      ];
+  };
+  // Columns of `chosen` comparisons, with each one's plot in `plots`.
+  // `launch` is each comparison's launch index.
   const columns = (chosen) => {
     const plots = {};
     const samples = {plot: [], x: [], launch: [], pair: [], actual: [], prediction: []};
     for (const pair of chosen) {
       const {point} = pair;
-      if (!(point.plot in plots))
-        plots[point.plot] = [
-          groupIndex.get(point.group),
-          benchmarkList.of(point.benchmark),
-          point.non_scaling_params ?? null,
-          point.launch?.kernel ?? null,
-        ];
+      addPlot(plots, point);
       samples.plot.push(point.plot);
       samples.x.push(point.x);
       samples.launch.push(point.launch?.index ?? null);
@@ -910,7 +967,7 @@ function scopePairs({rows, benchmarks, groups, overview}) {
     }
     return {plots, samples};
   };
-  return {pairs, relabeled, seriesList, benchmarkList, pairList, columns};
+  return {pairs, relabeled, seriesList, benchmarkList, pairList, pairOf, addPlot, columns, groupIndex};
 }
 
 // Every comparison of one scope (same input as buildSummary) in the
@@ -936,15 +993,50 @@ export function buildPairs(input) {
 // The summary of one scope in the hosted format: exact statistics over every
 // comparison, charts from a deterministic sample. `rows` are data.json points
 // of the scope, each with a `plot` id; `groups` is [[id, key, name]] of the
-// scope's groups. Returns `sample(limits)`, which assembles the summary with at
-// most `limits` sampled comparisons per chart; the exact part is computed once
-// and is the same for every limit. `plots[id][2]` holds the row's
+// scope's groups. Returns `sample(limits, detail = true)`, which assembles the
+// summary with at most `limits` sampled comparisons per chart; the exact part
+// is computed once and is the same for every limit (`detail` false leaves out
+// the plots of the weighted series). `plots[id][2]` holds the row's
 // non_scaling_params, or null when the rows carry none (the API fills them in),
 // and `plots[id][3]` its launch kernel, or null for points without `launch`.
 export function buildSummary(input) {
   const {groups, overview} = input;
-  const {pairs, relabeled, seriesList, benchmarkList, pairList, columns} =
+  const {pairs, relabeled, seriesList, benchmarkList, pairList, pairOf, addPlot, columns, groupIndex} =
     scopePairs(input);
+  // The weighted error of each group (weightedAccuracy): [group index,
+  // error, benchmarks], each benchmark [benchmark index, error, plots,
+  // errors, pairs] with one entry per series in the last three: the plot
+  // of its first comparison (naming its parameters through `plots`), its
+  // error and its `pairs` index. A row's `series` (the server's id of its
+  // parameter set) groups its plots, else its plot alone.
+  const weightedPlots = {};
+  const weighted = weightedAccuracy(
+    pairs,
+    (pair) => pair.point.series ?? pair.point.plot,
+    groups.map(([, key]) => key),
+  ).map(({group, error, benchmarks}) => [
+    groupIndex.get(group),
+    compactError(error),
+    benchmarks.map(({benchmark, error: benchmarkError, series}) => {
+      for (const {pair} of series) addPlot(weightedPlots, pair.point);
+      return [
+        benchmarkList.of(benchmark),
+        compactError(benchmarkError),
+        series.map(({pair}) => pair.point.plot),
+        series.map((one) => compactError(one.error)),
+        series.map(({pair}) => pairOf(pair)),
+      ];
+    }),
+  ]);
+  // Without parameters (`detail` false), the series name no plot: for a
+  // scope whose series alone would not fit the summary's budget.
+  const weightedBare = weighted.map(([group, error, benchmarks]) => [
+    group,
+    error,
+    benchmarks.map(([benchmark, benchmarkError, , errors, seriesPairs]) => [
+      benchmark, benchmarkError, null, errors, seriesPairs,
+    ]),
+  ]);
   const units = Map.groupBy(pairs, (pair) => pair.unit);
   const scatterStats = Array.from(units, ([unit, unitPairs]) => [
     unit,
@@ -973,9 +1065,10 @@ export function buildSummary(input) {
     percentiles: errorPercentiles(pairs),
     cdfLog: preferErrorLog(pairs.map((pair) => Math.abs(pair.signedError))),
   };
-  const assemble = (current) => {
+  const assemble = (current, detail = true) => {
     const sampled = sampleSummary(pairs, units, current);
     const {plots, samples} = columns(sampled.samples);
+    if (detail) for (const [id, plot] of Object.entries(weightedPlots)) plots[id] ??= plot;
     return {
       count: exact.count,
       relabeled,
@@ -996,6 +1089,7 @@ export function buildSummary(input) {
         ]),
       ),
       benchmark_stats: benchmarkStats,
+      weighted: detail ? weighted : weightedBare,
     };
   };
   return assemble;
@@ -1085,4 +1179,51 @@ export function summaryCharts(summary) {
       pairs: chart.sample.map((sample) => pairs[sample]),
     })),
   };
+}
+
+// The weighted errors of a summary, or of comparisons in the file viewer
+// (weightedFromPairs), for the weighted chart: for each group {group (its
+// key), error, benchmarks}, each benchmark {benchmark, error, series}, and
+// each series {error, params, kernel, unit}, `params` and `kernel` naming
+// its first comparison's plot (params null when the summary left them out).
+export function weightedCharts(summary) {
+  const {groups, benchmarks, plots, series, pairs} = summary;
+  return (summary.weighted ?? []).map(([group, error, list]) => ({
+    group: groups[group][1],
+    error,
+    benchmarks: list.map(([benchmark, benchmarkError, refs, errors, seriesPairs]) => ({
+      benchmark: benchmarks[benchmark],
+      error: benchmarkError,
+      series: errors.map((one, i) => {
+        const plot = refs ? plots[refs[i]] : null;
+        return {
+          error: one,
+          params: plot?.[2] ?? null,
+          kernel: plot?.[3] ?? null,
+          unit: series[pairs[seriesPairs[i]][2]][2],
+        };
+      }),
+    })),
+  }));
+}
+
+export function weightedFromPairs(pairs, groupOrder) {
+  return weightedAccuracy(
+    pairs,
+    (pair) => plotKey(pair.point.non_scaling_params ?? {}),
+    groupOrder,
+  ).map(({group, error, benchmarks}) => ({
+    group,
+    error,
+    benchmarks: benchmarks.map(({benchmark, error: benchmarkError, series}) => ({
+      benchmark,
+      error: benchmarkError,
+      series: series.map(({error: one, pair}) => ({
+        error: one,
+        params: pair.point.non_scaling_params ?? {},
+        kernel: pair.point.launch?.kernel ?? null,
+        unit: pair.unit,
+      })),
+    })),
+  }));
 }

@@ -21,6 +21,8 @@ import {
   relabelPairs,
   rowMarks,
   summaryCharts,
+  weightedCharts,
+  weightedFromPairs,
   summaryLimits,
   summedRows,
   totalStats,
@@ -31,6 +33,7 @@ import {
 import {PointDescription, usePoints} from './PointDetails.jsx';
 import {PageControls, pageWindow} from './Pagination.jsx';
 import {benchmarkAnchor, chartAnchor, SectionLink, summaryAnchor} from './ReportLinks.jsx';
+import {WeightedChart} from './WeightedChart.jsx';
 
 const seriesPageSizes = [6, 12, 24, 48];
 
@@ -1227,6 +1230,7 @@ export function Summary({
   loadPairs,
   scope,
   groups,
+  benchmarks,
   theme,
   preferences,
   setPreference,
@@ -1255,6 +1259,7 @@ export function Summary({
         ranked: {kind: 'ranked', pairs: charts.scurve, colors, total: charts.count, bands},
         cdf: {kind: 'cdf', pairs: charts.cdf.pairs, total: charts.count, log: charts.cdf.log, bands},
         scatter: charts.scatter.map((unit) => ({unit: unit.unit, pairs: unit.pairs, exact: unit})),
+        weighted: weightedCharts(summary),
       };
     }
     const pairs = relabelPairs(
@@ -1280,6 +1285,7 @@ export function Summary({
         Map.groupBy(pairs, (pair) => pair.unit),
         ([unit, values]) => ({unit, pairs: values}),
       ),
+      weighted: weightedFromPairs(sourcePairs, Object.keys(groups)),
     };
   }, [sourcePairs, summary, scope, groups, theme]);
   const {count, colors, stats, percentiles, ranked, cdf} = model;
@@ -1454,6 +1460,16 @@ export function Summary({
             />
           ))}
         </Paper>
+        {model.weighted.map((data) => (
+          <WeightedChart
+            key={data.group}
+            data={data}
+            name={groups[data.group]?.name ?? data.group}
+            scope={scope}
+            benchmarks={benchmarks}
+            theme={theme}
+          />
+        ))}
       </div>
     </section>
   );

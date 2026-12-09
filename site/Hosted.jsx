@@ -1060,6 +1060,7 @@ export function HostedReport({runKey}) {
                 loadPairs={loadPairs}
                 scope={group}
                 groups={report.groups}
+                benchmarks={manifest.benchmarks}
                 theme={theme}
                 preferences={preferences}
                 setPreference={setPreference}
