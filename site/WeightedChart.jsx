@@ -4,7 +4,7 @@
 // series, and a line at the group's weighted error.
 import {Paper} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
-import {useMemo, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {niceStep, tickLabel} from './ProjectRuns.jsx';
 import {benchmarkAnchor, chartAnchor, SectionLink, summaryAnchor} from './ReportLinks.jsx';
 import {displayName, plotKey, preferErrorLog, promotedParam} from './model.js';
@@ -34,21 +34,55 @@ export function seriesLabel(params, meta) {
     .join(' · ');
 }
 
-// The anchor a series' dot links to: the first chart of its parameter set
-// as the benchmark shows it by default (promoted when it declares
-// `promote`), else the benchmark.
-function seriesAnchor(group, benchmark, series, meta) {
-  if (series.params === null || !meta) return benchmarkAnchor(group, benchmark);
+// The file viewer's key of the chart a series' dot opens: the first chart
+// of its parameter set as the benchmark shows it by default (promoted when
+// it declares `promote`), or null for the benchmark itself.
+function seriesChartKey(series, meta) {
+  if (series.params === null || !meta) return null;
   const promote = promotedParam(undefined, meta);
-  if (!promote || !Object.hasOwn(series.params, promote))
-    return chartAnchor(group, benchmark, plotKey(series.params, series.kernel), series.unit);
+  if (!promote || !Object.hasOwn(series.params, promote)) return plotKey(series.params, series.kernel);
   const {[promote]: _promoted, ...rest} = series.params;
-  return chartAnchor(
-    group,
-    benchmark,
-    JSON.stringify([Object.entries(rest).sort(), series.kernel, promote]),
-    series.unit,
-  );
+  return JSON.stringify([Object.entries(rest).sort(), series.kernel, promote]);
+}
+
+// How long a series' chart may take to show (a hosted page loads first)
+// before its dot stops waiting to fall back.
+const FOLLOW_MS = 15_000;
+
+// Opens the chart `chartKey` of a benchmark at `unit`, or the benchmark's
+// card when that chart, once shown, draws no plot of the unit (a promoted
+// chart whose series have one x each has no slope to draw). The fallback
+// is dropped when the reader navigates elsewhere first.
+function openChart(group, benchmark, chartKey, unit) {
+  const fallback = benchmarkAnchor(group, benchmark);
+  if (chartKey === null) {
+    window.location.hash = fallback;
+    return;
+  }
+  const target = chartAnchor(group, benchmark, chartKey, unit);
+  window.location.hash = target;
+  const stop = () => {
+    observer.disconnect();
+    clearTimeout(timer);
+    window.removeEventListener('hashchange', moved);
+  };
+  const moved = () => {
+    if (window.location.hash !== '#' + target) stop();
+  };
+  const check = () => {
+    if (document.getElementById(target)) return stop();
+    const card = document.getElementById(fallback);
+    const chart = card && [...card.querySelectorAll('[data-chart]')].find((node) => node.dataset.chart === chartKey);
+    if (chart) {
+      stop();
+      window.location.hash = fallback;
+    }
+  };
+  const observer = new MutationObserver(check);
+  observer.observe(document.body, {childList: true, subtree: true});
+  const timer = setTimeout(stop, FOLLOW_MS);
+  window.addEventListener('hashchange', moved);
+  check();
 }
 
 // The error axis of `data`: linear from 0, or logarithmic by decades when
@@ -130,9 +164,9 @@ function layout(data, width) {
 
 // The weighted chart of one group: `data` ({group, error, benchmarks}, see
 // weightedCharts) named `name`; `benchmarks` holds the declarations. The
-// hosted viewer passes `locateSeries(group, benchmark, series)`, which
-// resolves to the anchor of the chart of the series' plot (whose key only
-// the server knows); without it a series links by its file-viewer chart key.
+// hosted viewer passes `locateSeries(group, benchmark, series, signal)`,
+// which resolves to the key of the chart of the series' plot (only the
+// server knows it); without it a series links by its file-viewer chart key.
 export function WeightedChart({data, name, scope, benchmarks, theme, locateSeries = null}) {
   const {ref, width} = useElementSize();
   // The hovered mark, {data, i, j}: column i, and its series j or null for
@@ -149,19 +183,31 @@ export function WeightedChart({data, name, scope, benchmarks, theme, locateSerie
   const hover = shown && (live.j === null || live.j < shown.series.length) ? live : null;
   const hoverMark = hover && (hover.j === null ? marks[hover.i] : marks[hover.i].series[hover.j]);
   const enter = (i, j) => () => setHover({data, i, j});
+  // The pending hosted lookup: a newer click aborts it, and navigating
+  // elsewhere meanwhile leaves its answer unused.
+  const pending = useRef(null);
+  useEffect(() => () => pending.current?.abort(), []);
   const open = async (column, series) => {
+    pending.current?.abort();
+    pending.current = null;
     if (!locateSeries) {
-      window.location.hash = seriesAnchor(group, column.benchmark, series, meta(column));
+      openChart(group, column.benchmark, seriesChartKey(series, meta(column)), series.unit);
       return;
     }
-    let anchor = benchmarkAnchor(group, column.benchmark);
-    if (series.plot !== null)
+    let chartKey = null;
+    if (series.plot !== null) {
+      const controller = new AbortController();
+      pending.current = controller;
+      const hash = window.location.hash;
       try {
-        anchor = await locateSeries(group, column.benchmark, series);
+        chartKey = await locateSeries(group, column.benchmark, series, controller.signal);
       } catch {
         // The benchmark, as for a series without its plot.
       }
-    window.location.hash = anchor;
+      if (pending.current !== controller || controller.signal.aborted || window.location.hash !== hash) return;
+      pending.current = null;
+    }
+    openChart(group, column.benchmark, chartKey, series.unit);
   };
   const leave = () => setHover(null);
   const meta = (column) => benchmarks?.[column.benchmark];

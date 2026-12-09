@@ -863,6 +863,14 @@ function spaced(n, limit) {
 }
 
 function sampleSummary(pairs, units, limits) {
+  // No sample at all (the size checks at limit 0): nothing to sort.
+  if (!Object.values(limits).some(Boolean))
+    return {
+      samples: [],
+      scurve: {sample: [], rank: []},
+      cdf: {sample: [], rank: []},
+      scatter: Object.fromEntries(Array.from(units.keys(), (unit) => [unit, []])),
+    };
   const samples = new Map();
   const add = (pair) => {
     if (!samples.has(pair)) samples.set(pair, samples.size);

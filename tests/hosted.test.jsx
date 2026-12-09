@@ -302,6 +302,12 @@ function stubApi(state) {
       if (!plot) return {ok: false, status: 404, json: async () => ({error: 'Unknown chart'})};
       const charts = [...new Set(plots.map((p) => p.chart))];
       body = {index: charts.indexOf(plot.chart), chart_key: plot.chart_key};
+      // Promoted, as the promoted page names its one chart.
+      const promote = query.get('promote');
+      if (promote) {
+        const {[promote]: _promoted, ...rest} = plot.non_scaling_params;
+        body = {index: 0, chart_key: JSON.stringify([rest, null, promote])};
+      }
     }
     else if (path.includes('/plots') && query.has('locate')) {
       if (state.locateMissing)
@@ -322,6 +328,9 @@ function stubApi(state) {
       // With `pageDropX`, the page lacks the points at that x.
       if (state.pageDropX !== undefined)
         body.plots = body.plots.map((p) => ({...p, rows: p.rows.filter((row) => row.x !== state.pageDropX)}));
+      // With `pageOnlyX`, the page has the points at that x only.
+      if (state.pageOnlyX !== undefined)
+        body.plots = body.plots.map((p) => ({...p, rows: p.rows.filter((row) => row.x === state.pageOnlyX)}));
       // With `plotRevisions`, a page comes in two chunks, each answered at
       // the next listed revision.
       if (state.plotRevisions) {
@@ -716,6 +725,48 @@ test('a hosted weighted series dot opens the chart the server locates for its pl
   expect(query.get('group')).toBe('a');
   const {chart_key: chartKey} = await (await fetch(located)).json();
   expect(window.location.hash).toBe('#' + chartAnchor('a', 'gemm', chartKey, 'ns'));
+  window.location.hash = '';
+});
+
+test('a hosted series dot whose promoted chart draws nothing opens its benchmark', async () => {
+  // One x per plot: the promoted chart has no slope to draw.
+  stubApi({revision: 1, computedAt: new Date().toISOString(), promote: 'launch', pageOnlyX: 1});
+  mount(<HostedReport runKey="demo" />);
+  await screen.findByText('Overview · Accuracy summary');
+  fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
+  await screen.findByText('Device A accuracy summary');
+  const weighted = screen.getByText('Benchmark error (weighted)', {selector: 'figcaption'}).closest('figure');
+  fireEvent.click(weighted.querySelector('.weighted-series'));
+  const card = '#' + benchmarkAnchor('a', 'gemm');
+  await waitFor(() => expect(window.location.hash).toBe(card));
+  expect(document.getElementById(card.slice(1))).toBeTruthy();
+  window.location.hash = '';
+});
+
+test('a hosted series dot answered after a newer click leaves the newer target', async () => {
+  const gate = deferred();
+  const state = {revision: 1, computedAt: new Date().toISOString(), holds: []};
+  const calls = stubApi(state);
+  mount(<HostedReport runKey="demo" />);
+  await screen.findByText('Overview · Accuracy summary');
+  fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
+  await screen.findByText('Device A accuracy summary');
+  const weighted = screen.getByText('Benchmark error (weighted)', {selector: 'figcaption'}).closest('figure');
+  const [first, second] = weighted.querySelectorAll('.weighted-series');
+  // The first lookup is held; the second answers at once.
+  state.holds.push({match: 'api/v1/runs/demo/plots', promise: gate.promise});
+  fireEvent.click(first);
+  fireEvent.click(second);
+  await waitFor(() => expect(window.location.hash).not.toBe(''));
+  const newer = window.location.hash;
+  const located = calls.filter((path) => path.includes('point='));
+  expect(located).toHaveLength(2);
+  expect(located[0]).not.toBe(located[1]);
+  gate.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(window.location.hash).toBe(newer);
+  const {chart_key: chartKey} = await (await fetch(located[1])).json();
+  expect(newer).toBe('#' + chartAnchor('a', 'gemm', chartKey, 'ns'));
   window.location.hash = '';
 });
 

@@ -1,5 +1,5 @@
 import {MantineProvider} from '@mantine/core';
-import {fireEvent, render, screen, within} from '@testing-library/react';
+import {fireEvent, render, screen, waitFor, within} from '@testing-library/react';
 import {afterEach, expect, test} from 'vitest';
 import {Report} from '../site/App.jsx';
 import {benchmarkAnchor, chartAnchor} from '../site/ReportLinks.jsx';
@@ -141,4 +141,55 @@ test('a series tooltip counts the other drawn series of its column with the same
   expect(screen.getByRole('status').textContent).toBe('tp=0Error10%+2 more series with the same error');
   fireEvent.mouseEnter(last);
   expect(screen.getByRole('status').textContent).toBe('tp=3Error30%');
+});
+
+test('a series dot whose promoted chart draws nothing opens its benchmark', async () => {
+  // One x per parameter set: the promoted chart has no slope to draw.
+  const oneX = {
+    report: {title: 'One x', groups: {a: {name: 'Device A'}}},
+    benchmarks: {promo: {scaling_param: 'x', params: {x: {unit: ''}, p: {unit: ''}}, values, promote: 'p'}},
+    data: [1, 2].map((p) => ({group: 'a', benchmark: 'promo', x: 1, non_scaling_params: {p}, values: {hw: 100, sim: 100 + 10 * p}})),
+  };
+  render(<MantineProvider><Report snapshot={oneX} /></MantineProvider>);
+  fireEvent.click(document.querySelector('.weighted-chart .weighted-series'));
+  const card = '#' + benchmarkAnchor('a', 'promo');
+  await waitFor(() => expect(window.location.hash).toBe(card));
+  expect(document.getElementById(card.slice(1))).toBeTruthy();
+});
+
+test('a series dot whose chart draws opens it', async () => {
+  mount();
+  fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
+  const chart = figure('Benchmark error (weighted)');
+  fireEvent.click(chart.querySelector('.weighted-series'));
+  await waitFor(() => expect(document.getElementById(window.location.hash.slice(1))).toBeTruthy());
+  expect(window.location.hash).not.toBe('#' + benchmarkAnchor('a', 'narrow'));
+});
+
+test('a series lookup answered after a newer click or a navigation sets no target', async () => {
+  // Lookups that ignore their abort signal, answered in reverse order.
+  const answers = [];
+  const locateSeries = (group, benchmark, series) =>
+    new Promise((resolve) => answers.push(() => resolve('key-' + series.params.p)));
+  const data = {group: 'a', error: 20, benchmarks: [column('x', [10, 30])]};
+  data.benchmarks[0].series.forEach((one, i) => (one.plot = 100 + i));
+  const {container} = render(
+    <MantineProvider>
+      <WeightedChart data={data} name="A" scope="a" benchmarks={{}} theme={theme} locateSeries={locateSeries} />
+    </MantineProvider>,
+  );
+  const [first, second] = container.querySelectorAll('.weighted-series');
+  fireEvent.click(first);
+  fireEvent.click(second);
+  answers[1]();
+  await waitFor(() => expect(window.location.hash).toBe('#' + chartAnchor('a', 'x', 'key-1', 'ns')));
+  answers[0]();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(window.location.hash).toBe('#' + chartAnchor('a', 'x', 'key-1', 'ns'));
+  // A lookup outlived by the reader's own navigation is dropped too.
+  fireEvent.click(first);
+  window.location.hash = 'elsewhere';
+  answers[2]();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(window.location.hash).toBe('#elsewhere');
 });
