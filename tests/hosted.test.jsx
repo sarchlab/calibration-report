@@ -10,7 +10,9 @@ import {
   buildSummary,
   comparisonPairs,
   isVisibleRow,
+  correlationStats,
   launchSum,
+  pearsonCorrelations,
   percentileRanks,
   summaryLimits,
   SUMMARY_FORMAT,
@@ -1741,6 +1743,16 @@ describe('Overview group toggles', () => {
     expect(screen.getByText('/ 24')).toBeTruthy();
     // Launch 1 of x=1 is 20% off and launch 0 10%, and so on by 1/x.
     expect(screen.getAllByText('8.75%').length).toBeGreaterThan(0);
+  });
+
+  test('the project page card shows the overview’s Pearson r, raw in parentheses', async () => {
+    stubApi(live());
+    mount(<RunList projectKey="mgpusim" />);
+    const heading = await screen.findByRole('heading', {name: 'Ranking'});
+    const [log, raw] = correlationStats(pearsonCorrelations(comparisonPairs(rows, benchmarks)))
+      .map(([, value]) => value);
+    const entry = within(heading.parentElement).getByText('Pearson r (log)').parentElement;
+    expect(entry.querySelector('dd').textContent).toBe(log + ' (' + raw + ')');
   });
 
   test('the project page names no groups when all are covered', async () => {

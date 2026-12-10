@@ -1040,18 +1040,22 @@ describe.skipIf(!dsn)('hosted backend', () => {
           stats: summary.stats,
           percentiles: summary.percentiles,
           scatter: Object.fromEntries(
-            Object.entries(summary.scatter).map(([unit, {stats: s}]) => [unit, {stats: s}]),
+            Object.entries(summary.scatter).map(([unit, {stats: s, pearson}]) => [unit, {stats: s, pearson}]),
           ),
           groups: summary.groups,
           point_progress: summary.point_progress,
         },
       });
       expect(Object.keys(answer.body.summary.scatter).length).toBeGreaterThan(1);
-      // The summary's Pearson values and ranks stay out of the projection.
+      // Each unit adds its Pearson values after its unchanged `stats`; the
+      // ranks stay out of the projection.
       for (const [unit, chart] of Object.entries(summary.scatter)) {
         expect(chart.pearson).toHaveLength(2);
+        expect(chart.pearson.every(Number.isFinite)).toBe(true);
         expect(chart.measured_rank).toHaveLength(chart.sample.length);
-        expect(Object.keys(answer.body.summary.scatter[unit])).toEqual(['stats']);
+        expect(Object.keys(answer.body.summary.scatter[unit])).toEqual(['stats', 'pearson']);
+        expect(answer.body.summary.scatter[unit].stats).toEqual(chart.stats);
+        expect(answer.body.summary.scatter[unit].pearson).toEqual(chart.pearson);
       }
       // Each unit keeps its average and maximum error after the ranking
       // metrics, though the scatter card shows only the latter.
