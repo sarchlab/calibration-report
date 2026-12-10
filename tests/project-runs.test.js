@@ -12,6 +12,7 @@ const summary = {
         ['Pairwise ordering accuracy', '85.23% (1,290/1,514)'],
         ['Spearman’s ρ', '0.8744'],
       ],
+      pearson: [0.94891, 0.99887],
     },
   },
   point_progress: {total: 10, completed: 7, running: 1, failed: 0, queued: 2},
@@ -24,11 +25,13 @@ describe('runStats', () => {
     expect(stats.errors).toEqual([
       ['P50', '32.6%'], ['P90', '95.4%'], ['P98', '186%'], ['Average error', '44.22%'],
     ]);
-    expect(stats.units).toEqual([{unit: 'cycles', spearman: '0.8744', pairwise: '85.23%'}]);
+    expect(stats.units).toEqual([
+      {unit: 'cycles', spearman: '0.8744', pairwise: '85.23%', pearsonLog: '0.9489', pearsonRaw: '0.9989'},
+    ]);
     expect(stats.points.completed).toBe(7);
     expect(stats.computedAt).toBe('2026-11-29T12:00:00Z');
     expect(stats.numbers).toEqual({
-      P50: 32.6, P90: 95.4, P98: 186, Average: 44.22, Spearman: 0.8744, Pairwise: 85.23,
+      P50: 32.6, P90: 95.4, P98: 186, Average: 44.22, Spearman: 0.8744, Pairwise: 85.23, Pearson: 0.9489,
     });
   });
 
@@ -56,6 +59,17 @@ describe('runStats', () => {
     expect(stats.units.map((u) => u.unit)).toEqual(['a', 'b']);
     expect(stats.numbers.Spearman).toBeNull();
     expect(stats.numbers.Pairwise).toBeNull();
+    expect(stats.numbers.Pearson).toBeNull();
+  });
+
+  it('leaves Pearson out of a summary without it, and null for no value', () => {
+    const older = {...summary, scatter: {cycles: {stats: summary.scatter.cycles.stats}}};
+    const stats = runStats(older);
+    expect(stats.units[0].pearsonLog).toBeUndefined();
+    expect(stats.numbers.Pearson).toBeNull();
+    const none = runStats({...summary, scatter: {cycles: {...summary.scatter.cycles, pearson: [null, 0.5]}}});
+    expect(none.units[0].pearsonLog).toBe('—');
+    expect(none.numbers.Pearson).toBeNull();
   });
 
   it('leaves a missing ranking as null', () => {

@@ -216,6 +216,7 @@ describe('zoom math', () => {
     expect(zoomAxes).toEqual({
       curve: ['x', 'y'],
       scatter: ['x', 'y'],
+      rank: ['x', 'y'],
       ranked: ['y'],
       cdf: ['x'],
     });

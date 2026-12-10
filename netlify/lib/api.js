@@ -1215,8 +1215,9 @@ function summaryCache({pool, store, key, rid, requested, env, now, waitUntil}) {
 }
 
 // The part of an overview summary a project page's run card shows
-// (runStats): the exact statistics, each unit's ranking statistics without
-// its sample, the groups covered and the point progress.
+// (runStats): the exact statistics, each unit's ranking statistics and
+// Pearson values (when the summary has them) without its sample, the groups
+// covered and the point progress.
 export function projectStats(summary) {
   return {
     revision: summary.revision,
@@ -1225,7 +1226,10 @@ export function projectStats(summary) {
     stats: summary.stats,
     percentiles: summary.percentiles,
     scatter: Object.fromEntries(
-      Object.entries(summary.scatter ?? {}).map(([unit, {stats}]) => [unit, {stats}]),
+      Object.entries(summary.scatter ?? {}).map(([unit, {stats, pearson}]) => [
+        unit,
+        pearson ? {stats, pearson} : {stats},
+      ]),
     ),
     groups: summary.groups,
     point_progress: summary.point_progress,

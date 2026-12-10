@@ -294,6 +294,7 @@ export function bandLabels({unit, cutoffs}) {
 export const zoomAxes = {
   curve: ['x', 'y'],
   scatter: ['x', 'y'],
+  rank: ['x', 'y'],
   ranked: ['y'],
   cdf: ['x'],
 };
@@ -1031,6 +1032,52 @@ export function drawChart(
     return finish(chart);
   }
 
+  // The rank card: each comparison at the percentile ranks of its measured
+  // and simulated values (measuredPercentile, simulatedPercentile) among
+  // all comparisons of its unit, on linear 0–100% axes.
+  function rankScatter(pairs, colors, shown = pairs) {
+    // Percent ticks with as many decimals as their spacing needs, so a
+    // close zoom keeps its labels distinct.
+    const percentAxis = () => {
+      let format = percentNumber;
+      return {
+        values: (min, max, count) => {
+          const ticks = linearTicks(min, max, count);
+          const step = ticks.length > 1 ? ticks[1] - ticks[0] : 0;
+          const digits = step > 0 ? Math.min(20, Math.max(0, -Math.floor(Math.log10(step) + 1e-9))) : 0;
+          format = new Intl.NumberFormat('en-US', {
+            minimumFractionDigits: digits,
+            maximumFractionDigits: digits,
+          });
+          return ticks;
+        },
+        format: (value) => format.format(value) + '%',
+      };
+    };
+    const chart = summaryAxes(
+      'Percentile rank of measured versus simulated values, linear X and Y axes from 0% to 100%',
+      'Measured percentile rank',
+      'Simulated percentile rank',
+      [0, 100],
+      [0, 100],
+      percentAxis(),
+      percentAxis(),
+    );
+    referenceLine(chart, 0, 0, 100, 100);
+    for (const pair of shown)
+      summaryPoint(
+        chart,
+        pair.measuredPercentile,
+        pair.simulatedPercentile,
+        colors.get(pair.id)?.color ?? chartTheme.palette[0],
+        pairDescription(pair, {
+          'Measured percentile rank': pair.measuredPercentile.toFixed(2) + '%',
+          'Simulated percentile rank': pair.simulatedPercentile.toFixed(2) + '%',
+        }),
+      );
+    return finish(chart);
+  }
+
   if (spec.kind === 'curve')
     return drawCurve(
       spec.rows,
@@ -1046,5 +1093,6 @@ export function drawChart(
     return rankedErrors(spec.pairs, spec.colors, spec.total, spec.bands, spec.factor, spec.shown, spec.clip);
   if (spec.kind === 'cdf')
     return absoluteErrorCDF(spec.pairs, spec.total, spec.log, spec.bands, spec.shown, spec.clip);
+  if (spec.kind === 'rank') return rankScatter(spec.pairs, spec.colors, spec.shown);
   return comparisonScatter(spec.pairs, spec.unit, spec.colors, spec.log, spec.shown);
 }

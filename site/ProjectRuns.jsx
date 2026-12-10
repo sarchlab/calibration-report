@@ -4,6 +4,7 @@ import {Anchor, Badge, Paper} from '@mantine/core';
 import {useId, useState} from 'react';
 import {useChartTheme} from './Layout.jsx';
 import {runHref} from './ReportLinks.jsx';
+import {correlationStats} from './model.js';
 
 // The statistics a run card and the trend chart show, from an overview
 // summary (docs/backend-design.md §5). Values are the summary's own
@@ -13,13 +14,18 @@ import {runHref} from './ReportLinks.jsx';
 // run's) when some of the manifest's `groupKeys` are not among them, else null.
 export function runStats(summary, groupKeys = []) {
   const named = new Map([...(summary.stats ?? []), ...(summary.percentiles ?? [])]);
-  const units = Object.entries(summary.scatter ?? {}).map(([unit, {stats}]) => {
+  const units = Object.entries(summary.scatter ?? {}).map(([unit, {stats, pearson}]) => {
     const ranking = new Map(stats);
+    // Pearson's r of log and raw values, as the scatter card formats them;
+    // none from a summary without them.
+    const [pearsonLog, pearsonRaw] = correlationStats(pearson).map(([, text]) => text);
     return {
       unit,
       spearman: ranking.get('Spearman’s ρ'),
       // "85.23% (1,290,869,593/1,514,595,058)": the share, without counts.
       pairwise: ranking.get('Pairwise ordering accuracy')?.split(' ')[0],
+      pearsonLog,
+      pearsonRaw,
     };
   });
   const value = (text) => {
@@ -43,6 +49,7 @@ export function runStats(summary, groupKeys = []) {
       // One unit's ranking only: several units have no single value.
       Spearman: units.length === 1 ? value(units[0].spearman) : null,
       Pairwise: units.length === 1 ? value(units[0].pairwise) : null,
+      Pearson: units.length === 1 ? value(units[0].pearsonLog) : null,
     },
   };
 }
@@ -72,11 +79,15 @@ function PointsBar({points}) {
   );
 }
 
-function Stat({name, value, wide}) {
+// `detail`, when given, follows the value in small muted parentheses.
+function Stat({name, value, detail, wide}) {
   return (
     <div className={wide ? 'run-stat wide' : 'run-stat'}>
       <dt>{name}</dt>
-      <dd>{value ?? '—'}</dd>
+      <dd>
+        {value ?? '—'}
+        {value != null && value !== '—' && detail != null && <small className="run-stat-detail"> ({detail})</small>}
+      </dd>
     </div>
   );
 }
@@ -136,11 +147,17 @@ export function RunCard({run, stats}) {
               <section className="run-group">
                 <h3>Ranking</h3>
                 <dl className="run-stats ranking">
-                  {stats.units.flatMap(({unit, spearman, pairwise}) => {
+                  {stats.units.flatMap(({unit, spearman, pairwise, pearsonLog, pearsonRaw}) => {
                     const suffix = stats.units.length > 1 ? ' · ' + unit : '';
                     return [
                       <Stat key={unit + 's'} name={'Spearman’s ρ' + suffix} value={spearman} />,
                       <Stat key={unit + 'p'} name={'Pairwise' + suffix} value={pairwise} />,
+                      <Stat
+                        key={unit + 'r'}
+                        name={'Pearson r (log)' + suffix}
+                        value={pearsonLog}
+                        detail={pearsonRaw}
+                      />,
                     ];
                   })}
                 </dl>
@@ -172,7 +189,7 @@ export function shortLabels(keys) {
   return keys.map((key) => key.slice(cut) || key);
 }
 
-const NO_NUMBERS = {P50: null, P90: null, P98: null, Average: null, Spearman: null, Pairwise: null};
+const NO_NUMBERS = {P50: null, P90: null, P98: null, Average: null, Spearman: null, Pairwise: null, Pearson: null};
 
 // The trend chart's runs, oldest first, from a project's runs (newest
 // first) and their statistics by key (useRunStats). Only a run whose
@@ -195,7 +212,13 @@ export function trendRuns(runs, stats) {
 }
 
 const ERROR_SERIES = ['P50', 'P90', 'P98', 'Average'];
-const RANKING_SERIES = ['Spearman', 'Pairwise'];
+// Ranking series: the legend name and the key of runStats' `numbers`.
+const RANKING_SERIES = [
+  ['Spearman', 'Spearman'],
+  ['Pairwise', 'Pairwise'],
+  ['Pearson r (log)', 'Pearson'],
+];
+const RANKING_KEYS = new Map(RANKING_SERIES);
 const POINT_KEYS = {Completed: 'completed', Running: 'running', Unsuccessful: 'failed', Queued: 'queued'};
 // The completed share of a run's points, as the cards show it.
 export const completedShare = (completed, total) =>
@@ -203,7 +226,7 @@ export const completedShare = (completed, total) =>
 const compact = (n) =>
   n >= 1e6 ? +(n / 1e6).toPrecision(3) + 'M' : n >= 1e3 ? +(n / 1e3).toPrecision(3) + 'k' : String(Math.round(n));
 
-// The ranking axis around its values (ρ and the pairwise share), padded a
+// The ranking axis around its values (ρ, the pairwise share and r), padded a
 // little and snapped to round ticks, within −1–1: [low, high, step].
 export function rankingDomain(values) {
   if (!values.length) return [0, 1, 0.25];
@@ -225,7 +248,8 @@ export function niceStep(raw) {
 }
 
 // Accuracy and progress across runs, oldest first: errors (%), ranking
-// quality (Spearman's ρ and pairwise accuracy, both as 0–1), and completed
+// quality (Spearman's ρ, pairwise accuracy and Pearson's r of logs, all as
+// 0–1), and completed
 // points. Hovering a run shows its values in every panel. `runs` are
 // {key, title, started, numbers, points}.
 export function RunTrend({runs}) {
@@ -254,12 +278,13 @@ export function RunTrend({runs}) {
     {
       title: 'Ranking',
       kind: 'line',
-      series: RANKING_SERIES.map((name, i) => ({name, color: colors[i]})),
-      // Pairwise accuracy is a percentage: plot it as a share like ρ.
-      value: (run, name) =>
-        name === 'Pairwise' && run.numbers.Pairwise !== null
-          ? run.numbers.Pairwise / 100
-          : run.numbers[name],
+      series: RANKING_SERIES.map(([name], i) => ({name, color: colors[i]})),
+      // Pairwise accuracy is a percentage: plot it as a share like ρ. A run
+      // whose statistics lack a value (Pearson before format 10) is a gap.
+      value: (run, name) => {
+        const n = run.numbers[RANKING_KEYS.get(name)] ?? null;
+        return name === 'Pairwise' && n !== null ? n / 100 : n;
+      },
       format: (n, name) => (name === 'Pairwise' ? (100 * n).toFixed(2) + '%' : n.toFixed(3)),
       tick: (n) => n.toFixed(2),
       domain: rankingDomain,

@@ -10,7 +10,10 @@ import {
   buildSummary,
   comparisonPairs,
   isVisibleRow,
+  correlationStats,
   launchSum,
+  pearsonCorrelations,
+  percentileRanks,
   summaryLimits,
   SUMMARY_FORMAT,
   unitErrorTotals,
@@ -697,9 +700,16 @@ test('a hosted run shows the server summary and server-paged series', async () =
   // The average and maximum error are in the S-curve card only.
   const summaryCard = (name) => screen.getByText(name, {selector: 'figcaption'}).closest('figure');
   expect(within(summaryCard('S-curve')).getByText('Average error')).toBeTruthy();
-  for (const name of ['Absolute error distribution (CDF)', 'Measured vs. simulated'])
+  for (const name of ['Absolute error distribution (CDF)', 'Measured vs. simulated', 'Rank: measured vs. simulated'])
     expect(within(summaryCard(name)).queryByText(/^(Average|Max) error$/)).toBeNull();
-  expect(within(summaryCard('Measured vs. simulated')).getByText('Kendall’s τ-b')).toBeTruthy();
+  // Linear correlation under the scatter, the ranking statistics under the
+  // rank card.
+  const statNames = (name) =>
+    Array.from(summaryCard(name).querySelectorAll('.stats dt'), (dt) => dt.textContent);
+  expect(statNames('Measured vs. simulated')).toEqual(['Pearson r (log)', 'Pearson r (raw)']);
+  expect(statNames('Rank: measured vs. simulated')).toEqual([
+    'Kendall’s τ-b', 'Pairwise ordering accuracy', 'Spearman’s ρ',
+  ]);
   const card = await screen.findByRole('article');
   expect(within(card).getByText('Benchmark-wide error')).toBeTruthy();
   expect(card.querySelectorAll('.series')).toHaveLength(2);
@@ -813,7 +823,8 @@ test('a summary whose sample is empty shows exact statistics and no charts', asy
   stubApi({revision: 1, computedAt: new Date().toISOString(), limits: {scurve: 0, cdf: 0, scatter: 0}});
   mount(<HostedReport runKey="demo" />);
   expect(await screen.findByText('12 paired measurements')).toBeTruthy();
-  expect(screen.getAllByText('No sample available')).toHaveLength(3);
+  // S-curve, CDF, scatter and rank card.
+  expect(screen.getAllByText('No sample available')).toHaveLength(4);
 });
 
 test('the summary shows a loading state and non-JSON errors as HTTP status', async () => {
@@ -1330,6 +1341,38 @@ describe('expanded summary charts', () => {
     expect(lastPoint(scatter).textContent).toContain('2 / 2');
   });
 
+  test('the rank card ranks its sample among every comparison, and zoomed full data alike', async () => {
+    const limits = {scurve: 2, cdf: 2, scatter: 2};
+    const calls = stubApi({revision: 1, computedAt: new Date().toISOString(), limits, pairsLimit: 640});
+    testMount(<HostedReport runKey="demo" />);
+    const caption = await screen.findByText('Rank: measured vs. simulated', {selector: 'figcaption'});
+    const figure = caption.closest('figure');
+    expect(within(figure).getByText('2 of 12 comparisons shown')).toBeTruthy();
+    expect(Array.from(figure.querySelectorAll('.stats dt'), (dt) => dt.textContent)).toEqual([
+      'Kendall’s τ-b', 'Pairwise ordering accuracy', 'Spearman’s ρ',
+    ]);
+    // The overview's twelve comparisons, ranked as the file viewer ranks them.
+    const exact = new Set(
+      percentileRanks(comparisonPairs(rows, benchmarks)).flatMap((pair) =>
+        [pair.measuredPercentile, pair.simulatedPercentile].map((p) => p.toFixed(2) + '%'),
+      ),
+    );
+    const ranksOf = (details) =>
+      ['Measured', 'Simulated'].map(
+        (side) => details.textContent.match(new RegExp(side + ' percentile rank([\\d.]+%)'))[1],
+      );
+    const canvas = await overlay('Rank: measured vs. simulated');
+    let details = lastPoint(canvas);
+    expect(details.textContent).toContain('2 / 2');
+    for (const rank of ranksOf(details)) expect(exact).toContain(rank);
+    fireEvent.wheel(canvas, {deltaY: -10, clientX: 170, clientY: 90});
+    await waitFor(() => expect(screen.queryByText('Loading full data…')).toBeNull());
+    expect(pairsCalls(calls).length).toBeGreaterThan(0);
+    await waitFor(() => expect(lastPoint(canvas).textContent).toMatch(/\b([3-9]|1[0-2]) \/ /));
+    details = lastPoint(canvas);
+    for (const rank of ranksOf(details)) expect(exact).toContain(rank);
+  });
+
   test('keep drawing the sample when the pairs fail to load', async () => {
     const limits = {scurve: 2, cdf: 2, scatter: 2};
     const calls = stubApi({
@@ -1700,6 +1743,16 @@ describe('Overview group toggles', () => {
     expect(screen.getByText('/ 24')).toBeTruthy();
     // Launch 1 of x=1 is 20% off and launch 0 10%, and so on by 1/x.
     expect(screen.getAllByText('8.75%').length).toBeGreaterThan(0);
+  });
+
+  test('the project page card shows the overview’s Pearson r, raw in parentheses', async () => {
+    stubApi(live());
+    mount(<RunList projectKey="mgpusim" />);
+    const heading = await screen.findByRole('heading', {name: 'Ranking'});
+    const [log, raw] = correlationStats(pearsonCorrelations(comparisonPairs(rows, benchmarks)))
+      .map(([, value]) => value);
+    const entry = within(heading.parentElement).getByText('Pearson r (log)').parentElement;
+    expect(entry.querySelector('dd').textContent).toBe(log + ' (' + raw + ')');
   });
 
   test('the project page names no groups when all are covered', async () => {

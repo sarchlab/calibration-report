@@ -185,17 +185,18 @@ a { color: var(--link); text-underline-offset: 3px; }
 .run-meta { font-size: 12px; }
 .run-groups {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.8fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1.5fr);
   gap: 10px;
   margin-top: 12px;
 }
 .run-group { min-width: 0; padding: 10px 12px; border-radius: 7px; background: var(--stat-surface); }
 .run-group h3 { margin: 0 0 6px; color: var(--heading); font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
 .run-stats { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px 12px; margin: 0; }
-.run-stats.ranking { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.run-stats.ranking { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, auto)); justify-content: start; column-gap: 16px; }
 .run-stat { min-width: 0; }
 .run-stat dt { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .run-stat dd { margin: 0; font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.run-stat-detail { color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap; }
 .run-points { display: flex; align-items: baseline; gap: 4px; margin: 0 0 8px; font-variant-numeric: tabular-nums; }
 .run-points strong { font-size: 17px; }
 .run-points .muted { font-size: 12px; }

@@ -107,9 +107,13 @@ test('the average and maximum error are in the S-curve card only', () => {
   const card = (name) => screen.getByText(name, {selector: 'figcaption'}).closest('figure');
   expect(within(card('S-curve')).getByText('Average error')).toBeTruthy();
   expect(within(card('S-curve')).getByText('Max error')).toBeTruthy();
-  for (const name of ['Absolute error distribution (CDF)', 'Measured vs. simulated'])
+  for (const name of ['Absolute error distribution (CDF)', 'Measured vs. simulated', 'Rank: measured vs. simulated'])
     expect(within(card(name)).queryByText(/^(Average|Max) error$/)).toBeNull();
-  expect(within(card('Measured vs. simulated')).getByText('Kendall’s τ-b')).toBeTruthy();
+  const statNames = (name) => Array.from(card(name).querySelectorAll('.stats dt'), (dt) => dt.textContent);
+  expect(statNames('Measured vs. simulated')).toEqual(['Pearson r (log)', 'Pearson r (raw)']);
+  expect(statNames('Rank: measured vs. simulated')).toEqual([
+    'Kendall’s τ-b', 'Pairwise ordering accuracy', 'Spearman’s ρ',
+  ]);
 });
 
 test('the weighted chart expands to a full-screen overlay like the other summary charts', () => {
