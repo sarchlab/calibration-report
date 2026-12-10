@@ -1,5 +1,5 @@
 import {MantineProvider} from '@mantine/core';
-import {fireEvent, render, screen, within} from '@testing-library/react';
+import {fireEvent, render, screen, waitFor, within} from '@testing-library/react';
 import {afterEach, expect, test} from 'vitest';
 import {Report} from '../site/App.jsx';
 import {benchmarkAnchor} from '../site/ReportLinks.jsx';
@@ -247,6 +247,62 @@ test('a box of launches draws with one series, and the weighted dot may sit outs
     'mLaunches10Series1Mean (weighted)55%Launch median10%Launch Q1–Q310% – 10%Launch whiskers10% – 10%',
   );
   expect(document.querySelectorAll('.weighted-outliers circle')).toHaveLength(1);
+});
+
+test('a whisker inside the box has no length, on either side', () => {
+  // Upper: q3 (40) lies past 20, the last value inside the fence.
+  const {unmount} = render(chart({group: 'a', error: 32.5, benchmarks: [column('u', [0, 10, 20, 100])]}));
+  let [link] = dots();
+  let box = link.querySelector('.weighted-box rect');
+  let [upper, lower] = link.querySelectorAll('.weighted-box line');
+  expect(num(upper, 'y1')).toBeCloseTo(num(box, 'y'), 9);
+  expect(num(upper, 'y2')).toBeCloseTo(num(box, 'y'), 9);
+  expect(num(lower, 'y2')).toBeGreaterThan(num(lower, 'y1'));
+  fireEvent.mouseEnter(link);
+  expect(screen.getByRole('status').textContent).toContain('Launch whiskers0% – 40%');
+  unmount();
+  // Lower: q1 (60) lies below 80, the first value inside the fence.
+  render(chart({group: 'a', error: 67.5, benchmarks: [column('l', [0, 80, 90, 100])]}));
+  [link] = dots();
+  box = link.querySelector('.weighted-box rect');
+  [upper, lower] = link.querySelectorAll('.weighted-box line');
+  expect(num(lower, 'y1')).toBeCloseTo(num(box, 'y') + num(box, 'height'), 9);
+  expect(num(lower, 'y2')).toBeCloseTo(num(box, 'y') + num(box, 'height'), 9);
+  expect(num(upper, 'y1')).toBeLessThan(num(upper, 'y2'));
+  fireEvent.mouseEnter(link);
+  expect(screen.getByRole('status').textContent).toContain('Launch whiskers60% – 100%');
+});
+
+test('a column can be followed again after returning to the Overview, inline and expanded', async () => {
+  render(<MantineProvider env="test"><Report snapshot={snapshot} /></MantineProvider>);
+  const card = () => document.getElementById(benchmarkAnchor('a', 'wide'));
+  const column = (root) => within(root).getAllByRole('link', {name: /wide: 50% over 2 series$/})[0];
+  const overview = () => fireEvent.click(screen.getByRole('tab', {name: 'Overview'}));
+  for (const [round, expanded] of [false, true, false, true].entries()) {
+    overview();
+    await waitFor(() => expect(card()).toBeNull());
+    // From the second round the fragment already names the benchmark.
+    if (round) expect(window.location.hash).toBe('#' + benchmarkAnchor('a', 'wide'));
+    let root = figure('Benchmark error (weighted)');
+    if (expanded) {
+      fireEvent.click(screen.getByRole('button', {name: 'Expand Benchmark error (weighted)'}));
+      root = screen.getByRole('dialog');
+    }
+    fireEvent.click(column(root));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await waitFor(() => expect(card()).toBeTruthy());
+    expect(screen.getByRole('tab', {name: 'Device A'}).getAttribute('aria-selected')).toBe('true');
+    expect(window.location.hash).toBe('#' + benchmarkAnchor('a', 'wide'));
+  }
+});
+
+test('a modified click on a column is left to the browser', () => {
+  mount();
+  const [link] = within(figure('Benchmark error (weighted)')).getAllByRole('link', {name: /over \d+ series$/});
+  const event = new MouseEvent('click', {bubbles: true, cancelable: true, ctrlKey: true});
+  link.dispatchEvent(event);
+  expect(event.defaultPrevented).toBe(false);
+  expect(window.location.hash).toBe('');
 });
 
 test('equal launches draw a flat box at their error', () => {

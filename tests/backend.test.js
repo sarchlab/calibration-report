@@ -626,8 +626,10 @@ describe.skipIf(!dsn)('hosted backend', () => {
         expect(body.stats).toEqual(errorStats(pairs));
         expect(body.percentiles).toEqual(errorPercentiles(pairs));
         for (const [unit, unitPairs] of Map.groupBy(pairs, (p) => p.unit))
-          // The average and maximum error are the S-curve's alone.
-          expect(body.scatter[unit].stats).toEqual(rankingStats(unitPairs));
+          expect(body.scatter[unit].stats).toEqual([
+            ...rankingStats(unitPairs),
+            ...errorStats(unitPairs),
+          ]);
         expect(body.relabeled).toBe(overview);
         expect(body.scurve.sample.length).toBeLessThanOrEqual(1500);
         expect(body.scurve.sample.length).toBeLessThan(pairs.length);
@@ -1029,6 +1031,12 @@ describe.skipIf(!dsn)('hosted backend', () => {
         },
       });
       expect(Object.keys(answer.body.summary.scatter).length).toBeGreaterThan(1);
+      // Each unit keeps its average and maximum error after the ranking
+      // metrics, though the scatter card shows only the latter.
+      for (const {stats: unitStats} of Object.values(answer.body.summary.scatter))
+        expect(unitStats.map(([name]) => name)).toEqual([
+          'Kendall’s τ-b', 'Pairwise ordering accuracy', 'Spearman’s ρ', 'Average error', 'Max error',
+        ]);
     });
 
     it('pairs a record that a write overtakes after the first query with the newer revision', async () => {

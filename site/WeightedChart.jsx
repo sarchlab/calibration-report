@@ -106,8 +106,9 @@ function layout(data, width, height) {
 // The plot of the weighted chart (WeightedChart): in the card, `H` high
 // and scrolling sideways when its columns need more than its width; with
 // `fill`, as large as the expanded overlay's plot area. Each column is one
-// link to its benchmark; `onNavigate` runs when one is followed.
-function WeightedPlot({data, groupName, named, theme, fill = false, onNavigate = null}) {
+// link to its benchmark; `onNavigate` runs when one is followed. `anchor`
+// is the chart's own fragment.
+function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNavigate = null}) {
   const {ref, width, height: room} = useElementSize();
   // The overlay leaves room for a sideways scrollbar.
   const height = fill ? Math.max(H, room - 16) : H;
@@ -201,12 +202,19 @@ function WeightedPlot({data, groupName, named, theme, fill = false, onNavigate =
                   column.count + ' series'
                 }
                 onClick={(event) => {
-                  // Leaving the overlay unmounts the link before it would be
-                  // followed, so the overlay follows it here.
-                  if (!onNavigate) return;
+                  // A modified click opens the link elsewhere: this tab stays.
+                  if (event.defaultPrevented || event.button !== 0 || event.metaKey ||
+                      event.ctrlKey || event.shiftKey || event.altKey)
+                    return;
+                  // As "Show in chart": the fragment first names this chart,
+                  // so following the column always changes it (and the
+                  // report resolves it) even when it already named the
+                  // benchmark, and Back returns here. The overlay closes
+                  // first, as its links would leave with it.
                   event.preventDefault();
-                  window.location.hash = '#' + benchmarkAnchor(column.group, column.benchmark);
-                  onNavigate();
+                  window.history.replaceState(window.history.state, '', '#' + anchor);
+                  onNavigate?.();
+                  window.location.hash = benchmarkAnchor(column.group, column.benchmark);
                 }}
                 onMouseEnter={enter(i)}
                 onMouseLeave={leave}
@@ -317,7 +325,7 @@ export function WeightedChart({data, count, groupName, named = false, scope, the
       </li>
     </ul>
   );
-  const plot = {data, groupName, named, theme};
+  const plot = {data, groupName, named, theme, anchor};
   return (
     <Paper component="figure" className="card report-anchor weighted-chart" id={anchor} withBorder radius="md" p="md">
       <figcaption className="linked-heading">

@@ -8,6 +8,7 @@ import {
   displayName,
   displayUnit,
   errorPercentiles,
+  errorStatNames,
   errorStats,
   isMarked,
   mergeErrorTotals,
@@ -1154,8 +1155,9 @@ function Scatter({
     [pairs, unit, colors, log],
   );
   const fullData = useFullData(loadPairs, revision, spec, scatterShown);
+  // The average and maximum error show under the S-curve only.
   const stats = useMemo(
-    () => exact?.stats ?? rankingStats(pairs),
+    () => (exact ? exact.stats.filter(([name]) => !errorStatNames.has(name)) : rankingStats(pairs)),
     [pairs, exact],
   );
   const count = exact?.count ?? pairs.length;

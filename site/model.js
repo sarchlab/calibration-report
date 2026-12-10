@@ -122,6 +122,10 @@ export function totalStats([count, total, max]) {
   ];
 }
 
+// The names totalStats gives, which the summary shows under its S-curve
+// only, though its per-unit statistics carry them too (for /stats).
+export const errorStatNames = new Set(['Average error', 'Max error']);
+
 export function errorStats(pairs) {
   return totalStats(errorTotals(pairs));
 }
@@ -700,8 +704,7 @@ export const STALE_MS = 30 * 60_000;
 // Version of the summary response within API_VERSION, bumped when only the
 // summary changes (2: point_progress; 3: the CDF's log choice ignores exact
 // matches; 4: samples name a launch, plots their kernel; 5: `weighted`;
-// 6: benchmarks of `weighted` by decreasing error, scatter statistics
-// without the error average and maximum, which the S-curve shows; 7:
+// 6: benchmarks of `weighted` by decreasing error; 7:
 // `weighted` benchmarks carry a box plot instead of series dots; 8: the box
 // is over launches, with their count);
 // part of the summary URL (`format=`) and of its cache key, so cached
@@ -846,8 +849,8 @@ export function weightedAccuracy(pairs, seriesOf, groupOrder) {
 
 // The box plot of `values` as seaborn and matplotlib draw it: the quartiles
 // q1, median and q3 by linear interpolation (numpy's default), the whiskers
-// `lo` and `hi` at the least and most values within 1.5 IQR of the box, and
-// the `outliers` beyond them, ascending.
+// `lo` and `hi` at the least and most values within 1.5 IQR of the box (but
+// not inside it), and the `outliers` beyond those fences, ascending.
 export function boxStats(values) {
   // One sort; `values` may be a Float64Array of every launch of a benchmark.
   const sorted = Float64Array.from(values).sort();
@@ -865,8 +868,11 @@ export function boxStats(values) {
     high = sorted.length - 1;
   while (sorted[low] < q1 - reach) low++;
   while (sorted[high] > q3 + reach) high--;
-  const lo = sorted[low];
-  const hi = sorted[high];
+  // Sparse values may leave the furthest one inside the fences within the
+  // box: the whisker then has no length rather than pointing into it.
+  // Outliers stay those beyond the fences.
+  const lo = Math.min(sorted[low], q1);
+  const hi = Math.max(sorted[high], q3);
   return {
     q1,
     median: quantile(0.5),
@@ -1097,7 +1103,7 @@ export function buildSummary(input) {
         unitPairs.flatMap((pair) => [pair.actual, pair.prediction]),
       ),
       count: unitPairs.length,
-      stats: rankingStats(unitPairs),
+      stats: [...rankingStats(unitPairs), ...errorStats(unitPairs)],
     },
   ]);
   const benchmarkStats = overview

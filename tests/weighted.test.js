@@ -180,7 +180,15 @@ test('a box plot has linearly interpolated quartiles, whiskers at 1.5 IQR and ou
   // All equal: a flat box and no outliers.
   expect(boxStats([4, 4, 4, 4])).toEqual({q1: 4, median: 4, q3: 4, lo: 4, hi: 4, outliers: []});
   // Exact matches are values like any other.
-  expect(boxStats([0, 0, 0, 1])).toEqual({q1: 0, median: 0, q3: 0.25, lo: 0, hi: 0, outliers: [1]});
+  expect(boxStats([0, 0, 0, 1])).toEqual({q1: 0, median: 0, q3: 0.25, lo: 0, hi: 0.25, outliers: [1]});
+});
+
+test('a whisker never points into the box, and outliers stay those beyond the fences', () => {
+  // q3 = 40 is interpolated past every value inside the upper fence (88.75):
+  // the upper whisker has no length, and 100 is an outlier.
+  expect(boxStats([0, 10, 20, 100])).toEqual({q1: 7.5, median: 15, q3: 40, lo: 0, hi: 40, outliers: [100]});
+  // The mirror image: q1 = 60, below every value inside the lower fence.
+  expect(boxStats([0, 80, 90, 100])).toEqual({q1: 60, median: 85, q3: 92.5, lo: 60, hi: 100, outliers: [0]});
 });
 
 test('a benchmark with many outliers keeps exact statistics and draws a rank sample, extremes included', () => {
