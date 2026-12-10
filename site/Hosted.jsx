@@ -299,14 +299,32 @@ const isLive = (manifest) =>
   document.visibilityState === 'visible';
 
 // The next manifest to show: never an older revision of the same run, and
-// the previous objects when the data is unchanged, so charts do not redraw.
+// the previous objects when the data is unchanged, so charts do not redraw;
+// a same-revision manifest still brings its `updated_at`, `status`, `ended`
+// and `report.live`.
 function mergeManifest(previous, next) {
   if (!previous || previous.id !== next.id) return next;
   if (next.revision < previous.revision) return previous;
   if (next.revision > previous.revision) return next;
-  return previous.updated_at === next.updated_at
-    ? previous
-    : {...previous, updated_at: next.updated_at};
+  // The same data: only the last write and what the run shows (runStatus,
+  // which crosses the idle cutoff or comes back on a heartbeat without a
+  // new revision) may have changed.
+  if (
+    previous.updated_at === next.updated_at &&
+    previous.status === next.status &&
+    previous.ended === next.ended &&
+    previous.report.live === next.report.live
+  )
+    return previous;
+  return {
+    ...previous,
+    updated_at: next.updated_at,
+    status: next.status,
+    ended: next.ended,
+    report: previous.report.live === next.report.live
+      ? previous.report
+      : {...previous.report, live: next.report.live},
+  };
 }
 
 // One poll chain: at most one manifest request in flight and one timer. It

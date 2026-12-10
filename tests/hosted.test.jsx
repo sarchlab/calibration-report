@@ -212,6 +212,11 @@ function stubApi(state) {
         Object.entries(report.groups).map(([key, group]) =>
           [key, state.headline.includes(key) ? {...group, headline: true} : group]))};
       if (state.title) body.report = {...body.report, title: state.title};
+      // What the API derives (runStatus) when the test sets it.
+      if (state.status) {
+        Object.assign(body, {status: state.status, ended: state.ended ?? null});
+        body.report = {...body.report, live: state.status === 'running'};
+      }
       if (state.finished) body.report = {...body.report, live: false};
       if (state.noGroups)
         Object.assign(body, {report: {...report, groups: {}}, group_ids: {}, group_order: [], plots: {}});
@@ -411,6 +416,48 @@ test('a failed hosted run shows finished, with how it ended, and no failure badg
   expect(document.querySelectorAll('.report-header .run-status')).toHaveLength(1);
   // A failed run may be reopened: Refresh stays.
   expect(screen.getByRole('button', {name: 'Refresh'})).toBeTruthy();
+});
+
+describe('a refreshed manifest of the same revision', () => {
+  const hour = 60 * 60_000;
+  const badge = () => document.querySelector('.report-header .run-status');
+  const live = () => document.querySelector('.live-progress') !== null;
+  const pointProgress = {total: 24, completed: 12, running: 2, failed: 0, queued: 10};
+
+  test('turns running into finished across the idle cutoff', async () => {
+    // Last written just under 24 hours ago: quiet, so the viewer stops
+    // polling and offers Refresh.
+    const written = new Date(Date.now() - 24 * hour + 60_000).toISOString();
+    const state = {revision: 1, updatedAt: written, status: 'running', computedAt: written, pointProgress};
+    stubApi(state);
+    mount(<HostedReport runKey="demo" />);
+    await screen.findByText('Overview · Accuracy summary');
+    expect(badge().textContent).toBe('running');
+    await waitFor(() => expect(live()).toBe(true));
+    // The cutoff passes: same revision and write, now finished.
+    Object.assign(state, {status: 'finished', ended: 'stale'});
+    fireEvent.click(screen.getByRole('button', {name: 'Refresh'}));
+    await waitFor(() => expect(badge().textContent).toBe('finished'));
+    expect(badge().getAttribute('title')).toBe('No new data since ' + new Date(written).toLocaleString());
+    expect(live()).toBe(false);
+  });
+
+  test('turns a stale run back into running after a heartbeat', async () => {
+    const written = new Date(Date.now() - 25 * hour).toISOString();
+    const state = {revision: 1, updatedAt: written, status: 'finished', ended: 'stale', computedAt: written, pointProgress};
+    stubApi(state);
+    mount(<HostedReport runKey="demo" />);
+    await screen.findByText('Overview · Accuracy summary');
+    expect(badge().textContent).toBe('finished');
+    expect(live()).toBe(false);
+    // A heartbeat: a new write time, no new revision.
+    const beat = new Date().toISOString();
+    Object.assign(state, {updatedAt: beat, status: 'running', ended: null});
+    fireEvent.click(screen.getByRole('button', {name: 'Refresh'}));
+    await waitFor(() => expect(badge().textContent).toBe('running'));
+    expect(badge().getAttribute('title')).toBe('Last data ' + new Date(beat).toLocaleString());
+    await waitFor(() => expect(live()).toBe(true));
+  });
 });
 
 test('a project card shows a stale running run as finished', async () => {
