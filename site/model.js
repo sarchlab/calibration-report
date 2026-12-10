@@ -122,6 +122,10 @@ export function totalStats([count, total, max]) {
   ];
 }
 
+// The names totalStats gives, which the summary shows under its S-curve
+// only, though its per-unit statistics carry them too (for /stats).
+export const errorStatNames = new Set(['Average error', 'Max error']);
+
 export function errorStats(pairs) {
   return totalStats(errorTotals(pairs));
 }
@@ -699,10 +703,14 @@ export const API_VERSION = 'v1';
 export const STALE_MS = 30 * 60_000;
 // Version of the summary response within API_VERSION, bumped when only the
 // summary changes (2: point_progress; 3: the CDF's log choice ignores exact
-// matches; 4: samples name a launch, plots their kernel); part of the
-// summary URL (`format=`) and of its cache key, so cached old-format
-// summaries are never served.
-export const SUMMARY_FORMAT = 4;
+// matches; 4: samples name a launch, plots their kernel; 5: `weighted`;
+// 6: benchmarks of `weighted` by decreasing error; 7:
+// `weighted` benchmarks carry a box plot instead of series dots; 8: the box
+// is over launches, with their count; 9: `weighted_top` and each
+// benchmark's counts beyond the trimmed axis);
+// part of the summary URL (`format=`) and of its cache key, so cached
+// old-format summaries are never served.
+export const SUMMARY_FORMAT = 9;
 // Version of the plots response within API_VERSION (2: pages charts, plots
 // carry `chart`; 3: launch-ordinal charts; 4: plots carry `kernel` and
 // error totals, rows are launch sums unless `raw=1`, charts may be
@@ -725,7 +733,8 @@ export function defaultGroups(groups) {
 
 // Most groups a run may have for its Overview to cover a chosen subset. Every
 // subset is a separate cached summary and pairs record, so this bounds them
-// to 2^6 - 1 per run; larger runs have only the default set and group scopes.
+// to 2^6 - 1 per run; larger runs have only the default set, all groups and
+// group scopes.
 export const MAX_SELECTABLE_GROUPS = 6;
 
 // The one canonical name of the summary scope covering the groups `ids` of a
@@ -772,6 +781,214 @@ export function errorPercentiles(pairs) {
     : [];
 }
 
+// The mean of `values`, summed in ascending order so that it does not depend
+// on their order: the file viewer and the server meet comparisons in
+// different orders and must agree exactly.
+export function orderedMean(values) {
+  const sorted = Float64Array.from(values).sort();
+  let sum = 0;
+  for (const value of sorted) sum += value;
+  return sum / sorted.length;
+}
+
+// The weighted error of each group (README, "Weighted accuracy"): the mean
+// of its benchmarks' errors, each benchmark's the mean of its series',
+// each series' the mean of its x errors, and each x error the mean absolute
+// error of the series' comparisons at that x, one per launch (a point
+// without `launch` is one). A series is one comparison (reference and
+// simulated series) of one parameter set, all kernels' launches pooled;
+// `seriesOf(pair)` names the parameter set within its group and benchmark.
+// Only valid comparisons (comparisonPairs) count, so an x, series or
+// benchmark without one is left out. Returns {top, groups}: for each group
+// of `groupOrder` that has comparisons, {group, error, benchmarks}, each
+// benchmark, by decreasing error and then name, {benchmark, error, count,
+// launches, ...box, above, below}: its `count` series, the box plot
+// (boxStats) of the absolute errors of its `launches`, every comparison of
+// each launch (a point without `launch` is one), and how many of them lie
+// above `top` (weightedTop, the trimmed axis's top edge, over every launch
+// of every group) and below WEIGHTED_FLOOR (exact matches included). The box
+// shows the spread the weighting evens out, so the weighted error may lie
+// outside it. Everything is exact over all launches, but a benchmark lists
+// at most outlierDots(columns) of its outliers (evenly spaced by rank,
+// always the least and the most), `columns` being the benchmarks of all
+// groups. `top` is null without comparisons.
+export function weightedAccuracy(pairs, seriesOf, groupOrder) {
+  const groups = new Map();
+  const child = (map, key, make) => {
+    if (!map.has(key)) map.set(key, make());
+    return map.get(key);
+  };
+  for (const pair of pairs) {
+    const {benchmark, x} = pair.point;
+    const benchmarks = child(groups, pair.group, () => new Map());
+    const series = child(benchmarks, benchmark, () => new Map());
+    const one = child(series, JSON.stringify([seriesOf(pair), pair.id]), () => new Map());
+    child(one, x, () => []).push(Math.abs(pair.signedError));
+  }
+  const kept = groupOrder.filter((group) => groups.has(group));
+  let columns = 0;
+  for (const group of kept) columns += groups.get(group).size;
+  const dots = outlierDots(columns);
+  // Each benchmark's launch errors, ascending, until the counts are taken.
+  const launchesOf = new Map();
+  const result = kept.map((group) => {
+    const benchmarks = Array.from(groups.get(group), ([benchmark, series]) => {
+      const errors = Array.from(series.values(), (xs) => orderedMean(Array.from(xs.values(), orderedMean)));
+      let launches = 0;
+      for (const xs of series.values()) for (const list of xs.values()) launches += list.length;
+      const all = new Float64Array(launches);
+      let next = 0;
+      for (const xs of series.values()) for (const list of xs.values()) for (const value of list) all[next++] = value;
+      all.sort();
+      const box = boxStats(all);
+      const column = {
+        benchmark,
+        error: orderedMean(errors),
+        count: errors.length,
+        launches,
+        ...box,
+        outliers: spaced(box.outliers.length, dots).map((i) => box.outliers[i]),
+      };
+      launchesOf.set(column, all);
+      return column;
+    }).sort((a, b) => b.error - a.error || (a.benchmark < b.benchmark ? -1 : 1));
+    return {group, error: orderedMean(benchmarks.map((b) => b.error)), benchmarks};
+  });
+  if (!result.length) return {top: null, groups: result};
+  const every = new Float64Array([...launchesOf.values()].reduce((n, all) => n + all.length, 0));
+  let next = 0;
+  for (const all of launchesOf.values()) every.set(all, (next += all.length) - all.length);
+  every.sort();
+  const top = weightedTop(every, result);
+  for (const [column, all] of launchesOf) Object.assign(column, launchesBeyond(all, top));
+  return {top, groups: result};
+}
+
+// Quantiles and counts from `sorted` comparisons (ascending by `value`): a
+// sampled pair carries its `rank` among all `total` comparisons (the count
+// of comparisons up to it), an unsampled one is ranked by position. A
+// sample keeps the smallest and largest comparison (ranks 1 and total).
+export const rankAt = (sorted, i) => sorted[i].rank ?? i + 1;
+// The value at quantile `q`: the value where the rank reaches q·total,
+// interpolated linearly between neighbouring pairs.
+export function rankQuantile(sorted, value, q, total = sorted.length) {
+  const target = q * total;
+  const i = sorted.findIndex((pair, j) => rankAt(sorted, j) >= target);
+  if (i < 0) return value(sorted.at(-1));
+  // A known rank gives its own value: interpolation could round it off.
+  if (i === 0 || rankAt(sorted, i) === target) return value(sorted[i]);
+  const [r0, r1] = [rankAt(sorted, i - 1), rankAt(sorted, i)];
+  const [v0, v1] = [value(sorted[i - 1]), value(sorted[i])];
+  return v0 + ((target - r0) / (r1 - r0)) * (v1 - v0);
+}
+// The trimmed ranges' constants (drawing.js scurveTrim and cdfTrim, and
+// weightedTop): the CDF's percentile, and the least trimmed edge.
+export const CDF_SHARE = 0.98;
+export const TRIM_FLOOR = 100;
+
+// The weighted chart's trimmed axis, in percent error: its log axis starts
+// at 1%, as smaller errors are all good enough to tell apart, and its top
+// edge (both scales) is the CDF's trimmed edge (cdfTrim: the farther of
+// 100% and the 98th percentile of every launch error, but never past the
+// data), raised to the highest box (Q3), benchmark dot or weighted error so
+// that it never cuts one. `sorted` is every launch error of the scope,
+// ascending; `groups` the weighted groups. The edge is rounded up to four
+// significant digits, as the summary encodes it.
+export const WEIGHTED_FLOOR = 1;
+export function weightedTop(sorted, groups) {
+  let top = Math.min(sorted.at(-1), Math.max(TRIM_FLOOR, rankQuantile(sorted, (value) => value, CDF_SHARE)));
+  for (const group of groups) {
+    top = Math.max(top, group.error);
+    for (const column of group.benchmarks) top = Math.max(top, column.q3, column.error);
+  }
+  return roundUp4(top);
+}
+
+// How many of the ascending launch errors `sorted` lie beyond the trimmed
+// axis: {above: those over `top`, below: those under WEIGHTED_FLOOR}.
+export function launchesBeyond(sorted, top) {
+  const firstWhere = (inside) => {
+    let low = 0,
+      high = sorted.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (inside(sorted[middle])) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+  return {
+    above: sorted.length - firstWhere((value) => value <= top),
+    below: firstWhere((value) => value < WEIGHTED_FLOOR),
+  };
+}
+
+// The box plot of `values` as seaborn and matplotlib draw it: the quartiles
+// q1, median and q3 by linear interpolation (numpy's default), the whiskers
+// `lo` and `hi` at the least and most values within 1.5 IQR of the box (but
+// not inside it), and the `outliers` beyond those fences, ascending.
+export function boxStats(values) {
+  // One sort; `values` may be a Float64Array of every launch of a benchmark.
+  const sorted = Float64Array.from(values).sort();
+  const quantile = (p) => {
+    const position = (sorted.length - 1) * p;
+    const below = Math.floor(position);
+    const above = Math.min(below + 1, sorted.length - 1);
+    return sorted[below] + (sorted[above] - sorted[below]) * (position - below);
+  };
+  const q1 = quantile(0.25);
+  const q3 = quantile(0.75);
+  const reach = 1.5 * (q3 - q1);
+  // Sorted: the whiskers are the first and last values inside the fences.
+  let low = 0,
+    high = sorted.length - 1;
+  while (sorted[low] < q1 - reach) low++;
+  while (sorted[high] > q3 + reach) high--;
+  // Sparse values may leave the furthest one inside the fences within the
+  // box: the whisker then has no length rather than pointing into it.
+  // Outliers stay those beyond the fences.
+  const lo = Math.min(sorted[low], q1);
+  const hi = Math.max(sorted[high], q3);
+  return {
+    q1,
+    median: quantile(0.5),
+    q3,
+    lo,
+    hi,
+    outliers: [...sorted.subarray(0, low), ...sorted.subarray(high + 1)],
+  };
+}
+
+// Most outlier dots a benchmark's column draws, and most in a whole
+// summary. The second bounds a scope of many benchmarks: each then draws
+// fewer, but at least its two extremes.
+export const OUTLIER_DOTS = 200;
+export const OUTLIER_DOTS_TOTAL = 20_000;
+export const outlierDots = (columns) =>
+  Math.max(2, Math.min(OUTLIER_DOTS, Math.floor(OUTLIER_DOTS_TOTAL / Math.max(1, columns))));
+
+// Errors in a summary's `weighted` field, to four significant digits.
+export const compactError = (error) => Number(error.toPrecision(4));
+// The unit of the fourth significant digit of `value` > 0, and `value`
+// rounded up to four significant digits.
+const digit4 = (value) => Number('1e' + (Number(value.toExponential().split('e')[1]) - 3));
+const roundUp4 = (value) => {
+  const compact = compactError(value);
+  return compact >= value ? compact : compactError(compact + digit4(compact));
+};
+// A launch error of a box or an outlier, to four significant digits but on
+// the same side of the trimmed axis's edges (weightedTop, WEIGHTED_FLOOR,
+// both of four digits) as the error itself, so that the chart draws a launch
+// exactly when its counts leave it inside: rounding past an edge gives the
+// nearest four-digit value on the error's side instead.
+const compactLaunch = (error, top) => {
+  const compact = compactError(error);
+  if (error > top && compact <= top) return compactError(top + digit4(top));
+  if (error <= top && compact > top) return top;
+  if (error < WEIGHTED_FLOOR && compact >= WEIGHTED_FLOOR) return compactError(WEIGHTED_FLOOR - digit4(WEIGHTED_FLOOR) / 10);
+  return compact;
+};
+
 export const summaryLimits = {scurve: 1500, cdf: 1500, scatter: 3000};
 
 // Indices 0 and n - 1 plus evenly spaced ones, at most `limit` in total.
@@ -786,6 +1003,14 @@ function spaced(n, limit) {
 }
 
 function sampleSummary(pairs, units, limits) {
+  // No sample at all (the size checks at limit 0): nothing to sort.
+  if (!Object.values(limits).some(Boolean))
+    return {
+      samples: [],
+      scurve: {sample: [], rank: []},
+      cdf: {sample: [], rank: []},
+      scatter: Object.fromEntries(Array.from(units.keys(), (unit) => [unit, []])),
+    };
   const samples = new Map();
   const add = (pair) => {
     if (!samples.has(pair)) samples.set(pair, samples.size);
@@ -910,7 +1135,7 @@ function scopePairs({rows, benchmarks, groups, overview}) {
     }
     return {plots, samples};
   };
-  return {pairs, relabeled, seriesList, benchmarkList, pairList, columns};
+  return {pairs, relabeled, seriesList, benchmarkList, pairList, columns, groupIndex};
 }
 
 // Every comparison of one scope (same input as buildSummary) in the
@@ -936,15 +1161,40 @@ export function buildPairs(input) {
 // The summary of one scope in the hosted format: exact statistics over every
 // comparison, charts from a deterministic sample. `rows` are data.json points
 // of the scope, each with a `plot` id; `groups` is [[id, key, name]] of the
-// scope's groups. Returns `sample(limits)`, which assembles the summary with at
-// most `limits` sampled comparisons per chart; the exact part is computed once
-// and is the same for every limit. `plots[id][2]` holds the row's
+// scope's groups. Returns `sample(limits)`, which assembles the summary with
+// at most `limits` sampled comparisons per chart; the exact part is computed
+// once and is the same for every limit. `plots[id][2]` holds the row's
 // non_scaling_params, or null when the rows carry none (the API fills them in),
 // and `plots[id][3]` its launch kernel, or null for points without `launch`.
 export function buildSummary(input) {
   const {groups, overview} = input;
-  const {pairs, relabeled, seriesList, benchmarkList, pairList, columns} =
+  const {pairs, relabeled, seriesList, benchmarkList, pairList, columns, groupIndex} =
     scopePairs(input);
+  // The weighted error of each group (weightedAccuracy): [group index,
+  // error, benchmarks], each benchmark [benchmark index, error, series
+  // count, launch count, q1, median, q3, lo, hi, outliers, above, below],
+  // and the trimmed axis's top edge, `weighted_top`. A row's `series` (the
+  // server's id of its parameter set) groups its plots, else its plot alone.
+  const {top: weightedTopEdge, groups: weightedGroups} = weightedAccuracy(
+    pairs,
+    (pair) => pair.point.series ?? pair.point.plot,
+    groups.map(([, key]) => key),
+  );
+  const launch = (error) => compactLaunch(error, weightedTopEdge);
+  const weighted = weightedGroups.map(({group, error, benchmarks}) => [
+    groupIndex.get(group),
+    compactError(error),
+    benchmarks.map((one) => [
+      benchmarkList.of(one.benchmark),
+      ...[one.error].map(compactError),
+      one.count,
+      one.launches,
+      ...[one.q1, one.median, one.q3, one.lo, one.hi].map(launch),
+      one.outliers.map(launch),
+      one.above,
+      one.below,
+    ]),
+  ]);
   const units = Map.groupBy(pairs, (pair) => pair.unit);
   const scatterStats = Array.from(units, ([unit, unitPairs]) => [
     unit,
@@ -996,6 +1246,8 @@ export function buildSummary(input) {
         ]),
       ),
       benchmark_stats: benchmarkStats,
+      weighted,
+      weighted_top: weightedTopEdge,
     };
   };
   return assemble;
@@ -1085,4 +1337,40 @@ export function summaryCharts(summary) {
       pairs: chart.sample.map((sample) => pairs[sample]),
     })),
   };
+}
+
+// The weighted errors of a summary, or of comparisons in the file viewer
+// (weightedFromPairs), for the weighted chart: for each group {group (its
+// key), error, benchmarks}, each benchmark {benchmark, error, count,
+// launches, q1, median, q3, lo, hi, outliers, above, below}, and `top`,
+// the trimmed axis's top edge (weightedAccuracy).
+export function weightedCharts(summary) {
+  const {groups, benchmarks} = summary;
+  return {
+    top: summary.weighted_top ?? null,
+    groups: (summary.weighted ?? []).map(([group, error, list]) => ({
+      group: groups[group][1],
+      error,
+      benchmarks: list.map(
+        ([benchmark, benchmarkError, count, launches, q1, median, q3, lo, hi, outliers, above, below]) => ({
+          benchmark: benchmarks[benchmark],
+          error: benchmarkError,
+          count,
+          launches,
+          q1,
+          median,
+          q3,
+          lo,
+          hi,
+          outliers,
+          above,
+          below,
+        }),
+      ),
+    })),
+  };
+}
+
+export function weightedFromPairs(pairs, groupOrder) {
+  return weightedAccuracy(pairs, (pair) => plotKey(pair.point.non_scaling_params ?? {}), groupOrder);
 }

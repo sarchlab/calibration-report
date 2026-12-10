@@ -272,6 +272,7 @@ export function Report({snapshot, revision = 0, waiting = false}) {
               pairs={groupPairs}
               scope={group}
               groups={report.groups}
+              named={overview && overviewKeys.size > 1}
               theme={theme}
               preferences={preferences}
               setPreference={setPreference}

@@ -1,7 +1,7 @@
 // Which groups the Overview summary covers, shared by both viewers.
 import {Button} from '@mantine/core';
 import {useCallback, useMemo, useState} from 'react';
-import {MAX_SELECTABLE_GROUPS, defaultGroups} from './model.js';
+import {MAX_SELECTABLE_GROUPS} from './model.js';
 
 // A run offers the choice when it has a headline group and 2 to
 // MAX_SELECTABLE_GROUPS groups; any other run has only its default Overview.
@@ -10,14 +10,15 @@ const selectable = (groups) =>
   groups.length <= MAX_SELECTABLE_GROUPS &&
   groups.some(({headline}) => headline);
 
-// The keys of the selected `groups` ([{key, name, headline}]): the default
-// groups until the viewer toggles one, and always at least one. The choice
-// lasts while the page is open. Returns [selected, toggle].
+// The keys of the selected `groups` ([{key, name, headline}]): all groups
+// until the viewer toggles one, and always at least one. The choice lasts
+// while the page is open. (A project page's run cards and trend use the
+// headline groups, defaultGroups.) Returns [selected, toggle].
 export function useOverviewGroups(groups) {
   const [choice, setChoice] = useState(null);
   const selected = useMemo(() => {
     const chosen = selectable(groups) ? groups.filter(({key}) => choice?.includes(key)) : [];
-    return new Set((chosen.length ? chosen : defaultGroups(groups)).map(({key}) => key));
+    return new Set((chosen.length ? chosen : groups).map(({key}) => key));
   }, [groups, choice]);
   const toggle = useCallback(
     (key) => {

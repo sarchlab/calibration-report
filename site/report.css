@@ -162,6 +162,18 @@ a { color: var(--link); text-underline-offset: 3px; }
 .summary-charts figure { margin: 0; }
 .summary-charts figcaption { font-weight: 650; }
 .summary-note { font-size: 12px; color: var(--muted); margin: 5px 0; }
+.summary-charts .weighted-chart { grid-column: 1 / -1; }
+.weighted-legend { display: flex; flex-wrap: wrap; gap: 2px 12px; padding: 0; margin: 4px 0 6px; list-style: none; color: var(--secondary); font-size: 11px; }
+.weighted-legend .key { width: 12px; height: 12px; margin-right: 4px; vertical-align: middle; }
+.weighted-legend .key.wide { width: 22px; }
+.weighted-scroll { overflow-x: auto; }
+.weighted-plot { position: relative; }
+.weighted-plot svg { display: block; }
+.weighted-tick { font-size: 11px; font-variant-numeric: tabular-nums; }
+.weighted-tick.active { font-weight: 700; }
+.weighted-hover { fill: var(--track); }
+.run-trend-tooltip.weighted-tooltip { transform: none; min-width: 140px; width: max-content; max-width: 190px; }
+.weighted-column { cursor: pointer; }
 .sample-note { text-align: right; }
 .empty-sample { display: grid; place-items: center; min-height: 120px; border: 1px dashed var(--divider); border-radius: 6px; }
 

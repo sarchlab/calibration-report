@@ -1,5 +1,9 @@
 import {
+  CDF_SHARE,
+  TRIM_FLOOR,
   comparisonPairs,
+  rankAt,
+  rankQuantile,
   displayUnit,
   preferErrorLog,
   preferLogScale,
@@ -315,23 +319,9 @@ export function cdfAxis(pairs, preferLog) {
   return {sorted, errors, log, left, right};
 }
 
-// Quantiles and counts from `sorted` comparisons (ascending by `value`): a
-// sampled pair carries its `rank` among all `total` comparisons (the count
-// of comparisons up to it), an unsampled one is ranked by position. A
-// sample keeps the smallest and largest comparison (ranks 1 and total).
-const rankAt = (sorted, i) => sorted[i].rank ?? i + 1;
-// The value at quantile `q`: the value where the rank reaches q·total,
-// interpolated linearly between neighbouring pairs.
-export function rankQuantile(sorted, value, q, total = sorted.length) {
-  const target = q * total;
-  const i = sorted.findIndex((pair, j) => rankAt(sorted, j) >= target);
-  if (i < 0) return value(sorted.at(-1));
-  // A known rank gives its own value: interpolation could round it off.
-  if (i === 0 || rankAt(sorted, i) === target) return value(sorted[i]);
-  const [r0, r1] = [rankAt(sorted, i - 1), rankAt(sorted, i)];
-  const [v0, v1] = [value(sorted[i - 1]), value(sorted[i])];
-  return v0 + ((target - r0) / (r1 - r0)) * (v1 - v0);
-}
+// rankQuantile is in model.js, which the weighted chart's trimmed edge
+// shares with the server.
+export {rankQuantile};
 // How many comparisons have a value below `edge` (`strict`) or at most
 // `edge`. Pairs give exact counts; only the unsampled ranks between the last
 // pair inside and the first pair outside are estimated, by where `edge`
@@ -354,8 +344,7 @@ export function countUpTo(sorted, value, edge, strict = false, total = sorted.le
 // CDF's 98th) and 100% error, but never past the data. Points beyond are
 // clipped off, with a note of the share beyond.
 export const SCURVE_TAIL = 0.01;
-export const CDF_SHARE = 0.98;
-export const TRIM_FLOOR = 100;
+export {CDF_SHARE, TRIM_FLOOR};
 
 // The S-curve's trimmed signed-error range, or null for under 3 cases.
 export function scurveTrim(pairs, total = pairs.length) {

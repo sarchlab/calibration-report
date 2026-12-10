@@ -162,7 +162,7 @@ test('manual pagination cancels an unresolved file chart link during live update
   }
 });
 
-test('the file Overview covers the headline groups until its toggles change', () => {
+test('the file Overview covers every group until its toggles change', () => {
   const original = fixture(1, 2);
   original.report.groups.b.headline = true;
   // A third group without comparisons.
@@ -171,6 +171,11 @@ test('the file Overview covers the headline groups until its toggles change', ()
   const row = () => within(screen.getByRole('group', {name: 'Groups in the summary'}));
   const button = (name) => row().getByRole('button', {name});
   const pressed = () => row().getAllByRole('button').map((b) => b.getAttribute('aria-pressed'));
+  // Every group starts selected, headline or not.
+  expect(pressed()).toEqual(['true', 'true', 'true']);
+  expect(screen.getByText('4 paired measurements')).toBeTruthy();
+  fireEvent.click(button('Device A'));
+  fireEvent.click(button('Device C'));
   expect(pressed()).toEqual(['false', 'true', 'false']);
   expect(screen.getByText('2 paired measurements')).toBeTruthy();
   fireEvent.click(button('Device B'));

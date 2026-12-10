@@ -1060,6 +1060,7 @@ export function HostedReport({runKey}) {
                 loadPairs={loadPairs}
                 scope={group}
                 groups={report.groups}
+                named={group === null && overviewKeys.size > 1}
                 theme={theme}
                 preferences={preferences}
                 setPreference={setPreference}
