@@ -167,13 +167,15 @@ export function percentileRanks(pairs) {
 
 // Pearson's correlation of `xs` and `ys`, or null for under two values or
 // an axis without spread (all its values equal, detected exactly). Each axis
-// is scaled by its largest magnitude and centred on its first value before
-// the mean, so a huge or tiny scale neither overflows nor underflows and
-// large raw values keep their precision; r = cov / (√vx · √vy).
+// is first scaled by a power of two near its largest magnitude, which is
+// exact, so a huge or tiny scale neither overflows nor underflows, then
+// centred on its first value, exact for nearby values, so closely spaced
+// values keep their differences; r = cov / (√vx · √vy).
 export function pearson(xs, ys) {
   const count = xs.length;
   if (count < 2) return null;
-  // The axis scaled into [−1, 1] and centred on its first value, or null.
+  // The axis scaled to magnitudes below 2 and centred on its first value,
+  // or null.
   const prepare = (values) => {
     let min = values[0],
       max = values[0];
@@ -182,10 +184,13 @@ export function pearson(xs, ys) {
       if (values[i] > max) max = values[i];
     }
     if (!(max > min) || !Number.isFinite(min) || !Number.isFinite(max)) return null;
-    const scale = Math.max(Math.abs(min), Math.abs(max));
-    const reference = values[0] / scale;
+    // 2^-k in two factors, each finite even for subnormal or huge values.
+    const k = Math.floor(Math.log2(Math.max(Math.abs(min), Math.abs(max))));
+    const a = 2 ** -Math.trunc(k / 2);
+    const b = 2 ** -(k - Math.trunc(k / 2));
+    const reference = values[0] * a * b;
     const centred = new Float64Array(count);
-    for (let i = 0; i < count; i++) centred[i] = values[i] / scale - reference;
+    for (let i = 0; i < count; i++) centred[i] = values[i] * a * b - reference;
     return centred;
   };
   const x = prepare(xs);
@@ -215,16 +220,23 @@ export function pearson(xs, ys) {
   return Math.max(-1, Math.min(1, covariance / denominator));
 }
 
+// The natural log of positive `value` relative to positive `reference`,
+// ln(value / reference), precise when the two are close: Pearson's r is
+// the same for any log base and reference, and absolute logs of close
+// values could round to one number.
+const relativeLog = (value, reference) =>
+  Math.abs(value - reference) <= reference / 2
+    ? Math.log1p((value - reference) / reference)
+    : Math.log(value) - Math.log(reference);
+
 // Pearson's r of the measured and simulated values of `pairs`: [of their
-// log10, of the raw values]. The log one skips non-positive values, which
+// logs, of the raw values]. The log one skips non-positive values, which
 // comparisonPairs never pairs anyway.
 export function pearsonCorrelations(pairs) {
   const positive = pairs.filter((pair) => pair.actual > 0 && pair.prediction > 0);
+  const logs = (key) => positive.map((pair) => relativeLog(pair[key], positive[0][key]));
   return [
-    pearson(
-      positive.map((pair) => Math.log10(pair.actual)),
-      positive.map((pair) => Math.log10(pair.prediction)),
-    ),
+    pearson(logs('actual'), logs('prediction')),
     pearson(
       pairs.map((pair) => pair.actual),
       pairs.map((pair) => pair.prediction),

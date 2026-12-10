@@ -190,6 +190,25 @@ describe('Pearson correlation', () => {
     expect(pearson([1e9 + 1, 1e9 + 2, 1e9 + 3, 1e9 + 4], [2, 4, 5, 9])).toBeCloseTo(11 / Math.sqrt(130), 6);
   });
 
+  test('closely spaced values keep their differences, raw and log', () => {
+    // A constant offset keeps r = 1 exactly in value terms.
+    const measured = [1e9 + 1, 1e9 + 2, 1e9 + 3, 1e9 + 5];
+    // Scaling before centring gave 0.9999999999999994.
+    expect(pearson(measured, measured.map((v) => v + 7))).toBe(1);
+    const offset = pearsonCorrelations(measured.map((actual) => ({actual, prediction: actual + 7})));
+    expect(offset[1]).toBe(1);
+    // Identical series of distinct values a few ulps apart: absolute log10
+    // values round together (no spread), relative logs keep them apart.
+    const close = [0, 1, 3, 4].map((k) => 12345.678 * (1 + k * 2.3e-16));
+    expect(new Set(close).size).toBe(4);
+    expect(new Set(close.map(Math.log10)).size).toBe(1);
+    const [log, raw] = pearsonCorrelations(close.map((v) => ({actual: v, prediction: v})));
+    expect(log).toBeCloseTo(1, 9);
+    expect(raw).toBeCloseTo(1, 9);
+    // Truly equal values still have no spread.
+    expect(pearsonCorrelations([5, 5, 5].map((actual, i) => ({actual, prediction: i + 1})))).toEqual([null, null]);
+  });
+
   test('the log version skips non-positive values', () => {
     const [log, raw] = pearsonCorrelations([
       {actual: 0, prediction: 50},
