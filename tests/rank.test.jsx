@@ -167,6 +167,29 @@ describe('Pearson correlation', () => {
     expect(pearson([1e9, 2e9, 3e9], [3e9, 6e9, 9e9])).toBe(1);
   });
 
+  test('an axis of repeated values has no correlation, raw or log', () => {
+    // 0.1 · 3 does not average back to 0.1 exactly.
+    expect(pearson([0.1, 0.1, 0.1], [1, 2, 4])).toBeNull();
+    expect(pearson([1, 2, 4], [0.1, 0.1, 0.1])).toBeNull();
+    const constant = [0.3, 0.7, 1.9, 5.5].map((prediction) => ({actual: 0.1, prediction}));
+    expect(pearsonCorrelations(constant)).toEqual([null, null]);
+    // Repeated log values: log10(3) is inexact, the same each time.
+    const logConstant = [3, 3, 3, 3].map((actual, i) => ({actual, prediction: 10 + i ** 2}));
+    expect(pearsonCorrelations(logConstant)[0]).toBeNull();
+  });
+
+  test('huge and tiny scales neither overflow nor underflow', () => {
+    const xs = [1, 2, 3, 5];
+    for (const scale of [1e150, 1e-150, 1e300, 1e-300]) {
+      expect(pearson(xs.map((x) => x * scale), xs.map((x) => 3 * x * scale))).toBeCloseTo(1, 12);
+      expect(pearson(xs.map((x) => x * scale), xs.map((x) => -x * scale))).toBeCloseTo(-1, 12);
+      expect(pearson([1, 2, 3, 4].map((x) => x * scale), [2, 4, 5, 9].map((y) => y * scale)))
+        .toBeCloseTo(11 / Math.sqrt(130), 12);
+    }
+    // Large values close together keep their precision.
+    expect(pearson([1e9 + 1, 1e9 + 2, 1e9 + 3, 1e9 + 4], [2, 4, 5, 9])).toBeCloseTo(11 / Math.sqrt(130), 6);
+  });
+
   test('the log version skips non-positive values', () => {
     const [log, raw] = pearsonCorrelations([
       {actual: 0, prediction: 50},
@@ -242,6 +265,23 @@ describe('rank chart drawing', () => {
       });
     }
     expect(zoomAxes.rank).toEqual(['x', 'y']);
+  });
+
+  test('zoomed percent ticks keep distinct labels', () => {
+    const canvas = document.createElement('canvas');
+    const theme = {grid: '#ddd', label: '#333', reference: '#555', palette: ['#078'], roles: new Map()};
+    for (const view of [{x: [40, 41], y: [40.01, 40.03]}, {x: [0, 100], y: [10, 12]}]) {
+      const {axes} = drawChart(canvas, {kind: 'rank', pairs: ranked, colors: new Map()}, theme, {}, {view});
+      for (const axis of [axes.x, axes.y]) {
+        const labels = axis.ticks.map((tick) => tick.label);
+        expect(labels.length).toBeGreaterThan(2);
+        expect(new Set(labels).size).toBe(labels.length);
+      }
+    }
+    const {axes} = drawChart(canvas, {kind: 'rank', pairs: ranked, colors: new Map()}, theme, {},
+      {view: {x: [40, 41], y: [0, 100]}});
+    expect(axes.x.ticks.map((tick) => tick.label)).toEqual(['40.0%', '40.2%', '40.4%', '40.6%', '40.8%', '41.0%']);
+    expect(axes.y.ticks.map((tick) => tick.label)).toContain('100%');
   });
 
   test('`shown` points are drawn over the same axes', () => {

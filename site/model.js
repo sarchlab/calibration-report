@@ -166,15 +166,36 @@ export function percentileRanks(pairs) {
 }
 
 // Pearson's correlation of `xs` and `ys`, or null for under two values or
-// zero variance. Two passes, so large raw values keep their precision.
+// an axis without spread (all its values equal, detected exactly). Each axis
+// is scaled by its largest magnitude and centred on its first value before
+// the mean, so a huge or tiny scale neither overflows nor underflows and
+// large raw values keep their precision; r = cov / (√vx · √vy).
 export function pearson(xs, ys) {
   const count = xs.length;
   if (count < 2) return null;
+  // The axis scaled into [−1, 1] and centred on its first value, or null.
+  const prepare = (values) => {
+    let min = values[0],
+      max = values[0];
+    for (let i = 1; i < count; i++) {
+      if (values[i] < min) min = values[i];
+      if (values[i] > max) max = values[i];
+    }
+    if (!(max > min) || !Number.isFinite(min) || !Number.isFinite(max)) return null;
+    const scale = Math.max(Math.abs(min), Math.abs(max));
+    const reference = values[0] / scale;
+    const centred = new Float64Array(count);
+    for (let i = 0; i < count; i++) centred[i] = values[i] / scale - reference;
+    return centred;
+  };
+  const x = prepare(xs);
+  const y = prepare(ys);
+  if (!x || !y) return null;
   let xMean = 0,
     yMean = 0;
   for (let i = 0; i < count; i++) {
-    xMean += xs[i];
-    yMean += ys[i];
+    xMean += x[i];
+    yMean += y[i];
   }
   xMean /= count;
   yMean /= count;
@@ -182,13 +203,13 @@ export function pearson(xs, ys) {
     xVariance = 0,
     yVariance = 0;
   for (let i = 0; i < count; i++) {
-    const x = xs[i] - xMean;
-    const y = ys[i] - yMean;
-    covariance += x * y;
-    xVariance += x * x;
-    yVariance += y * y;
+    const dx = x[i] - xMean;
+    const dy = y[i] - yMean;
+    covariance += dx * dy;
+    xVariance += dx * dx;
+    yVariance += dy * dy;
   }
-  const denominator = Math.sqrt(xVariance * yVariance);
+  const denominator = Math.sqrt(xVariance) * Math.sqrt(yVariance);
   if (!(denominator > 0) || !Number.isFinite(denominator)) return null;
   // Rounding may carry |r| just past 1.
   return Math.max(-1, Math.min(1, covariance / denominator));

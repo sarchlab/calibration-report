@@ -1036,15 +1036,32 @@ export function drawChart(
   // and simulated values (measuredPercentile, simulatedPercentile) among
   // all comparisons of its unit, on linear 0–100% axes.
   function rankScatter(pairs, colors, shown = pairs) {
-    const percent = (value) => percentNumber.format(value) + '%';
+    // Percent ticks with as many decimals as their spacing needs, so a
+    // close zoom keeps its labels distinct.
+    const percentAxis = () => {
+      let format = percentNumber;
+      return {
+        values: (min, max, count) => {
+          const ticks = linearTicks(min, max, count);
+          const step = ticks.length > 1 ? ticks[1] - ticks[0] : 0;
+          const digits = step > 0 ? Math.min(20, Math.max(0, -Math.floor(Math.log10(step) + 1e-9))) : 0;
+          format = new Intl.NumberFormat('en-US', {
+            minimumFractionDigits: digits,
+            maximumFractionDigits: digits,
+          });
+          return ticks;
+        },
+        format: (value) => format.format(value) + '%',
+      };
+    };
     const chart = summaryAxes(
       'Percentile rank of measured versus simulated values, linear X and Y axes from 0% to 100%',
       'Measured percentile rank',
       'Simulated percentile rank',
       [0, 100],
       [0, 100],
-      {format: percent},
-      {format: percent},
+      percentAxis(),
+      percentAxis(),
     );
     referenceLine(chart, 0, 0, 100, 100);
     for (const pair of shown)
