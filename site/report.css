@@ -85,6 +85,10 @@ h1 { font-size: clamp(26px, 4vw, 40px); line-height: 1.13; letter-spacing: -.04e
 .report-data-link { flex: none; }
 .live-badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 20px; background: var(--live-surface); color: var(--live-text); font-weight: 700; }
 .live-badge[hidden] { display: none; }
+.run-status-anchor { position: relative; display: inline-flex; }
+.run-status[tabindex] { cursor: help; }
+.run-status-tip { position: absolute; top: calc(100% + 6px); left: 0; z-index: 20; width: max-content; max-width: 260px; padding: 4px 8px; border-radius: 6px; background: var(--text); color: var(--surface); font-size: 12px; font-weight: 500; line-height: 1.35; text-transform: none; letter-spacing: normal; visibility: hidden; opacity: 0; transition: opacity .12s; pointer-events: none; }
+.run-status-anchor:hover .run-status-tip, .run-status:focus-visible + .run-status-tip, .run-status:focus + .run-status-tip { visibility: visible; opacity: 1; }
 .live-dot { width: 8px; height: 8px; background: var(--live-dot); border-radius: 50%; animation: breathe 2s ease-in-out infinite; }
 @keyframes breathe {
   0%, 100% { opacity: .55; box-shadow: 0 0 0 0 color-mix(in srgb, var(--live-dot) 45%, transparent); }

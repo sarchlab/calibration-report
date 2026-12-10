@@ -390,6 +390,8 @@ afterEach(() => {
 });
 
 const mount = (element) => render(<MantineProvider>{element}</MantineProvider>);
+// A status badge's tooltip text, through its aria-describedby.
+const tip = (badge) => document.getElementById(badge.getAttribute('aria-describedby'))?.textContent ?? null;
 
 test('projects link to their own run list', async () => {
   stubApi({revision: 1});
@@ -412,7 +414,7 @@ test('a failed hosted run shows finished, with how it ended, and no failure badg
   await screen.findByText('Overview · Accuracy summary');
   const badge = document.querySelector('.report-header .run-status');
   expect(badge.textContent).toBe('finished');
-  expect(badge.getAttribute('title')).toBe('Workflow reported a failed job');
+  expect(tip(badge)).toBe('Workflow reported a failed job');
   expect(document.querySelectorAll('.report-header .run-status')).toHaveLength(1);
   // A failed run may be reopened: Refresh stays.
   expect(screen.getByRole('button', {name: 'Refresh'})).toBeTruthy();
@@ -438,7 +440,7 @@ describe('a refreshed manifest of the same revision', () => {
     Object.assign(state, {status: 'finished', ended: 'stale'});
     fireEvent.click(screen.getByRole('button', {name: 'Refresh'}));
     await waitFor(() => expect(badge().textContent).toBe('finished'));
-    expect(badge().getAttribute('title')).toBe('No new data since ' + new Date(written).toLocaleString());
+    expect(tip(badge())).toBe('No new data since ' + new Date(written).toLocaleString());
     expect(live()).toBe(false);
   });
 
@@ -455,9 +457,23 @@ describe('a refreshed manifest of the same revision', () => {
     Object.assign(state, {updatedAt: beat, status: 'running', ended: null});
     fireEvent.click(screen.getByRole('button', {name: 'Refresh'}));
     await waitFor(() => expect(badge().textContent).toBe('running'));
-    expect(badge().getAttribute('title')).toBe('Last data ' + new Date(beat).toLocaleString());
+    expect(tip(badge())).toBe('Last data ' + new Date(beat).toLocaleString());
     await waitFor(() => expect(live()).toBe(true));
   });
+});
+
+test('a legacy manifest without a status, quiet for over a day, shows finished without live progress', async () => {
+  // No `status` and the fixture's stale `report.live: true`: the status is
+  // worked out once, and the badge and the progress card agree.
+  const written = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+  stubApi({revision: 1, updatedAt: written, computedAt: written,
+    pointProgress: {total: 24, completed: 12, running: 2, failed: 0, queued: 10}});
+  mount(<HostedReport runKey="demo" />);
+  await screen.findByText('Overview · Accuracy summary');
+  const badge = document.querySelector('.report-header .run-status');
+  expect(badge.textContent).toBe('finished');
+  expect(tip(badge)).toBe('No new data since ' + new Date(written).toLocaleString());
+  expect(document.querySelector('.live-progress')).toBeNull();
 });
 
 test('a project card shows a stale running run as finished', async () => {
@@ -466,7 +482,7 @@ test('a project card shows a stale running run as finished', async () => {
   await screen.findByRole('link', {name: 'Hosted fixture'});
   const badge = document.querySelector('.run-card .run-status');
   expect(badge.textContent).toBe('finished');
-  expect(badge.getAttribute('title')).toMatch(/^No new data since /);
+  expect(tip(badge)).toMatch(/^No new data since /);
 });
 
 test('the persistent settings menu contains the theme choice', async () => {

@@ -947,6 +947,11 @@ export function HostedReport({runKey}) {
         </p>
       </main>
     );
+  // What the run shows, resolved once (a legacy manifest has no `status`):
+  // the header badge and the progress card agree. Polling keys off the
+  // stored state.
+  const run = withRunStatus(manifest);
+  const live = run.status === 'running';
   const {report, progress} = manifest;
   // Derived from the run's points (§5) once a summary has it. The stored
   // progress, which counts configurations, is never shown as counts.
@@ -980,7 +985,7 @@ export function HostedReport({runKey}) {
         {manifest.project && <ReportBreadcrumb project={manifest.project} title={report.title} />}
         <ReportHeader
           report={report}
-          run={withRunStatus(manifest)}
+          run={run}
           actions={<DownloadCsv key={manifest.id} runKey={runKey} manifest={manifest} />}
           status={
             error
@@ -1006,7 +1011,7 @@ export function HostedReport({runKey}) {
               unsuccessful: derived.failed,
               started_at: progress?.started_at,
             }}
-            live={report.live === true}
+            live={live}
             unit="points"
           />
         ) : (
@@ -1014,7 +1019,7 @@ export function HostedReport({runKey}) {
             loading={scope !== null && !received && !summaryError}
             total={progress?.points ?? progress?.total ?? 0}
             startedAt={progress?.started_at}
-            live={report.live === true}
+            live={live}
             retry={scope !== null && summaryError ? retrySummary : null}
           />
         )}
