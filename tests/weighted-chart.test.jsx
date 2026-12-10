@@ -305,6 +305,70 @@ test('a modified click on a column is left to the browser', () => {
   expect(window.location.hash).toBe('');
 });
 
+test('names with spaces never share a column key', () => {
+  // "a b" + "c" and "a" + "b c" read alike when joined by a space.
+  const group = (key, benchmark, error) => ({group: key, error, benchmarks: [column(benchmark, [error])]});
+  const keys = (first, second) => [group('a b', 'c', first), group('a', 'b c', second)];
+  const named = (data) => (
+    <MantineProvider>
+      <WeightedChart data={data} count={2} groupName={groupName} named scope={null} theme={theme} />
+    </MantineProvider>
+  );
+  const view = render(named(keys(10, 20)));
+  const labels = () => dots().map((link) => link.getAttribute('aria-label'));
+  expect(labels()).toEqual(['a · b c: 20% over 1 series', 'a b · c: 10% over 1 series']);
+  // Reordered by a live update: still one link each.
+  view.rerender(named(keys(30, 20)));
+  expect(labels()).toEqual(['a b · c: 30% over 1 series', 'a · b c: 20% over 1 series']);
+  expect(document.querySelectorAll('.weighted-column')).toHaveLength(2);
+});
+
+test('errors two orders of magnitude apart choose a log axis, even when few', () => {
+  const {container} = render(
+    chart({group: 'a', error: 25.05, benchmarks: [column('big', [50]), column('small', [0.1])]}),
+  );
+  const ticks = [...container.querySelectorAll('.weighted-plot svg > g > text')].map((t) => t.textContent);
+  expect(ticks).toEqual(['0.1%', '1%', '10%', '100%']);
+  // The small benchmark sits on its decade, not on the floor of the plot.
+  const [big, small] = dots().map((link) => num(link.querySelector(':scope > circle'), 'cy'));
+  const grid = [...container.querySelectorAll('.weighted-plot svg > g > line')].map((line) => num(line, 'y1'));
+  expect(small).toBeCloseTo(Math.max(...grid), 9);
+  expect(big).toBeLessThan(small);
+});
+
+test('the tooltip stays within the visible part of a scrolled plot', () => {
+  // 60 columns at the minimum band scroll; the view shows 300px of them.
+  const data = {group: 'a', error: 10, benchmarks: Array.from({length: 60}, (_, i) => column('b' + i, [60 - i]))};
+  const {container} = render(chart(data));
+  const view = container.querySelector('.weighted-scroll');
+  Object.defineProperty(view, 'clientWidth', {configurable: true, value: 300});
+  const width = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
+  Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {configurable: true, get: () => 150});
+  try {
+    const place = (scroll, index) => {
+      view.scrollLeft = scroll;
+      fireEvent.scroll(view);
+      fireEvent.focus(dots()[index]);
+      const left = parseFloat(container.querySelector('.weighted-tooltip').style.left);
+      fireEvent.blur(dots()[index]);
+      return left;
+    };
+    const centers = dots().map((link) => num(link.querySelector(':scope > circle'), 'cx'));
+    // A column near the right edge of the view: the tooltip turns left of it.
+    const right = centers.findIndex((cx) => cx > 500 + 280);
+    expect(place(500, right)).toBeCloseTo(centers[right] - 14 - 150, 9);
+    // A column scrolled out to the left: clamped to the view's left edge.
+    expect(place(500, 0)).toBe(504);
+    // And out to the right: clamped to its right edge.
+    expect(place(0, 59)).toBe(300 - 150 - 4);
+    // Within the view, right of its column.
+    const inside = centers.findIndex((cx) => cx > 520);
+    expect(place(500, inside)).toBeCloseTo(centers[inside] + 14, 9);
+  } finally {
+    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', width);
+  }
+});
+
 test('equal launches draw a flat box at their error', () => {
   render(chart({group: 'a', error: 4, benchmarks: [column('e', [4, 4, 4])]}));
   const [link] = dots();
@@ -329,5 +393,92 @@ test('exact matches sit at the floor of a log axis', () => {
   const box = link.querySelector('.weighted-box rect');
   expect(num(box, 'y') + num(box, 'height')).toBeCloseTo(floor, 9);
   expect(num(link.querySelectorAll('.weighted-box line')[1], 'y2')).toBeCloseTo(floor, 9);
+  // Below any log axis, they and 0.01% (3 decades under the dot's 123%)
+  // are launches beyond it: a triangle down at the floor.
+  expect(container.querySelectorAll('.weighted-beyond.below')).toHaveLength(1);
+  expect(container.querySelector('.weighted-beyond.above')).toBeNull();
+  fireEvent.mouseEnter(link);
+  expect(screen.getByRole('status').textContent).toContain('4 launches below the axis');
+  // The statistics are the true ones, not where the marks are clamped.
+  expect(screen.getByRole('status').textContent).toContain('Launch whiskers0% – ');
+});
+
+// Ticks, the plot's floor and top (the least and greatest grid lines' y),
+// and the column triangles of the chart in `container`.
+const axisOf = (container) => {
+  const grid = [...container.querySelectorAll('.weighted-plot svg > g > line')].map((line) => num(line, 'y1'));
+  return {
+    ticks: [...container.querySelectorAll('.weighted-plot svg > g > text')].map((t) => t.textContent),
+    floor: Math.max(...grid),
+    top: Math.min(...grid),
+    below: [...container.querySelectorAll('.weighted-beyond.below')],
+    above: [...container.querySelectorAll('.weighted-beyond.above')],
+  };
+};
+// The y of a triangle's tip: its third point (beyondMark).
+const tip = (path) => Number(path.getAttribute('d').split('L')[2].split(',')[1].replace('Z', ''));
+
+test('a log axis stops 3 decades below and 1 above the boxes and dots, marking launches beyond', () => {
+  // Box, whiskers and dot within 10%–15%; outliers at 0 and far below, and
+  // far above.
+  const middle = Array.from({length: 11}, (_, i) => 10 + i / 2);
+  const wide = {...column('wide', [0, 1e-7, 2e-7, ...middle, 1e5, 2e5]), error: 12};
+  // A sample of its outliers, as in a large summary: the counts still
+  // cover every launch.
+  wide.outliers = [0, 1e-7, 2e5];
+  const {container} = render(chart({group: 'a', error: 12, benchmarks: [wide]}));
+  const axis = axisOf(container);
+  // From 3 decades below 10% (not 1e-7%) to 1 above 15% (not 2e5%).
+  expect(axis.ticks).toEqual(['0.01%', '0.1%', '1%', '10%', '100%', '1000%']);
+  // Triangles at both edges, their tips on them, inert and of the box's color.
+  expect(axis.below).toHaveLength(1);
+  expect(axis.above).toHaveLength(1);
+  expect(tip(axis.below[0])).toBeCloseTo(axis.floor, 9);
+  expect(tip(axis.above[0])).toBeCloseTo(axis.top, 9);
+  expect(axis.below[0].getAttribute('fill')).toBe(theme.palette[0]);
+  expect(axis.below[0].closest('a')).toBeNull();
+  expect(axis.below[0].closest('[pointer-events="none"]')).not.toBeNull();
+  // The outliers beyond are not drawn one by one.
+  expect(container.querySelectorAll('.weighted-outliers circle')).toHaveLength(0);
+  // The legend explains the triangles.
+  expect(container.querySelector('.weighted-beyond-key').textContent).toBe('Launches beyond the axis');
+  // The tooltip has the true statistics and counts every launch beyond.
+  fireEvent.mouseEnter(dots()[0]);
+  const text = screen.getByRole('status').textContent;
+  expect(text).toContain('3 launches below the axis');
+  expect(text).toContain('2 launches above the axis');
+  expect(text).toContain('Launch whiskers10% – 15%');
+});
+
+test('one launch beyond the axis reads as one', () => {
+  const middle = Array.from({length: 11}, (_, i) => 10 + i);
+  const one = {...column('one', [...middle, 1e5]), error: 15};
+  render(chart({group: 'a', error: 15, benchmarks: [one]}));
+  fireEvent.mouseEnter(dots()[0]);
+  expect(screen.getByRole('status').textContent).toContain('1 launch above the axis');
+  expect(screen.getByRole('status').textContent).not.toContain('below the axis');
+});
+
+test('a log axis that fits every launch has no triangles', () => {
+  const {container} = render(
+    chart({group: 'a', error: 25.05, benchmarks: [column('big', [50]), column('small', [0.1, 0.2])]}),
+  );
+  const axis = axisOf(container);
+  expect(axis.ticks[0]).toBe('0.1%');
+  expect([axis.below, axis.above]).toEqual([[], []]);
+  expect(container.querySelector('.weighted-beyond-key')).toBeNull();
+  fireEvent.mouseEnter(dots()[1]);
+  expect(screen.getByRole('status').textContent).not.toContain('the axis');
+});
+
+test('a linear axis is never cut: from 0 over every launch', () => {
+  // A spread under two decades: linear.
+  const errors = [2, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 90];
+  const {container} = render(chart({group: 'a', error: 20, benchmarks: [column('s', errors)]}));
+  const axis = axisOf(container);
+  expect(axis.ticks[0]).toBe('0%');
+  expect(parseFloat(axis.ticks.at(-1))).toBeGreaterThanOrEqual(90);
+  expect([axis.below, axis.above]).toEqual([[], []]);
+  expect(container.querySelectorAll('.weighted-outliers circle')).toHaveLength(2);
 });
 

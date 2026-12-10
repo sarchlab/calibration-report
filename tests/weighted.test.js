@@ -6,6 +6,7 @@ import {
   outlierDots,
   comparisonPairs,
   boxStats,
+  launchDecades,
   weightedAccuracy,
   weightedCharts,
   weightedFromPairs,
@@ -120,10 +121,11 @@ test('the summary encodes the box plot of each benchmark compactly, as the file 
   const [first] = summary.weighted;
   expect(first[0]).toBe(0);
   // Series 12.35% and 20% (launches 10%, 30% and 12.35%): [benchmark,
-  // error, series, launches, q1, median, q3, lo, hi, outliers].
+  // error, series, launches, q1, median, q3, lo, hi, outliers, decades]:
+  // no exact match, 10% itself (key 2), and two between 10% and 100% (key 3).
   const [[benchmarkIndex, ...rest]] = first[2];
   expect(summary.benchmarks[benchmarkIndex]).toBe('a');
-  expect(rest).toEqual([16.17, 2, 3, 11.17, 12.35, 21.17, 10, 30, []]);
+  expect(rest).toEqual([16.17, 2, 3, 11.17, 12.35, 21.17, 10, 30, [], [0, 2, 1, 2]]);
   // No plots beyond the samples' (none here).
   expect(summary.plots).toEqual({});
   const file = weightedFromPairs(comparisonPairs(rows, benchmarks), ['g', 'h']);
@@ -176,19 +178,26 @@ test('a box plot has linearly interpolated quartiles, whiskers at 1.5 IQR and ou
   expect(box.q3).toBeCloseTo(11.75, 12);
   expect([box.lo, box.hi, box.outliers]).toEqual([3, 14, [-10, 40]]);
   // One series: everything is its error.
-  expect(boxStats([7])).toEqual({q1: 7, median: 7, q3: 7, lo: 7, hi: 7, outliers: []});
+  expect(boxStats([7])).toEqual({q1: 7, median: 7, q3: 7, lo: 7, hi: 7, outliers: [], decades: [0, 1, 1]});
   // All equal: a flat box and no outliers.
-  expect(boxStats([4, 4, 4, 4])).toEqual({q1: 4, median: 4, q3: 4, lo: 4, hi: 4, outliers: []});
+  expect(boxStats([4, 4, 4, 4])).toEqual({q1: 4, median: 4, q3: 4, lo: 4, hi: 4, outliers: [], decades: [0, 1, 4]});
   // Exact matches are values like any other.
-  expect(boxStats([0, 0, 0, 1])).toEqual({q1: 0, median: 0, q3: 0.25, lo: 0, hi: 0.25, outliers: [1]});
+  expect(boxStats([0, 0, 0, 1])).toEqual({q1: 0, median: 0, q3: 0.25, lo: 0, hi: 0.25, outliers: [1], decades: [3, 0, 1]});
 });
 
 test('a whisker never points into the box, and outliers stay those beyond the fences', () => {
   // q3 = 40 is interpolated past every value inside the upper fence (88.75):
   // the upper whisker has no length, and 100 is an outlier.
-  expect(boxStats([0, 10, 20, 100])).toEqual({q1: 7.5, median: 15, q3: 40, lo: 0, hi: 40, outliers: [100]});
+  expect(boxStats([0, 10, 20, 100])).toEqual({q1: 7.5, median: 15, q3: 40, lo: 0, hi: 40, outliers: [100], decades: [1, 2, 1, 1, 1]});
   // The mirror image: q1 = 60, below every value inside the lower fence.
-  expect(boxStats([0, 80, 90, 100])).toEqual({q1: 60, median: 85, q3: 92.5, lo: 60, hi: 100, outliers: [0]});
+  expect(boxStats([0, 80, 90, 100])).toEqual({q1: 60, median: 85, q3: 92.5, lo: 60, hi: 100, outliers: [0], decades: [1, 3, 2, 1]});
+});
+
+test('launch counts by decade tell, exactly, how many lie beyond any power of ten', () => {
+  // Key 2k: 10^k itself; 2k + 1: between 10^k and 10^(k+1).
+  expect(launchDecades(Float64Array.from([0, 0, 0.001, 0.005, 1, 100, 250]))).toEqual([2, -6, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1]);
+  expect(launchDecades(Float64Array.from([0]))).toEqual([1]);
+  expect(launchDecades(new Float64Array(0))).toEqual([0]);
 });
 
 test('a benchmark with many outliers keeps exact statistics and draws a rank sample, extremes included', () => {

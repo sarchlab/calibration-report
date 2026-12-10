@@ -5,7 +5,7 @@
 // Overview ranks its selected groups' benchmarks together, as one suite.
 import {Paper} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
-import {useCallback, useMemo, useState} from 'react';
+import {useCallback, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {niceStep, tickLabel} from './ProjectRuns.jsx';
 import {benchmarkAnchor, SectionLink, summaryAnchor} from './ReportLinks.jsx';
 import {displayName, orderedMean, preferErrorLog} from './model.js';
@@ -22,28 +22,49 @@ const H = 284,
 
 export const formatError = (error) => +error.toPrecision(3) + '%';
 
-// The error axis shared by the groups `data`: linear from 0, or
-// logarithmic by decades when the errors spread over orders of magnitude
-// (preferErrorLog); exact matches sit at a log axis's floor.
-function errorAxis(data) {
+// The error axis shared by the groups `data`: linear from 0 over every
+// value, or logarithmic by decades when the errors spread over orders of
+// magnitude. A log axis spans the values too, but at most 3 decades below
+// the least box (Q1) or dot and 1 above the greatest box (Q3) or dot, so a
+// few extreme launches do not squeeze the boxes; `bounds` then holds its
+// least and greatest powers of ten, and launches beyond them (exact
+// matches always) are beyond the axis (beyondAxis). A dot or box at 0
+// sits at the floor.
+export function errorAxis(data) {
   const values = [];
   let max = 0,
-    least = Infinity;
+    least = Infinity,
+    fitMax = 0,
+    fitLeast = Infinity;
   const note = (value) => {
     values.push(value);
     if (value > max) max = value;
     if (value > 0 && value < least) least = value;
   };
+  // What the axis always shows: the dots, boxes and weighted error line.
+  const fit = (low, high = low) => {
+    if (high > fitMax) fitMax = high;
+    if (low > 0 && low < fitLeast) fitLeast = low;
+  };
   for (const group of data) {
     note(group.error);
+    fit(group.error);
     for (const column of group.benchmarks) {
       for (const value of [column.error, column.q1, column.median, column.q3, column.lo, column.hi, ...column.outliers])
         note(value);
+      fit(column.error);
+      fit(column.q1, column.q3);
     }
   }
-  if (max > 0 && preferErrorLog(values)) {
-    const low = Math.floor(Math.log10(least));
-    const high = Math.max(low + 1, Math.ceil(Math.log10(max)));
+  // Few values may not sway preferErrorLog, so errors two orders of
+  // magnitude apart also choose log here, lest the least sit on 0.
+  if (max > 0 && (preferErrorLog(values) || max / least >= 100)) {
+    const decade = (value, round) => round(Math.log10(value));
+    let low = decade(least, Math.floor);
+    if (fitLeast < Infinity) low = Math.max(low, decade(fitLeast, Math.floor) - 3);
+    let high = decade(max, Math.ceil);
+    if (fitMax > 0) high = Math.min(high, decade(fitMax, Math.ceil) + 1);
+    high = Math.max(low + 1, high);
     const ticks = [];
     for (let power = low; power <= high; power++)
       for (const m of high - low === 1 ? [1, 2, 5] : [1])
@@ -51,7 +72,8 @@ function errorAxis(data) {
     return {
       ticks,
       label: (tick) => +tick.toPrecision(3) + '%',
-      share: (value) => (Math.log10(Math.max(value, 10 ** low)) - low) / (high - low),
+      share: (value) => (Math.log10(Math.min(Math.max(value, 10 ** low), 10 ** high)) - low) / (high - low),
+      bounds: {low, high},
     };
   }
   const step = niceStep(max / 4);
@@ -63,7 +85,48 @@ function errorAxis(data) {
   };
 }
 
+// How many launches of `column` lie beyond the log `axis`, {below, above}
+// (none on a linear one), counted exactly from its `decades`. Without them
+// (an older summary) the box and outliers only tell whether any do: the
+// counts are then null or 0.
+export function beyondAxis(column, axis) {
+  if (!axis.bounds) return {below: 0, above: 0};
+  const {low, high} = axis.bounds;
+  if (column.decades) {
+    const [zeros, first, ...counts] = column.decades;
+    let below = zeros,
+      above = 0;
+    counts.forEach((count, i) => {
+      if (first + i < 2 * low) below += count;
+      else if (first + i > 2 * high) above += count;
+    });
+    return {below, above};
+  }
+  const values = [column.lo, column.hi, ...column.outliers];
+  return {
+    below: values.some((value) => !(value >= 10 ** low)) ? null : 0,
+    above: values.some((value) => value > 10 ** high) ? null : 0,
+  };
+}
+
+// Whether a column of the groups `data` has launches beyond its axis.
+const truncates = (data) => {
+  const axis = errorAxis(data);
+  return data.some((group) => group.benchmarks.some((column) => {
+    const {below, above} = beyondAxis(column, axis);
+    return below !== 0 || above !== 0;
+  }));
+};
+
+// A column's mark for launches beyond the axis: a small triangle, its tip
+// at the plot's `edge`, pointing down (`direction` 1) or up (-1) past it.
+const TRIANGLE = 3;
+const beyondMark = (cx, edge, direction) =>
+  `M${cx - TRIANGLE},${edge - direction * 1.5 * TRIANGLE}L${cx + TRIANGLE},${edge - direction * 1.5 * TRIANGLE}L${cx},${edge}Z`;
+
 const MAX_CHARS = 16;
+// A column's React key: names may hold any character.
+const columnKey = (column) => JSON.stringify([column.group, column.benchmark]);
 
 // The groups `data` as one suite: every benchmark (with its `group`) in one
 // list by decreasing error, ties by group order and then benchmark, and the
@@ -100,7 +163,8 @@ function layout(data, width, height) {
   const y = (value) => TOP + plotHeight * (1 - axis.share(value));
   const centers = columns.map((_, i) => left + band * (i + 0.5));
   const box = Math.min(band - 6, 24);
-  return {axis, error, columns, labels, left, W, band, box, plotHeight, y, centers};
+  const beyond = columns.map((column) => beyondAxis(column, axis));
+  return {axis, error, columns, labels, left, W, band, box, plotHeight, y, centers, beyond};
 }
 
 // The plot of the weighted chart (WeightedChart): in the card, `H` high
@@ -115,7 +179,7 @@ function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNa
   // The hovered column, {data, i}. It belongs to the data it was hovered
   // in, so new data (a live update may reorder or drop columns) shows none.
   const [hovered, setHover] = useState(null);
-  const {axis, error, columns, labels, left, W, band, box, plotHeight, y, centers} = useMemo(
+  const {axis, error, columns, labels, left, W, band, box, plotHeight, y, centers, beyond} = useMemo(
     () => layout(data, width, height),
     [data, width, height],
   );
@@ -123,11 +187,40 @@ function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNa
   const shown = hover === null ? null : columns[hover];
   const enter = (i) => () => setHover({data, i});
   const leave = () => setHover(null);
+  // The tooltip sits beside its column, within the visible part of the
+  // scrolled plot: right of the column if it fits, else left, else at the
+  // nearer edge. Placed once measured, and again as the plot scrolls.
+  const tip = useRef(null);
+  const view = useRef(null);
+  const measure = useCallback(
+    (node) => {
+      view.current = node;
+      ref(node);
+    },
+    [ref],
+  );
+  const [scrolled, setScrolled] = useState(0);
+  const [tipLeft, setTipLeft] = useState(null);
+  useLayoutEffect(() => {
+    if (hover === null || !tip.current || !view.current) return;
+    const {scrollLeft, clientWidth} = view.current;
+    const tipWidth = tip.current.offsetWidth;
+    const low = scrollLeft + 4;
+    const high = scrollLeft + clientWidth - tipWidth - 4;
+    const cx = centers[hover];
+    let x = cx + 14;
+    if (x > high) x = cx - 14 - tipWidth;
+    setTipLeft(Math.max(low, Math.min(x, high)));
+  }, [hover, centers, scrolled]);
   const color = theme.palette[0];
   const prefix = (column) => (named ? groupName(column.group) + ' · ' : '');
   const range = (low, high) => formatError(low) + ' – ' + formatError(high);
   return (
-    <div className={'weighted-scroll' + (fill ? ' chart-overlay-plot' : '')} ref={ref}>
+    <div
+      className={'weighted-scroll' + (fill ? ' chart-overlay-plot' : '')}
+      ref={measure}
+      onScroll={(event) => setScrolled(event.currentTarget.scrollLeft)}
+    >
       <div className="weighted-plot" style={{width: W}}>
         <svg
           width={W}
@@ -160,7 +253,7 @@ function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNa
           )}
           {columns.map((column, i) => (
             <text
-              key={column.group + ' ' + column.benchmark}
+              key={columnKey(column)}
               transform={`translate(${centers[i] + 3.5},${height - BOTTOM + 8}) rotate(-50)`}
               textAnchor="end"
               className={'weighted-tick' + (hover === i ? ' active' : '')}
@@ -179,14 +272,25 @@ function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNa
             strokeDasharray="5 3"
             pointerEvents="none"
           />
-          {/* Outliers are not targets of their own. */}
-          {columns.map((column, i) => (
-            <g key={column.group + ' ' + column.benchmark} className="weighted-outliers" pointerEvents="none">
-              {column.outliers.map((value, j) => (
-                <circle key={j} cx={centers[i]} cy={y(value)} r={SMALL} fill="none" stroke={color} strokeOpacity={0.6} />
-              ))}
-            </g>
-          ))}
+          {/* Outliers, and the marks of launches beyond the axis (in place
+              of those outliers), are not targets of their own. */}
+          {columns.map((column, i) => {
+            const shownOutlier = (value) =>
+              !axis.bounds || (value >= 10 ** axis.bounds.low && value <= 10 ** axis.bounds.high);
+            return (
+              <g key={columnKey(column)} className="weighted-outliers" pointerEvents="none">
+                {column.outliers.filter(shownOutlier).map((value, j) => (
+                  <circle key={j} cx={centers[i]} cy={y(value)} r={SMALL} fill="none" stroke={color} strokeOpacity={0.6} />
+                ))}
+                {beyond[i].below !== 0 && (
+                  <path className="weighted-beyond below" d={beyondMark(centers[i], TOP + plotHeight, 1)} fill={color} />
+                )}
+                {beyond[i].above !== 0 && (
+                  <path className="weighted-beyond above" d={beyondMark(centers[i], TOP, -1)} fill={color} />
+                )}
+              </g>
+            );
+          })}
           {/* Each column, box and benchmark dot, is one link; a transparent
               rectangle makes its whole band the target. */}
           {columns.map((column, i) => {
@@ -194,7 +298,7 @@ function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNa
             const half = box / 2;
             return (
               <a
-                key={column.group + ' ' + column.benchmark}
+                key={columnKey(column)}
                 className="weighted-column"
                 href={'#' + benchmarkAnchor(column.group, column.benchmark)}
                 aria-label={
@@ -254,8 +358,9 @@ function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNa
         </svg>
         {shown && (
           <div
-            className={'run-trend-tooltip weighted-tooltip' + (centers[hover] > W / 2 ? ' left' : '')}
-            style={{left: centers[hover]}}
+            ref={tip}
+            className="run-trend-tooltip weighted-tooltip"
+            style={{left: tipLeft ?? centers[hover]}}
             role="status"
           >
             <strong>{prefix(shown) + displayName(shown.benchmark)}</strong>
@@ -271,6 +376,17 @@ function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNa
                 <span>Launch whiskers<b>{range(shown.lo, shown.hi)}</b></span>
               </>
             )}
+            {['below', 'above'].map((side) => {
+              const count = beyond[hover][side];
+              if (count === 0) return null;
+              return (
+                <span key={side} className="weighted-beyond-count">
+                  {count === null
+                    ? 'Launches ' + side + ' the axis'
+                    : count.toLocaleString() + (count === 1 ? ' launch ' : ' launches ') + side + ' the axis'}
+                </span>
+              );
+            })}
           </div>
         )}
       </div>
@@ -289,6 +405,7 @@ export function WeightedChart({data, count, groupName, named = false, scope, the
   const [expanded, setExpanded] = useState(false);
   const collapse = useCallback(() => setExpanded(false), []);
   const {error} = useMemo(() => weightedSuite(data), [data]);
+  const truncated = useMemo(() => truncates(data), [data]);
   const anchor = summaryAnchor(scope, 'weighted');
   const title = 'Benchmark error (weighted)';
   const color = theme.palette[0];
@@ -323,6 +440,15 @@ export function WeightedChart({data, count, groupName, named = false, scope, the
         </svg>
         Weighted error
       </li>
+      {truncated && (
+        <li className="weighted-beyond-key">
+          <svg className="key wide" viewBox="0 0 22 12" aria-hidden="true">
+            <path d={beyondMark(5, 8.25, 1)} fill={color} />
+            <path d={beyondMark(17, 3.75, -1)} fill={color} />
+          </svg>
+          Launches beyond the axis
+        </li>
+      )}
     </ul>
   );
   const plot = {data, groupName, named, theme, anchor};

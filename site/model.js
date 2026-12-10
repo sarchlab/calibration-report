@@ -706,7 +706,7 @@ export const STALE_MS = 30 * 60_000;
 // matches; 4: samples name a launch, plots their kernel; 5: `weighted`;
 // 6: benchmarks of `weighted` by decreasing error; 7:
 // `weighted` benchmarks carry a box plot instead of series dots; 8: the box
-// is over launches, with their count);
+// is over launches, with their count and their counts by decade);
 // part of the summary URL (`format=`) and of its cache key, so cached
 // old-format summaries are never served.
 export const SUMMARY_FORMAT = 8;
@@ -850,7 +850,8 @@ export function weightedAccuracy(pairs, seriesOf, groupOrder) {
 // The box plot of `values` as seaborn and matplotlib draw it: the quartiles
 // q1, median and q3 by linear interpolation (numpy's default), the whiskers
 // `lo` and `hi` at the least and most values within 1.5 IQR of the box (but
-// not inside it), and the `outliers` beyond those fences, ascending.
+// not inside it), the `outliers` beyond those fences, ascending, and how
+// many values lie in each decade (`decades`, see launchDecades).
 export function boxStats(values) {
   // One sort; `values` may be a Float64Array of every launch of a benchmark.
   const sorted = Float64Array.from(values).sort();
@@ -880,7 +881,32 @@ export function boxStats(values) {
     lo,
     hi,
     outliers: [...sorted.subarray(0, low), ...sorted.subarray(high + 1)],
+    decades: launchDecades(sorted),
   };
+}
+
+// How many of the ascending `sorted` errors lie where, so that the weighted
+// chart can count, exactly, the launches beyond a log axis cut at powers of
+// ten: [zeros, first, ...counts], counts[i] being those of key first + i,
+// where key 2k is the error 10^k itself and 2k + 1 the errors between 10^k
+// and 10^(k+1). Those below 10^k then have keys under 2k, those above it
+// keys over 2k.
+export function launchDecades(sorted) {
+  let zeros = 0;
+  const keys = [];
+  for (const value of sorted) {
+    if (!(value > 0)) {
+      zeros++;
+      continue;
+    }
+    const power = Math.round(Math.log10(value));
+    keys.push(10 ** power === value ? 2 * power : 2 * Math.floor(Math.log10(value)) + 1);
+  }
+  if (!keys.length) return [zeros];
+  const first = keys[0];
+  const counts = new Array(keys.at(-1) - first + 1).fill(0);
+  for (const key of keys) counts[key - first]++;
+  return [zeros, first, ...counts];
 }
 
 // Most outlier dots a benchmark's column draws, and most in a whole
@@ -1077,7 +1103,7 @@ export function buildSummary(input) {
     scopePairs(input);
   // The weighted error of each group (weightedAccuracy): [group index,
   // error, benchmarks], each benchmark [benchmark index, error, series
-  // count, launch count, q1, median, q3, lo, hi, outliers]. A row's `series` (the
+  // count, launch count, q1, median, q3, lo, hi, outliers, decades]. A row's `series` (the
   // server's id of its parameter set) groups its plots, else its plot alone.
   const weighted = weightedAccuracy(
     pairs,
@@ -1093,6 +1119,7 @@ export function buildSummary(input) {
       one.launches,
       ...[one.q1, one.median, one.q3, one.lo, one.hi].map(compactError),
       one.outliers.map(compactError),
+      one.decades,
     ]),
   ]);
   const units = Map.groupBy(pairs, (pair) => pair.unit);
@@ -1241,13 +1268,13 @@ export function summaryCharts(summary) {
 // The weighted errors of a summary, or of comparisons in the file viewer
 // (weightedFromPairs), for the weighted chart: for each group {group (its
 // key), error, benchmarks}, each benchmark {benchmark, error, count,
-// launches, q1, median, q3, lo, hi, outliers} (weightedAccuracy).
+// launches, q1, median, q3, lo, hi, outliers, decades} (weightedAccuracy).
 export function weightedCharts(summary) {
   const {groups, benchmarks} = summary;
   return (summary.weighted ?? []).map(([group, error, list]) => ({
     group: groups[group][1],
     error,
-    benchmarks: list.map(([benchmark, benchmarkError, count, launches, q1, median, q3, lo, hi, outliers]) => ({
+    benchmarks: list.map(([benchmark, benchmarkError, count, launches, q1, median, q3, lo, hi, outliers, decades]) => ({
       benchmark: benchmarks[benchmark],
       error: benchmarkError,
       count,
@@ -1258,6 +1285,7 @@ export function weightedCharts(summary) {
       lo,
       hi,
       outliers,
+      decades,
     })),
   }));
 }
