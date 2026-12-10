@@ -671,3 +671,84 @@ test('a hosted summary draws an outlier exactly when its counts leave it inside 
   expect(text).toContain('1 launch below the axis');
   expect(text).toContain('1 launch above the axis');
 });
+
+test('a summary of an older format, without the trimmed edge or counts, draws full', () => {
+  const benchmark = {
+    scaling_param: 'x',
+    params: {x: {unit: ''}},
+    values: {
+      hw: {name: 'Measured', unit: 'ns', role: 'hardware_measurement'},
+      sim: {name: 'Simulated', unit: 'ns', role: 'simulator_output'},
+    },
+  };
+  const rows = [0.001, 0.5, 10, 20, 900].map((error, index) => ({
+    group: 'g',
+    benchmark: 'b',
+    x: 1,
+    non_scaling_params: {},
+    values: {hw: 100, sim: 100 + error},
+    launch: {kernel: 'k', index},
+  }));
+  const current = buildSummary({rows, benchmarks: {b: benchmark}, groups: [[1, 'g', 'G']], overview: false})({
+    scurve: 0,
+    cdf: 0,
+    scatter: 0,
+  });
+  // As format 8 encoded it: ten fields per benchmark, no weighted_top.
+  const {weighted_top: _, ...old} = current;
+  old.weighted = current.weighted.map(([group, error, list]) => [group, error, list.map((b) => b.slice(0, 10))]);
+  const {top, groups} = weightedCharts(old);
+  expect(top).toBeNull();
+  const {container} = render(
+    <MantineProvider>
+      <WeightedChart data={groups} top={top} count={5} groupName={groupName} scope="g" theme={theme} />
+    </MantineProvider>,
+  );
+  expect(dots()).toHaveLength(1);
+  expect(screen.queryByRole('radio', {name: 'Full'})).toBeNull();
+  const axis = axisOf(container);
+  expect([axis.below, axis.above]).toEqual([[], []]);
+  expect(tooltip()).not.toContain('the axis');
+});
+
+test('a trimmed log axis keeps its 1% floor when every launch is at most 1%', () => {
+  const data = {group: 'a', error: 0.1, benchmarks: [column('one', [0.001, 0.002, 0.5]), column('two', [0.0001, 0.0002])]};
+  const {container} = render(chart(data));
+  // Trimming applies: every launch is under 1%.
+  expect(screen.getByRole('radio', {name: 'Trimmed'}).checked).toBe(true);
+  const axis = axisOf(container);
+  expect(axis.ticks).toEqual(['1%']);
+  // Everything sits on the floor, every column marked, with its count.
+  for (const link of dots()) expect(num(link.querySelector(':scope > circle'), 'cy')).toBeCloseTo(axis.floor, 9);
+  expect(axis.below).toHaveLength(2);
+  expect(tooltip(0)).toContain('3 launches below the axis');
+  expect(tooltip(1)).toContain('2 launches below the axis');
+  // Full shows their real spread.
+  choose('Full');
+  const full = axisOf(container);
+  expect(full.ticks).toEqual(['0.0001%', '0.001%', '0.01%', '0.1%', '1%']);
+  expect(full.below).toEqual([]);
+  const [first, second] = dots().map((link) => num(link.querySelector(':scope > circle'), 'cy'));
+  expect(first).not.toBeCloseTo(second, 3);
+});
+
+test('a trimmed log axis just over 1% spans exactly the floor to the top edge', () => {
+  const {container} = render(chart({group: 'a', error: 0.5055, benchmarks: [column('big', [1.01]), column('small', [0.001])]}));
+  const axis = axisOf(container);
+  // Both ends labeled, as they differ.
+  expect(axis.ticks).toEqual(['1%', '1.01%']);
+  // The 1.01% dot is at the top of the plot, the 0.001% one on the floor.
+  const [big, small] = dots().map((link) => num(link.querySelector(':scope > circle'), 'cy'));
+  expect(big).toBeCloseTo(axis.top, 9);
+  expect(small).toBeCloseTo(axis.floor, 9);
+  expect(tooltip(1)).toContain('1 launch below the axis');
+});
+
+test('a linear axis of tiny errors has distinct labels', () => {
+  const {container} = render(chart({group: 'a', error: 2e-8, benchmarks: [column('tiny', [1e-8, 2e-8, 3e-8])]}));
+  expect(screen.getByRole('button', {name: 'Y log'}).getAttribute('aria-pressed')).toBe('false');
+  const {ticks} = axisOf(container);
+  expect(ticks[0]).toBe('0%');
+  expect(new Set(ticks).size).toBe(ticks.length);
+  expect(ticks).toContain('3e-8%');
+});

@@ -68,41 +68,70 @@ export function autoErrorLog(data) {
 
 // Whether the trimmed axis of the groups `data` (top edge `top`, on a log
 // axis also WEIGHTED_FLOOR: see weightedTop) leaves any launch out, so that
-// choosing between full and trimmed matters.
+// choosing between full and trimmed matters. A summary of an older format
+// has no `top` (nor counts): it is only drawn full.
 export function weightedTrimmable(data, top, log) {
   if (top == null) return false;
-  const floor = log && top > WEIGHTED_FLOOR;
   return data.some((group) =>
-    group.benchmarks.some((column) => column.above > 0 || (floor && column.below > 0)));
+    group.benchmarks.some((column) => column.above > 0 || (log && column.below > 0)));
 }
+
+// Labels for `ticks` by `format`, or, where they would repeat (as fixed
+// decimals do for tiny errors), by three significant digits, which reads
+// tiny ones in scientific notation.
+const distinctLabels = (ticks, format) => {
+  const fixed = ticks.map(format);
+  const labels = new Set(fixed).size === fixed.length ? fixed : ticks.map((tick) => String(+tick.toPrecision(3)));
+  const of = new Map(ticks.map((tick, i) => [tick, labels[i] + '%']));
+  return (tick) => of.get(tick) ?? String(+tick.toPrecision(3)) + '%';
+};
+// The label of an edge `value` next to the tick label `beside`: three
+// significant digits, or as many more as tell them apart.
+const edgeLabel = (value, beside) => {
+  for (let digits = 3; digits < 12; digits++) {
+    const label = String(+value.toPrecision(digits));
+    if (label + '%' !== beside) return label;
+  }
+  return String(value);
+};
 
 // The error axis shared by the groups `data`, `log` or linear. Full, it
 // covers every value: linear from 0, log from the decade of the least
 // positive value (exact matches sit at its floor). With `clip` (Trimmed)
-// it ends at the top edge `top`, and a log one starts at WEIGHTED_FLOOR
-// (when `top` lies above it): values beyond are clamped to the edge, and
-// `top` and `floor` name the edges that cut (null otherwise).
+// it ends at the top edge `top`, and a log one starts at WEIGHTED_FLOOR:
+// values beyond are clamped to the edge, and `top` and `floor` name the
+// edges that cut (null otherwise). A top edge at or under the floor (every
+// launch at most 1%: weightedTop never cuts under the greatest launch
+// below 100%) collapses the trimmed log axis onto the floor.
 export function errorAxis(data, {log = false, clip = false, top = null} = {}) {
   const {max, least} = plotted(data);
   const trim = clip && top != null;
   if (log && max > 0) {
-    const floored = trim && top > WEIGHTED_FLOOR;
-    const low = floored ? Math.log10(WEIGHTED_FLOOR) : floorPower(least);
-    const topValue = trim ? Math.max(top, pow10(low)) : pow10(Math.max(low + 1, ceilPower(max)));
-    const high = Math.max(Math.log10(topValue), low + 0.1);
+    const low = trim ? Math.log10(WEIGHTED_FLOOR) : floorPower(least);
+    const bottom = pow10(low);
+    if (trim && !(top > bottom)) {
+      return {ticks: [bottom], label: () => WEIGHTED_FLOOR + '%', share: () => 0, top: null, floor: bottom};
+    }
+    // Trimmed, the axis spans exactly the floor to the top edge, however
+    // narrow; full, whole decades.
+    const topValue = trim ? top : pow10(Math.max(low + 1, ceilPower(max)));
+    const high = Math.log10(topValue);
     const ticks = [];
     for (let power = low; power <= Math.floor(high); power++)
       for (const m of high - low <= 1.5 ? [1, 2, 5] : [1])
         if (m * pow10(power) <= topValue * (1 + 1e-9)) ticks.push(m * pow10(power));
-    // A trimmed top edge is labeled too, unless a tick is close below it.
-    if (trim && Math.log10(topValue / ticks.at(-1)) > 0.25) ticks.push(topValue);
-    const bottom = pow10(low);
+    // A trimmed top edge is labeled too, unless a tick sits close below it.
+    let edge = null;
+    if (trim && ticks.at(-1) !== topValue && Math.log10(topValue / ticks.at(-1)) / (high - low) > 0.15) {
+      edge = edgeLabel(topValue, +ticks.at(-1).toPrecision(3) + '%');
+      ticks.push(topValue);
+    }
     return {
       ticks,
-      label: (tick) => +tick.toPrecision(3) + '%',
+      label: (tick) => (edge !== null && tick === topValue ? edge : +tick.toPrecision(3)) + '%',
       share: (value) => (Math.log10(Math.min(Math.max(value, bottom), topValue)) - low) / (high - low),
       top: trim ? top : null,
-      floor: floored ? WEIGHTED_FLOOR : null,
+      floor: trim ? bottom : null,
     };
   }
   const end = trim ? top : max;
@@ -114,7 +143,10 @@ export function errorAxis(data, {log = false, clip = false, top = null} = {}) {
   if (trim && last - ticks.at(-1) > step * 0.4) ticks.push(last);
   return {
     ticks,
-    label: (tick) => (trim && tick === last && tick % step ? +tick.toPrecision(3) : tickLabel(tick, step)) + '%',
+    label: distinctLabels(ticks, (tick) =>
+      trim && tick === last && Math.abs(tick / step - Math.round(tick / step)) > 1e-9
+        ? String(+tick.toPrecision(3))
+        : tickLabel(tick, step)),
     share: (value) => Math.min(value, last) / last,
     top: trim ? top : null,
     floor: null,

@@ -706,11 +706,11 @@ export const STALE_MS = 30 * 60_000;
 // matches; 4: samples name a launch, plots their kernel; 5: `weighted`;
 // 6: benchmarks of `weighted` by decreasing error; 7:
 // `weighted` benchmarks carry a box plot instead of series dots; 8: the box
-// is over launches, with their count, and the counts beyond its trimmed
-// axis);
+// is over launches, with their count; 9: `weighted_top` and each
+// benchmark's counts beyond the trimmed axis);
 // part of the summary URL (`format=`) and of its cache key, so cached
 // old-format summaries are never served.
-export const SUMMARY_FORMAT = 8;
+export const SUMMARY_FORMAT = 9;
 // Version of the plots response within API_VERSION (2: pages charts, plots
 // carry `chart`; 3: launch-ordinal charts; 4: plots carry `kernel` and
 // error totals, rows are launch sums unless `raw=1`, charts may be
