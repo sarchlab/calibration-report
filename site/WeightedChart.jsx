@@ -24,12 +24,16 @@ export const formatError = (error) => +error.toPrecision(3) + '%';
 
 // The error axis shared by the groups `data`: linear from 0 over every
 // value, or logarithmic by decades when the errors spread over orders of
-// magnitude. A log axis spans the values too, but at most 3 decades below
+// magnitude. A log axis spans the values too, but at most a decade below
 // the least box (Q1) or dot and 1 above the greatest box (Q3) or dot, so a
 // few extreme launches do not squeeze the boxes; `bounds` then holds its
 // least and greatest powers of ten, and launches beyond them (exact
 // matches always) are beyond the axis (beyondAxis). A dot or box at 0
 // sits at the floor.
+// Decades a log axis keeps below the least box (Q1) or dot, and above the
+// greatest box (Q3), dot or weighted error.
+const FLOOR_DECADES = 1;
+const TOP_DECADES = 1;
 export function errorAxis(data) {
   const values = [];
   let max = 0,
@@ -61,9 +65,9 @@ export function errorAxis(data) {
   if (max > 0 && (preferErrorLog(values) || max / least >= 100)) {
     const decade = (value, round) => round(Math.log10(value));
     let low = decade(least, Math.floor);
-    if (fitLeast < Infinity) low = Math.max(low, decade(fitLeast, Math.floor) - 3);
+    if (fitLeast < Infinity) low = Math.max(low, decade(fitLeast, Math.floor) - FLOOR_DECADES);
     let high = decade(max, Math.ceil);
-    if (fitMax > 0) high = Math.min(high, decade(fitMax, Math.ceil) + 1);
+    if (fitMax > 0) high = Math.min(high, decade(fitMax, Math.ceil) + TOP_DECADES);
     high = Math.max(low + 1, high);
     const ticks = [];
     for (let power = low; power <= high; power++)

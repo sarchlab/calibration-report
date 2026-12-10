@@ -384,8 +384,8 @@ test('exact matches sit at the floor of a log axis', () => {
   const errors = [0, 0, 0, 0.01, 0.1, 1, 10, 100, 1000];
   const {container} = render(chart({group: 'a', error: 123, benchmarks: [column('z', errors)]}));
   const ticks = [...container.querySelectorAll('.weighted-tick')].map((t) => t.textContent);
-  // Decades from the least drawn positive value, the median 0.1%.
-  expect(ticks.slice(0, 4)).toEqual(['0.1%', '1%', '10%', '100%']);
+  // Decades from one below the dot (123%; the box's Q1 is 0) to 1000%.
+  expect(ticks.slice(0, 3)).toEqual(['10%', '100%', '1000%']);
   const grid = [...container.querySelectorAll('.weighted-plot svg > g > line')].map((line) => num(line, 'y1'));
   const floor = Math.max(...grid);
   const [link] = dots();
@@ -393,12 +393,12 @@ test('exact matches sit at the floor of a log axis', () => {
   const box = link.querySelector('.weighted-box rect');
   expect(num(box, 'y') + num(box, 'height')).toBeCloseTo(floor, 9);
   expect(num(link.querySelectorAll('.weighted-box line')[1], 'y2')).toBeCloseTo(floor, 9);
-  // Below any log axis, they and 0.01% (3 decades under the dot's 123%)
-  // are launches beyond it: a triangle down at the floor.
+  // Below any log axis, they and 0.01%, 0.1% and 1% (more than a decade
+  // under the dot's 123%) are launches beyond it: a triangle down at the floor.
   expect(container.querySelectorAll('.weighted-beyond.below')).toHaveLength(1);
   expect(container.querySelector('.weighted-beyond.above')).toBeNull();
   fireEvent.mouseEnter(link);
-  expect(screen.getByRole('status').textContent).toContain('4 launches below the axis');
+  expect(screen.getByRole('status').textContent).toContain('6 launches below the axis');
   // The statistics are the true ones, not where the marks are clamped.
   expect(screen.getByRole('status').textContent).toContain('Launch whiskers0% – ');
 });
@@ -418,7 +418,7 @@ const axisOf = (container) => {
 // The y of a triangle's tip: its third point (beyondMark).
 const tip = (path) => Number(path.getAttribute('d').split('L')[2].split(',')[1].replace('Z', ''));
 
-test('a log axis stops 3 decades below and 1 above the boxes and dots, marking launches beyond', () => {
+test('a log axis stops a decade below and above the boxes and dots, marking launches beyond', () => {
   // Box, whiskers and dot within 10%–15%; outliers at 0 and far below, and
   // far above.
   const middle = Array.from({length: 11}, (_, i) => 10 + i / 2);
@@ -428,8 +428,8 @@ test('a log axis stops 3 decades below and 1 above the boxes and dots, marking l
   wide.outliers = [0, 1e-7, 2e5];
   const {container} = render(chart({group: 'a', error: 12, benchmarks: [wide]}));
   const axis = axisOf(container);
-  // From 3 decades below 10% (not 1e-7%) to 1 above 15% (not 2e5%).
-  expect(axis.ticks).toEqual(['0.01%', '0.1%', '1%', '10%', '100%', '1000%']);
+  // From a decade below 10% (not 1e-7%) to one above 15% (not 2e5%).
+  expect(axis.ticks).toEqual(['1%', '10%', '100%', '1000%']);
   // Triangles at both edges, their tips on them, inert and of the box's color.
   expect(axis.below).toHaveLength(1);
   expect(axis.above).toHaveLength(1);
