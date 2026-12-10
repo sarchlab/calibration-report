@@ -294,6 +294,7 @@ export function bandLabels({unit, cutoffs}) {
 export const zoomAxes = {
   curve: ['x', 'y'],
   scatter: ['x', 'y'],
+  rank: ['x', 'y'],
   ranked: ['y'],
   cdf: ['x'],
 };
@@ -1031,6 +1032,35 @@ export function drawChart(
     return finish(chart);
   }
 
+  // The rank card: each comparison at the percentile ranks of its measured
+  // and simulated values (measuredPercentile, simulatedPercentile) among
+  // all comparisons of its unit, on linear 0–100% axes.
+  function rankScatter(pairs, colors, shown = pairs) {
+    const percent = (value) => percentNumber.format(value) + '%';
+    const chart = summaryAxes(
+      'Percentile rank of measured versus simulated values, linear X and Y axes from 0% to 100%',
+      'Measured percentile rank',
+      'Simulated percentile rank',
+      [0, 100],
+      [0, 100],
+      {format: percent},
+      {format: percent},
+    );
+    referenceLine(chart, 0, 0, 100, 100);
+    for (const pair of shown)
+      summaryPoint(
+        chart,
+        pair.measuredPercentile,
+        pair.simulatedPercentile,
+        colors.get(pair.id)?.color ?? chartTheme.palette[0],
+        pairDescription(pair, {
+          'Measured percentile rank': pair.measuredPercentile.toFixed(2) + '%',
+          'Simulated percentile rank': pair.simulatedPercentile.toFixed(2) + '%',
+        }),
+      );
+    return finish(chart);
+  }
+
   if (spec.kind === 'curve')
     return drawCurve(
       spec.rows,
@@ -1046,5 +1076,6 @@ export function drawChart(
     return rankedErrors(spec.pairs, spec.colors, spec.total, spec.bands, spec.factor, spec.shown, spec.clip);
   if (spec.kind === 'cdf')
     return absoluteErrorCDF(spec.pairs, spec.total, spec.log, spec.bands, spec.shown, spec.clip);
+  if (spec.kind === 'rank') return rankScatter(spec.pairs, spec.colors, spec.shown);
   return comparisonScatter(spec.pairs, spec.unit, spec.colors, spec.log, spec.shown);
 }

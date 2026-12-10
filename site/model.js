@@ -130,20 +130,96 @@ export function errorStats(pairs) {
   return totalStats(errorTotals(pairs));
 }
 
+// The rank of each of `values` among them, 1 for the smallest; tied values
+// share their average rank. One sort.
 export function averageRanks(values) {
-  const ordered = values
-    .map((value, index) => ({value, index}))
-    .sort((a, b) => a.value - b.value);
-  const ranks = [];
-  for (let start = 0; start < ordered.length;) {
+  const count = values.length;
+  const order = new Uint32Array(count);
+  for (let i = 0; i < count; i++) order[i] = i;
+  order.sort((a, b) => values[a] - values[b]);
+  const ranks = new Float64Array(count);
+  for (let start = 0; start < count;) {
     let end = start + 1;
-    while (end < ordered.length && ordered[end].value === ordered[start].value)
-      end++;
+    while (end < count && values[order[end]] === values[order[start]]) end++;
     const rank = (start + end + 1) / 2;
-    for (let i = start; i < end; i++) ranks[ordered[i].index] = rank;
+    for (let i = start; i < end; i++) ranks[order[i]] = rank;
     start = end;
   }
   return ranks;
+}
+
+// The percentile of (average) rank `rank` among `count` values: 0% for the
+// smallest, 100% for the largest, and 50% for a single value.
+export const rankPercentile = (rank, count) =>
+  count > 1 ? (100 * (rank - 1)) / (count - 1) : 50;
+
+// `pairs` (all of one unit) as new pair objects with the percentile ranks of
+// their measured and simulated values among all of them (rank card).
+export function percentileRanks(pairs) {
+  const measured = averageRanks(pairs.map((pair) => pair.actual));
+  const simulated = averageRanks(pairs.map((pair) => pair.prediction));
+  return pairs.map((pair, i) => ({
+    ...pair,
+    measuredPercentile: rankPercentile(measured[i], pairs.length),
+    simulatedPercentile: rankPercentile(simulated[i], pairs.length),
+  }));
+}
+
+// Pearson's correlation of `xs` and `ys`, or null for under two values or
+// zero variance. Two passes, so large raw values keep their precision.
+export function pearson(xs, ys) {
+  const count = xs.length;
+  if (count < 2) return null;
+  let xMean = 0,
+    yMean = 0;
+  for (let i = 0; i < count; i++) {
+    xMean += xs[i];
+    yMean += ys[i];
+  }
+  xMean /= count;
+  yMean /= count;
+  let covariance = 0,
+    xVariance = 0,
+    yVariance = 0;
+  for (let i = 0; i < count; i++) {
+    const x = xs[i] - xMean;
+    const y = ys[i] - yMean;
+    covariance += x * y;
+    xVariance += x * x;
+    yVariance += y * y;
+  }
+  const denominator = Math.sqrt(xVariance * yVariance);
+  if (!(denominator > 0) || !Number.isFinite(denominator)) return null;
+  // Rounding may carry |r| just past 1.
+  return Math.max(-1, Math.min(1, covariance / denominator));
+}
+
+// Pearson's r of the measured and simulated values of `pairs`: [of their
+// log10, of the raw values]. The log one skips non-positive values, which
+// comparisonPairs never pairs anyway.
+export function pearsonCorrelations(pairs) {
+  const positive = pairs.filter((pair) => pair.actual > 0 && pair.prediction > 0);
+  return [
+    pearson(
+      positive.map((pair) => Math.log10(pair.actual)),
+      positive.map((pair) => Math.log10(pair.prediction)),
+    ),
+    pearson(
+      pairs.map((pair) => pair.actual),
+      pairs.map((pair) => pair.prediction),
+    ),
+  ];
+}
+
+// The scatter card's statistics from pearsonCorrelations (a summary's
+// `scatter[unit].pearson`); none when a summary lacks them.
+export function correlationStats(pearsonValues) {
+  if (!Array.isArray(pearsonValues)) return [];
+  const [log, raw] = pearsonValues;
+  return [
+    ['Pearson r (log)', Number.isFinite(log) ? log.toFixed(4) : '—'],
+    ['Pearson r (raw)', Number.isFinite(raw) ? raw.toFixed(4) : '—'],
+  ];
 }
 
 export function rankStatistics(pairs) {
@@ -707,10 +783,11 @@ export const STALE_MS = 30 * 60_000;
 // 6: benchmarks of `weighted` by decreasing error; 7:
 // `weighted` benchmarks carry a box plot instead of series dots; 8: the box
 // is over launches, with their count; 9: `weighted_top` and each
-// benchmark's counts beyond the trimmed axis);
+// benchmark's counts beyond the trimmed axis; 10: each unit's `pearson`
+// and its sample's `measured_rank` and `simulated_rank`);
 // part of the summary URL (`format=`) and of its cache key, so cached
 // old-format summaries are never served.
-export const SUMMARY_FORMAT = 9;
+export const SUMMARY_FORMAT = 10;
 // Version of the plots response within API_VERSION (2: pages charts, plots
 // carry `chart`; 3: launch-ordinal charts; 4: plots carry `kernel` and
 // error totals, rows are launch sums unless `raw=1`, charts may be
@@ -1204,8 +1281,17 @@ export function buildSummary(input) {
       ),
       count: unitPairs.length,
       stats: [...rankingStats(unitPairs), ...errorStats(unitPairs)],
+      pearson: pearsonCorrelations(unitPairs),
     },
   ]);
+  // The average ranks of each comparison's measured and simulated values
+  // among all comparisons of its unit, for the rank card's sampled points.
+  const ranks = new Map();
+  for (const unitPairs of units.values()) {
+    const measured = averageRanks(unitPairs.map((pair) => pair.actual));
+    const simulated = averageRanks(unitPairs.map((pair) => pair.prediction));
+    unitPairs.forEach((pair, i) => ranks.set(pair, [measured[i], simulated[i]]));
+  }
   const benchmarkStats = overview
     ? []
     : Array.from(
@@ -1240,10 +1326,14 @@ export function buildSummary(input) {
       scurve: sampled.scurve,
       cdf: {log: exact.cdfLog, ...sampled.cdf},
       scatter: Object.fromEntries(
-        scatterStats.map(([unit, stats]) => [
-          unit,
-          {...stats, sample: sampled.scatter[unit]},
-        ]),
+        scatterStats.map(([unit, stats]) => {
+          const sample = sampled.scatter[unit];
+          const of = (side) => sample.map((i) => ranks.get(sampled.samples[i])[side]);
+          return [
+            unit,
+            {...stats, sample, measured_rank: of(0), simulated_rank: of(1)},
+          ];
+        }),
       ),
       benchmark_stats: benchmarkStats,
       weighted,
@@ -1334,7 +1424,18 @@ export function summaryCharts(summary) {
       log: chart.log,
       count: chart.count,
       stats: chart.stats,
+      pearson: chart.pearson ?? null,
       pairs: chart.sample.map((sample) => pairs[sample]),
+      // The rank card's points: the same sample, with percentile ranks among
+      // all `count` comparisons of the unit. None from a summary without them.
+      ranked:
+        chart.measured_rank && chart.simulated_rank
+          ? chart.sample.map((sample, i) => ({
+              ...pairs[sample],
+              measuredPercentile: rankPercentile(chart.measured_rank[i], chart.count),
+              simulatedPercentile: rankPercentile(chart.simulated_rank[i], chart.count),
+            }))
+          : [],
     })),
   };
 }

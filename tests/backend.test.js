@@ -29,8 +29,11 @@ import {
   decodeSamples,
   indexReport,
   PAIRS_FORMAT,
+  pearsonCorrelations,
+  percentileRanks,
   rankingStats,
   relabelPairs,
+  summaryCharts,
   mergeUnitTotals,
   rowMarks,
   STALE_MS,
@@ -625,11 +628,24 @@ describe.skipIf(!dsn)('hosted backend', () => {
         expect(body.count).toBe(pairs.length);
         expect(body.stats).toEqual(errorStats(pairs));
         expect(body.percentiles).toEqual(errorPercentiles(pairs));
-        for (const [unit, unitPairs] of Map.groupBy(pairs, (p) => p.unit))
+        for (const [unit, unitPairs] of Map.groupBy(pairs, (p) => p.unit)) {
           expect(body.scatter[unit].stats).toEqual([
             ...rankingStats(unitPairs),
             ...errorStats(unitPairs),
           ]);
+          // Pearson's r and the rank card's ranks, as the file viewer computes them.
+          expect(body.scatter[unit].pearson).toEqual(pearsonCorrelations(unitPairs));
+          const ranked = summaryCharts(body).scatter.find((chart) => chart.unit === unit).ranked;
+          expect(ranked.length).toBe(body.scatter[unit].sample.length);
+          const id = (p) => JSON.stringify([p.point.benchmark, p.point.x, p.point.launch?.index ?? null,
+            p.point.non_scaling_params ?? {}, p.actual, p.prediction]);
+          const exact = new Map(percentileRanks(unitPairs).map((p) => [id(p), p]));
+          for (const p of ranked) {
+            const expected = exact.get(id(p));
+            expect([p.measuredPercentile, p.simulatedPercentile]).toEqual(
+              [expected.measuredPercentile, expected.simulatedPercentile]);
+          }
+        }
         expect(body.relabeled).toBe(overview);
         expect(body.scurve.sample.length).toBeLessThanOrEqual(1500);
         expect(body.scurve.sample.length).toBeLessThan(pairs.length);
@@ -1031,6 +1047,12 @@ describe.skipIf(!dsn)('hosted backend', () => {
         },
       });
       expect(Object.keys(answer.body.summary.scatter).length).toBeGreaterThan(1);
+      // The summary's Pearson values and ranks stay out of the projection.
+      for (const [unit, chart] of Object.entries(summary.scatter)) {
+        expect(chart.pearson).toHaveLength(2);
+        expect(chart.measured_rank).toHaveLength(chart.sample.length);
+        expect(Object.keys(answer.body.summary.scatter[unit])).toEqual(['stats']);
+      }
       // Each unit keeps its average and maximum error after the ranking
       // metrics, though the scatter card shows only the latter.
       for (const {stats: unitStats} of Object.values(answer.body.summary.scatter))

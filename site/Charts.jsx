@@ -3,8 +3,9 @@ import {useElementSize} from '@mantine/hooks';
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {cdfAxis, drawChart, scatterErrorBands, scatterBandOpacity, trimmable, zoomAxes} from './drawing.js';
 import {panView, pinchView, wheelFactor, zoomView} from './zoom.js';
-import {visibleCDF, visibleRanked, visibleScatter} from './resample.js';
+import {visibleCDF, visibleRank, visibleRanked, visibleScatter} from './resample.js';
 import {
+  correlationStats,
   displayName,
   displayUnit,
   errorPercentiles,
@@ -13,6 +14,8 @@ import {
   isMarked,
   mergeErrorTotals,
   parameterLabel,
+  pearsonCorrelations,
+  percentileRanks,
   pointDescription,
   preferErrorLog,
   preferLogScale,
@@ -1155,9 +1158,10 @@ function Scatter({
     [pairs, unit, colors, log],
   );
   const fullData = useFullData(loadPairs, revision, spec, scatterShown);
-  // The average and maximum error show under the S-curve only.
+  // Linear correlation, over every comparison of the unit; the ranking
+  // statistics show under the rank card.
   const stats = useMemo(
-    () => (exact ? exact.stats.filter(([name]) => !errorStatNames.has(name)) : rankingStats(pairs)),
+    () => correlationStats(exact ? exact.pearson : pearsonCorrelations(pairs)),
     [pairs, exact],
   );
   const count = exact?.count ?? pairs.length;
@@ -1198,6 +1202,38 @@ function Scatter({
       <PlotDetails entries={stats} count={count}>
         {bandLegend}
         <p>Dashed line indicates equal values.</p>
+        <p>Pearson r (log) correlates log10 values.</p>
+      </PlotDetails>
+    </div>
+  );
+}
+// One unit of the rank card: each comparison at the percentile ranks of its
+// measured and simulated values among all comparisons of the unit (`pairs`
+// carry them: percentileRanks, or the summary's ranks of its sample).
+function RankScatter({scope, pairs, unit, colors, theme, exact, legend, loadPairs, revision}) {
+  const spec = useMemo(() => ({kind: 'rank', pairs, unit, colors}), [pairs, unit, colors]);
+  const fullData = useFullData(loadPairs, revision, spec, rankShown);
+  // The ranking statistics of a summary's unit, without the average and
+  // maximum error (those show under the S-curve).
+  const stats = useMemo(
+    () => (exact ? exact.stats.filter(([name]) => !errorStatNames.has(name)) : rankingStats(pairs)),
+    [pairs, exact],
+  );
+  const count = exact?.count ?? pairs.length;
+  const anchor = summaryAnchor(scope, 'rank', unit);
+  return (
+    <div className="plot report-anchor" id={anchor}>
+      <SummaryChart
+        spec={spec}
+        theme={theme}
+        anchor={anchor}
+        title={'Rank: measured vs. simulated' + (unit ? ' · ' + displayUnit(unit) : '')}
+        legend={legend}
+        fullData={fullData}
+      />
+      <SampleNote shown={pairs.length} count={count} />
+      <PlotDetails entries={stats} count={count}>
+        <p>Dashed line indicates equal ranks. Ties share their average rank.</p>
         <p>Pairwise accuracy uses pairs with distinct measured values.</p>
       </PlotDetails>
     </div>
@@ -1219,6 +1255,8 @@ const cdfShown = (full, view, spec) =>
   visibleCDF(full, view, summaryLimits.cdf, cdfAxis(spec.pairs, spec.log).left);
 const scatterShown = (full, view, spec) =>
   visibleScatter(full, spec.unit, view, summaryLimits.scatter);
+// The rank card draws the scatter's sample, so at most its limit.
+const rankShown = (full, view, spec) => visibleRank(full, spec.unit, view, summaryLimits.scatter);
 // The `fullData` of a hosted summary chart (ChartOverlay) for the summary
 // at `revision`: `spec` with the comparisons `shown(full, view, spec)` drawn
 // over it, ranks and cumulative shares counted among all comparisons of the
@@ -1233,7 +1271,7 @@ function useFullData(loadPairs, revision, spec, shown) {
             revision,
             specFor: (full, view) => ({
               ...spec,
-              ...(spec.kind !== 'scatter' && {total: full.count}),
+              ...((spec.kind === 'ranked' || spec.kind === 'cdf') && {total: full.count}),
               shown: shown(full, view, spec),
             }),
           }
@@ -1280,7 +1318,12 @@ export function Summary({
         percentiles: charts.percentiles,
         ranked: {kind: 'ranked', pairs: charts.scurve, colors, total: charts.count, bands},
         cdf: {kind: 'cdf', pairs: charts.cdf.pairs, total: charts.count, log: charts.cdf.log, bands},
-        scatter: charts.scatter.map((unit) => ({unit: unit.unit, pairs: unit.pairs, exact: unit})),
+        scatter: charts.scatter.map((unit) => ({
+          unit: unit.unit,
+          pairs: unit.pairs,
+          ranked: unit.ranked,
+          exact: unit,
+        })),
         weighted: weightedCharts(summary),
       };
     }
@@ -1305,7 +1348,7 @@ export function Summary({
       },
       scatter: Array.from(
         Map.groupBy(pairs, (pair) => pair.unit),
-        ([unit, values]) => ({unit, pairs: values}),
+        ([unit, values]) => ({unit, pairs: values, ranked: percentileRanks(values)}),
       ),
       weighted: weightedFromPairs(sourcePairs, Object.keys(groups)),
     };
@@ -1475,6 +1518,29 @@ export function Summary({
               theme={theme}
               preferences={preferences}
               setPreference={setPreference}
+              exact={exact}
+              legend={legend}
+              loadPairs={loadPairs}
+              revision={summary?.revision}
+            />
+          ))}
+        </Paper>
+        <Paper
+          component="figure"
+          className="card"
+          withBorder
+          radius="md"
+          p="md"
+        >
+          <figcaption>Rank: measured vs. simulated</figcaption>
+          {model.scatter.map(({unit, ranked, exact}) => (
+            <RankScatter
+              key={unit}
+              scope={scope}
+              pairs={ranked}
+              unit={unit}
+              colors={colors}
+              theme={theme}
               exact={exact}
               legend={legend}
               loadPairs={loadPairs}

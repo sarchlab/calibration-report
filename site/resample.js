@@ -4,7 +4,7 @@
 // limit. Selection is stable: each comparison has a fixed priority per chart
 // and a view draws the highest-priority comparisons inside it, so panning
 // keeps the points that stay in view and zooming in only adds points.
-import {sampleDecoder, signedError} from './model.js';
+import {averageRanks, rankPercentile, sampleDecoder, signedError} from './model.js';
 
 // Reverses the 32 bits of n. Ranks by ascending bit reversal form the van der
 // Corput order: every prefix of it is spread evenly over any rank interval.
@@ -68,6 +68,21 @@ export function fullCharts(pages) {
   }
   const scatter = new Map();
   for (const [unit, indices] of units) scatter.set(unit, scatterOrder(indices, actual, prediction, absolute));
+  // Percentile ranks of every comparison's measured and simulated values
+  // among all of its unit (the rank card), computed when first zoomed.
+  let percentiles = null;
+  const percentilesOf = () => {
+    if (percentiles) return percentiles;
+    percentiles = {measured: new Float64Array(count), simulated: new Float64Array(count)};
+    for (const indices of units.values())
+      for (const [side, values] of [['measured', actual], ['simulated', prediction]]) {
+        const ranks = averageRanks(indices.map((index) => values[index]));
+        indices.forEach((index, i) => {
+          percentiles[side][index] = rankPercentile(ranks[i], indices.length);
+        });
+      }
+    return percentiles;
+  };
   return {
     revision: pages[0].revision,
     count,
@@ -78,6 +93,7 @@ export function fullCharts(pages) {
     scurve: sortedBy(count, error),
     cdf: sortedBy(count, absolute),
     scatter,
+    percentiles: percentilesOf,
     pair: (index) => decoders[page[index]].pair(local[index]),
   };
 }
@@ -198,6 +214,24 @@ export function visibleScatter(full, unit, view, limit) {
     const x = full.actual[index],
       y = full.prediction[index];
     if (x >= xMin && x <= xMax && y >= yMin && y <= yMax) shown.push(full.pair(index));
+  }
+  return shown;
+}
+
+// The rank card's comparisons of `unit` for a view (zoomed in percentile
+// ranks): the first `limit` of the unit's scatter priority order inside it,
+// each with its percentile ranks among all comparisons of the unit.
+export function visibleRank(full, unit, view, limit) {
+  const [xMin, xMax] = view?.x ?? everything;
+  const [yMin, yMax] = view?.y ?? everything;
+  const {measured, simulated} = full.percentiles();
+  const shown = [];
+  for (const index of full.scatter.get(unit) ?? []) {
+    if (shown.length === limit) break;
+    const x = measured[index],
+      y = simulated[index];
+    if (x >= xMin && x <= xMax && y >= yMin && y <= yMax)
+      shown.push({...full.pair(index), measuredPercentile: x, simulatedPercentile: y});
   }
   return shown;
 }
