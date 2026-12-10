@@ -1468,6 +1468,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect(low.chart_key).not.toBe(high.chart_key);
     });
 
+    // Seeding 3,000 wide points through the importer dominates its runtime (about 3 s in CI).
     it('shrinks the summary sample until the whole response fits', async () => {
       const data = Array.from({length: 3000}, (_, i) => ({
         group: 'g',
@@ -1498,8 +1499,9 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect(sampled.every(([, , params]) => params.tag.length > 1900)).toBe(true);
       // The weighted box plot counts every series.
       expect(body.weighted[0][2][0][2]).toBe(3000);
-    });
+    }, 20_000);
 
+    // Seeding 130 points with 63 1,000-byte reasons each through the importer, then paging them, takes up to 3.5 s in CI.
     it('returns every visible wide point once across continuations', async () => {
       const values = Object.fromEntries(
         Array.from({length: 64}, (_, i) => ['s' + i, {name: 'Series ' + i, unit: 'ns'}]),
@@ -1539,7 +1541,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect(chunks).toBeGreaterThanOrEqual(3);
       expect(seen.map((point) => point.x)).toEqual(data.map((point) => point.x));
       expect(seen[70].statuses.s5.reason).toBe(data[70].statuses.s5.reason);
-    });
+    }, 20_000);
 
     it('caches a one-group Overview under its group scope', async () => {
       const data = [1, 2, 4].map((x) => ({
