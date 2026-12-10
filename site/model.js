@@ -702,10 +702,11 @@ export const STALE_MS = 30 * 60_000;
 // matches; 4: samples name a launch, plots their kernel; 5: `weighted`;
 // 6: benchmarks of `weighted` by decreasing error, scatter statistics
 // without the error average and maximum, which the S-curve shows; 7:
-// `weighted` benchmarks carry a box plot instead of series dots);
+// `weighted` benchmarks carry a box plot instead of series dots; 8: the box
+// is over launches, with their count);
 // part of the summary URL (`format=`) and of its cache key, so cached
 // old-format summaries are never served.
-export const SUMMARY_FORMAT = 7;
+export const SUMMARY_FORMAT = 8;
 // Version of the plots response within API_VERSION (2: pages charts, plots
 // carry `chart`; 3: launch-ordinal charts; 4: plots carry `kernel` and
 // error totals, rows are launch sums unless `raw=1`, charts may be
@@ -797,10 +798,13 @@ export function orderedMean(values) {
 // benchmark without one is left out. Returns, for each group of
 // `groupOrder` that has comparisons, {group, error, benchmarks}: each
 // benchmark, by decreasing error and then name, {benchmark, error, count,
-// ...box} with the box plot of its `count` series' errors (seriesBox).
-// Everything is exact over all series, but a benchmark lists at most
-// outlierDots(columns) of its outliers (evenly spaced by rank, always the
-// least and the most), `columns` being the benchmarks of all groups.
+// launches, ...box}: its `count` series, and the box plot (boxStats) of the
+// absolute errors of its `launches`, every comparison of each launch (a
+// point without `launch` is one). The box shows the spread the weighting
+// evens out, so the weighted error may lie outside it. Everything is exact
+// over all launches, but a benchmark lists at most outlierDots(columns) of
+// its outliers (evenly spaced by rank, always the least and the most),
+// `columns` being the benchmarks of all groups.
 export function weightedAccuracy(pairs, seriesOf, groupOrder) {
   const groups = new Map();
   const child = (map, key, make) => {
@@ -821,11 +825,17 @@ export function weightedAccuracy(pairs, seriesOf, groupOrder) {
   return kept.map((group) => {
     const benchmarks = Array.from(groups.get(group), ([benchmark, series]) => {
       const errors = Array.from(series.values(), (xs) => orderedMean(Array.from(xs.values(), orderedMean)));
-      const box = seriesBox(errors);
+      let launches = 0;
+      for (const xs of series.values()) for (const list of xs.values()) launches += list.length;
+      const all = new Float64Array(launches);
+      let next = 0;
+      for (const xs of series.values()) for (const list of xs.values()) for (const value of list) all[next++] = value;
+      const box = boxStats(all);
       return {
         benchmark,
         error: orderedMean(errors),
         count: errors.length,
+        launches,
         ...box,
         outliers: spaced(box.outliers.length, dots).map((i) => box.outliers[i]),
       };
@@ -838,7 +848,8 @@ export function weightedAccuracy(pairs, seriesOf, groupOrder) {
 // q1, median and q3 by linear interpolation (numpy's default), the whiskers
 // `lo` and `hi` at the least and most values within 1.5 IQR of the box, and
 // the `outliers` beyond them, ascending.
-export function seriesBox(values) {
+export function boxStats(values) {
+  // One sort; `values` may be a Float64Array of every launch of a benchmark.
   const sorted = Float64Array.from(values).sort();
   const quantile = (p) => {
     const position = (sorted.length - 1) * p;
@@ -849,16 +860,20 @@ export function seriesBox(values) {
   const q1 = quantile(0.25);
   const q3 = quantile(0.75);
   const reach = 1.5 * (q3 - q1);
-  const inside = sorted.filter((value) => value >= q1 - reach && value <= q3 + reach);
-  const lo = inside[0];
-  const hi = inside[inside.length - 1];
+  // Sorted: the whiskers are the first and last values inside the fences.
+  let low = 0,
+    high = sorted.length - 1;
+  while (sorted[low] < q1 - reach) low++;
+  while (sorted[high] > q3 + reach) high--;
+  const lo = sorted[low];
+  const hi = sorted[high];
   return {
     q1,
     median: quantile(0.5),
     q3,
     lo,
     hi,
-    outliers: Array.from(sorted.filter((value) => value < lo || value > hi)),
+    outliers: [...sorted.subarray(0, low), ...sorted.subarray(high + 1)],
   };
 }
 
@@ -1056,7 +1071,7 @@ export function buildSummary(input) {
     scopePairs(input);
   // The weighted error of each group (weightedAccuracy): [group index,
   // error, benchmarks], each benchmark [benchmark index, error, series
-  // count, q1, median, q3, lo, hi, outliers]. A row's `series` (the
+  // count, launch count, q1, median, q3, lo, hi, outliers]. A row's `series` (the
   // server's id of its parameter set) groups its plots, else its plot alone.
   const weighted = weightedAccuracy(
     pairs,
@@ -1069,6 +1084,7 @@ export function buildSummary(input) {
       benchmarkList.of(one.benchmark),
       ...[one.error].map(compactError),
       one.count,
+      one.launches,
       ...[one.q1, one.median, one.q3, one.lo, one.hi].map(compactError),
       one.outliers.map(compactError),
     ]),
@@ -1218,17 +1234,18 @@ export function summaryCharts(summary) {
 
 // The weighted errors of a summary, or of comparisons in the file viewer
 // (weightedFromPairs), for the weighted chart: for each group {group (its
-// key), error, benchmarks}, each benchmark {benchmark, error, count, q1,
-// median, q3, lo, hi, outliers} (weightedAccuracy).
+// key), error, benchmarks}, each benchmark {benchmark, error, count,
+// launches, q1, median, q3, lo, hi, outliers} (weightedAccuracy).
 export function weightedCharts(summary) {
   const {groups, benchmarks} = summary;
   return (summary.weighted ?? []).map(([group, error, list]) => ({
     group: groups[group][1],
     error,
-    benchmarks: list.map(([benchmark, benchmarkError, count, q1, median, q3, lo, hi, outliers]) => ({
+    benchmarks: list.map(([benchmark, benchmarkError, count, launches, q1, median, q3, lo, hi, outliers]) => ({
       benchmark: benchmarks[benchmark],
       error: benchmarkError,
       count,
+      launches,
       q1,
       median,
       q3,

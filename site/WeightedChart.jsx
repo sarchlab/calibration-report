@@ -1,7 +1,7 @@
 // The weighted benchmark-error chart of an accuracy summary (README,
 // "Weighted accuracy"): one column per benchmark, from the largest error to
-// the smallest, with a box plot of its parameter series' errors, a large dot
-// at the benchmark's error on top, and a line at the weighted error. The
+// the smallest, with a box plot of its launches' errors, a large dot at the
+// benchmark's weighted error on top, and a line at the suite's. The
 // Overview ranks its selected groups' benchmarks together, as one suite.
 import {Paper} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
@@ -91,7 +91,9 @@ function layout(data, width, height) {
   // per character of 11px text, at 50°.
   const slant = (labels[0]?.length ?? 0) * 6.2 * Math.cos((50 * Math.PI) / 180);
   const widthFor = (left) => Math.max(width || 360, left + RIGHT + columns.length * MIN_BAND);
-  const left = Math.max(AXIS, slant - (widthFor(AXIS) - AXIS - RIGHT) / columns.length / 2 + 4);
+  // Room for the longest tick label (as wide as above), at least AXIS.
+  const axisRoom = Math.max(AXIS, Math.max(...axis.ticks.map((tick) => axis.label(tick).length)) * 6.2 + 10);
+  const left = Math.max(axisRoom, slant - (widthFor(axisRoom) - axisRoom - RIGHT) / columns.length / 2 + 4);
   const W = widthFor(left);
   const band = (W - left - RIGHT) / columns.length;
   const plotHeight = height - TOP - BOTTOM;
@@ -212,8 +214,8 @@ function WeightedPlot({data, groupName, named, theme, fill = false, onNavigate =
                 onBlur={leave}
               >
                 <rect x={cx - band / 2} y={TOP} width={band} height={plotHeight} fill="transparent" />
-                {/* One series has no box: its dot is the benchmark's. */}
-                {column.count > 1 && (
+                {/* One launch has no box: its dot is the benchmark's. */}
+                {column.launches > 1 && (
                   <g className="weighted-box" stroke={color} strokeWidth={1.25}>
                     <line x1={cx} x2={cx} y1={y(column.hi)} y2={y(column.q3)} />
                     <line x1={cx} x2={cx} y1={y(column.q1)} y2={y(column.lo)} />
@@ -249,15 +251,16 @@ function WeightedPlot({data, groupName, named, theme, fill = false, onNavigate =
             role="status"
           >
             <strong>{prefix(shown) + displayName(shown.benchmark)}</strong>
+            <span>Launches<b>{shown.launches.toLocaleString()}</b></span>
             <span>Series<b>{shown.count.toLocaleString()}</b></span>
-            {shown.count === 1 ? (
+            {shown.launches === 1 ? (
               <span>Error<b>{formatError(shown.error)}</b></span>
             ) : (
               <>
                 <span>Mean (weighted)<b>{formatError(shown.error)}</b></span>
-                <span>Median<b>{formatError(shown.median)}</b></span>
-                <span>Q1–Q3<b>{range(shown.q1, shown.q3)}</b></span>
-                <span>Whiskers<b>{range(shown.lo, shown.hi)}</b></span>
+                <span>Launch median<b>{formatError(shown.median)}</b></span>
+                <span>Launch Q1–Q3<b>{range(shown.q1, shown.q3)}</b></span>
+                <span>Launch whiskers<b>{range(shown.lo, shown.hi)}</b></span>
               </>
             )}
           </div>
@@ -287,7 +290,7 @@ export function WeightedChart({data, count, groupName, named = false, scope, the
         <svg className="key" viewBox="0 0 12 12" aria-hidden="true">
           <circle cx={6} cy={6} r={BIG} fill={color} />
         </svg>
-        Benchmark (mean)
+        Benchmark (weighted)
       </li>
       <li>
         <svg className="key" viewBox="0 0 12 12" aria-hidden="true">
@@ -298,13 +301,13 @@ export function WeightedChart({data, count, groupName, named = false, scope, the
             <line x1={2} x2={10} y1={6.5} y2={6.5} strokeWidth={1.5} />
           </g>
         </svg>
-        Series: Q1–Q3, median, whiskers 1.5 IQR
+        Launches: Q1–Q3, median, whiskers 1.5 IQR
       </li>
       <li>
         <svg className="key" viewBox="0 0 12 12" aria-hidden="true">
           <circle cx={6} cy={6} r={SMALL + 0.5} fill="none" stroke={color} />
         </svg>
-        Outlier series
+        Outlier launches
       </li>
       <li>
         <svg className="key" viewBox="0 0 12 12" aria-hidden="true">
@@ -335,11 +338,12 @@ export function WeightedChart({data, count, groupName, named = false, scope, the
         <p className="summary-note">
           Each benchmark counts equally{named ? ', across the selected groups' : ''}, each parameter
           series equally within its benchmark, each x equally within its series and each launch
-          equally within its x; errors are absolute. A benchmark's dot is its error, the mean of its
-          series'; its box spans the middle half of its series' errors with a line at their median,
-          its whiskers reach the furthest series within 1.5 IQR of the box, and circles mark the
-          series beyond (a sample of them, evenly spaced and always the extremes, when there are
-          many). Click a column to show its benchmark.
+          equally within its x; errors are absolute. A benchmark's dot is this weighted mean; its box
+          shows the errors of all its launches, unweighted, so the dot can sit outside it. The box
+          spans their middle half with a line at their median, the whiskers reach the furthest
+          launch within 1.5 IQR of the box, and circles mark the launches beyond (a sample of them,
+          evenly spaced and always the extremes, when there are many). Click a column to show its
+          benchmark.
         </p>
       </PlotDetails>
     </Paper>

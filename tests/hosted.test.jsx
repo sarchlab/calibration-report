@@ -693,7 +693,7 @@ test('a hosted run shows the server summary and server-paged series', async () =
   expect(within(weighted).getAllByRole('link')).toHaveLength(2);
   expect(column.getAttribute('href')).toBe('#' + benchmarkAnchor('a', 'gemm'));
   fireEvent.mouseEnter(column);
-  expect(within(weighted).getByRole('status').textContent).toMatch(/^gemmSeries\d+(Error|Mean \(weighted\))/);
+  expect(within(weighted).getByRole('status').textContent).toMatch(/^gemmLaunches\d+Series\d+(Error|Mean \(weighted\))/);
   // The average and maximum error are in the S-curve card only.
   const summaryCard = (name) => screen.getByText(name, {selector: 'figcaption'}).closest('figure');
   expect(within(summaryCard('S-curve')).getByText('Average error')).toBeTruthy();

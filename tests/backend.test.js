@@ -1601,8 +1601,11 @@ describe.skipIf(!dsn)('hosted backend', () => {
       }
       const [gpuWeighted] = weightedFromPairs(pairs, ['gpu']);
       const nw = gpuWeighted.benchmarks.find((b) => b.benchmark === 'rodinia_nw');
-      // One series per penalty, both kernels' launches in it.
+      // One series per penalty, both kernels' launches in it; the box
+      // counts every valid comparison of the benchmark.
       expect(nw.count).toBe(2);
+      expect(nw.launches).toBe(pairs.filter((pair) => pair.group === 'gpu' && pair.point.benchmark === 'rodinia_nw').length);
+      expect(nw.launches).toBeGreaterThan(nw.count);
       // The wide benchmark: all 450 counted, at most OUTLIER_DOTS outliers.
       const {body} = await api(`/weighted/summary?rid=${manifest.id}&scope=group:${cpu}`);
       const wide = weightedCharts(body)[0].benchmarks.find((b) => b.benchmark === 'rodinia_nw_wide');

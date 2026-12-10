@@ -3,7 +3,7 @@ import {fireEvent, render, screen, within} from '@testing-library/react';
 import {afterEach, expect, test} from 'vitest';
 import {Report} from '../site/App.jsx';
 import {benchmarkAnchor} from '../site/ReportLinks.jsx';
-import {seriesBox} from '../site/model.js';
+import {boxStats} from '../site/model.js';
 import {WeightedChart, weightedSuite} from '../site/WeightedChart.jsx';
 
 const values = {
@@ -76,7 +76,7 @@ test('the Overview draws one weighted chart ranking the selected groups as one s
   expect(links[0].getAttribute('href')).toBe('#' + benchmarkAnchor('a', 'wide'));
   expect(links[1].getAttribute('href')).toBe('#' + benchmarkAnchor('b', 'wide'));
   fireEvent.mouseEnter(links[1]);
-  expect(within(chart).getByRole('status').textContent).toBe('Device B · wideSeries1Error30%');
+  expect(within(chart).getByRole('status').textContent).toBe('Device B · wideLaunches1Series1Error30%');
   // One group selected: its own error, no group names, the same title.
   fireEvent.click(within(screen.getByRole('group', {name: 'Groups in the summary'})).getByRole('button', {name: 'Device B'}));
   expect(charts()).toHaveLength(1);
@@ -99,7 +99,7 @@ test('an Overview of several groups names its one group with comparisons', () =>
   const links = within(chart).getAllByRole('link', {name: /over \d+ series$/});
   expect(links[1].getAttribute('aria-label')).toBe('Device A · narrow: 20% over 1 series');
   fireEvent.mouseEnter(links[1]);
-  expect(within(chart).getByRole('status').textContent).toBe('Device A · narrowSeries1Error20%');
+  expect(within(chart).getByRole('status').textContent).toBe('Device A · narrowLaunches1Series1Error20%');
 });
 
 test('the average and maximum error are in the S-curve card only', () => {
@@ -118,7 +118,7 @@ test('the weighted chart expands to a full-screen overlay like the other summary
   fireEvent.click(screen.getByRole('button', {name: 'Expand Benchmark error (weighted)'}));
   const dialog = () => screen.getByRole('dialog');
   expect(within(dialog()).getByText('Benchmark error (weighted)')).toBeTruthy();
-  expect(within(dialog()).getByText('Outlier series')).toBeTruthy();
+  expect(within(dialog()).getByText('Outlier launches')).toBeTruthy();
   const plot = within(dialog()).getByRole('img');
   expect(plot.closest('.chart-overlay-plot')).toBeTruthy();
   fireEvent.keyDown(document.activeElement ?? document.body, {key: 'Escape'});
@@ -163,12 +163,12 @@ test('a column is one link to its benchmark, whose tooltip gives its box plot', 
   // Series at 10% and 90%: quartiles 30, 50, 70; whiskers at the extremes.
   fireEvent.mouseEnter(links[0]);
   expect(within(chart).getByRole('status').textContent).toBe(
-    'wideSeries2Mean (weighted)50%Median50%Q1–Q330% – 70%Whiskers10% – 90%',
+    'wideLaunches2Series2Mean (weighted)50%Launch median50%Launch Q1–Q330% – 70%Launch whiskers10% – 90%',
   );
   fireEvent.mouseLeave(links[0]);
-  // A lone series has no box; its dot is the benchmark's.
+  // A lone launch has no box; its dot is the benchmark's.
   fireEvent.focus(links[1]);
-  expect(within(chart).getByRole('status').textContent).toBe('narrowSeries1Error20%');
+  expect(within(chart).getByRole('status').textContent).toBe('narrowLaunches1Series1Error20%');
   expect(links[0].querySelector('.weighted-box')).toBeTruthy();
   expect(links[1].querySelector('.weighted-box')).toBeNull();
   fireEvent.mouseLeave(svg);
@@ -176,11 +176,13 @@ test('a column is one link to its benchmark, whose tooltip gives its box plot', 
 });
 
 const theme = {palette: ['#2b7884'], grid: '#eee', label: '#555', reference: '#777'};
+// A benchmark of one series per launch error.
 const column = (benchmark, errors) => ({
   benchmark,
   error: errors.reduce((a, b) => a + b, 0) / errors.length,
   count: errors.length,
-  ...seriesBox(errors),
+  launches: errors.length,
+  ...boxStats(errors),
 });
 const dots = () => screen.getAllByRole('link', {name: /over \d+ series$/});
 const groupName = (key) => key;
@@ -230,7 +232,24 @@ test('a box spans the quartiles, its whiskers 1.5 IQR, and outliers beyond are i
   expect(outliers.some((c) => c.closest('a'))).toBe(false);
 });
 
-test('equal series draw a flat box at their error', () => {
+test('a box of launches draws with one series, and the weighted dot may sit outside it', () => {
+  // One series of nine launches at 10% and one at 100%: the box sits at
+  // 10%, the dot at a weighted 55% above it.
+  const launches = [...Array(9).fill(10), 100];
+  const one = {benchmark: 'm', error: 55, count: 1, launches: 10, ...boxStats(launches)};
+  render(chart({group: 'a', error: 55, benchmarks: [one]}));
+  const [link] = dots();
+  const box = link.querySelector('.weighted-box rect');
+  expect(box).toBeTruthy();
+  expect(num(link.querySelector(':scope > circle'), 'cy')).toBeLessThan(num(box, 'y'));
+  fireEvent.mouseEnter(link);
+  expect(screen.getByRole('status').textContent).toBe(
+    'mLaunches10Series1Mean (weighted)55%Launch median10%Launch Q1–Q310% – 10%Launch whiskers10% – 10%',
+  );
+  expect(document.querySelectorAll('.weighted-outliers circle')).toHaveLength(1);
+});
+
+test('equal launches draw a flat box at their error', () => {
   render(chart({group: 'a', error: 4, benchmarks: [column('e', [4, 4, 4])]}));
   const [link] = dots();
   const box = link.querySelector('.weighted-box rect');
