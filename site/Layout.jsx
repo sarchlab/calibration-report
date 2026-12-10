@@ -12,6 +12,7 @@ import {
 } from '@mantine/core';
 import {useMemo} from 'react';
 import {projectHref} from './ReportLinks.jsx';
+import {runStatusTitle} from './model.js';
 
 const chartColors = {
   light: {
@@ -92,7 +93,29 @@ export function ReportBreadcrumb({project, title}) {
   );
 }
 
-export function ReportHeader({report, status, dataLink, actions, children}) {
+// A run's status badge, `running` or `finished` (runStatus in model.js),
+// its tooltip saying how a finished run ended or when a running one last
+// wrote. `run` is {status, ended, updated_at}; a data.json report only
+// knows whether it is live.
+export function RunStatusBadge({run}) {
+  const running = run.status === 'running';
+  return (
+    <Badge
+      className={running ? 'live-badge run-status' : 'run-status'}
+      color={running ? 'teal' : 'gray'}
+      variant="light"
+      leftSection={running ? <span className="live-dot" aria-hidden="true" /> : undefined}
+      title={runStatusTitle(run) ?? undefined}
+    >
+      {run.status}
+    </Badge>
+  );
+}
+
+// `run`, when given ({status, ended, updated_at}), names the run's status;
+// otherwise a live data.json report shows as running.
+export function ReportHeader({report, run = null, status, dataLink, actions, children}) {
+  const shown = run ?? (report.live === true ? {status: 'running'} : null);
   return (
     <header className="report-header">
       <h1 id="title">{report.title || 'Calibration report'}</h1>
@@ -101,16 +124,7 @@ export function ReportHeader({report, status, dataLink, actions, children}) {
       )}
       <div className="report-meta">
         <div className="report-status">
-          {report.live === true && (
-            <Badge
-              className="live-badge"
-              color="teal"
-              variant="light"
-              leftSection={<span className="live-dot" aria-hidden="true" />}
-            >
-              Live
-            </Badge>
-          )}
+          {shown && <RunStatusBadge run={shown} />}
           <span className="muted" aria-live="polite">
             {status}
           </span>

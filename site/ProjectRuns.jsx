@@ -1,10 +1,10 @@
 // A project's run list: each run's accuracy at a glance, from its overview
 // summary, and a chart of how accuracy changes from run to run.
-import {Anchor, Badge, Paper} from '@mantine/core';
+import {Anchor, Paper} from '@mantine/core';
 import {useId, useState} from 'react';
-import {useChartTheme} from './Layout.jsx';
+import {RunStatusBadge, useChartTheme} from './Layout.jsx';
 import {runHref} from './ReportLinks.jsx';
-import {correlationStats} from './model.js';
+import {correlationStats, withRunStatus} from './model.js';
 
 // The statistics a run card and the trend chart show, from an overview
 // summary (docs/backend-design.md §5). Values are the summary's own
@@ -54,7 +54,6 @@ export function runStats(summary, groupKeys = []) {
   };
 }
 
-const stateColor = (state) => (state === 'running' ? 'teal' : state === 'failed' ? 'red' : 'gray');
 const POINT_STATES = ['completed', 'running', 'failed', 'queued'];
 const POINT_LEGEND = [
   ['completed', 'Completed'],
@@ -104,7 +103,7 @@ export function RunCard({run, stats}) {
       <div className="run-card-head">
         <div className="run-item">
           <Anchor href={runHref(run.key)} className="run-title">{run.title}</Anchor>
-          <Badge variant="light" color={stateColor(run.state)}>{run.state}</Badge>
+          <RunStatusBadge run={withRunStatus(run)} />
         </div>
         <span className="muted run-meta">
           {run.key} · started {started ? new Date(started).toLocaleString() : '—'} · updated{' '}

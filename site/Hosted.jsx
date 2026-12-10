@@ -1,6 +1,6 @@
 // API data source (docs/backend-design.md §6): the run list and one run read
 // from /api/v1 page by page, with server-computed summaries.
-import {Anchor, Badge, Button, Paper, Tabs} from '@mantine/core';
+import {Anchor, Button, Paper, Tabs} from '@mantine/core';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {PendingProgress, ReportBreadcrumb, ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
 import {Benchmark, Summary} from './Charts.jsx';
@@ -15,6 +15,7 @@ import {
   chartPromote,
   mergeUnitTotals,
   promotedParam,
+  withRunStatus,
 } from './model.js';
 import {OverviewGroups, useOverviewGroups} from './OverviewGroups.jsx';
 import {fullCharts} from './resample.js';
@@ -961,6 +962,7 @@ export function HostedReport({runKey}) {
         {manifest.project && <ReportBreadcrumb project={manifest.project} title={report.title} />}
         <ReportHeader
           report={report}
+          run={withRunStatus(manifest)}
           actions={<DownloadCsv key={manifest.id} runKey={runKey} manifest={manifest} />}
           status={
             error
@@ -974,11 +976,6 @@ export function HostedReport({runKey}) {
             <Button size="compact-xs" variant="default" onClick={refresh}>
               {error ? 'Retry' : 'Refresh'}
             </Button>
-          )}
-          {manifest.state === 'failed' && (
-            <Badge color="red" variant="light">
-              Failed
-            </Badge>
           )}
         </ReportHeader>
         {derived ? (

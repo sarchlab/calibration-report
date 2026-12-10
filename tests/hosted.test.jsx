@@ -201,7 +201,8 @@ function stubApi(state) {
     else if (path === 'api/v1/runs?project=mgpusim') body = {
       project: {key: 'mgpusim', name: 'MGPUSim'},
       runs: (state.runKeys ?? ['demo']).map((key) => ({
-        key, title: key === 'demo' ? 'Hosted fixture' : key, state: 'running', updated_at: new Date().toISOString(),
+        key, title: key === 'demo' ? 'Hosted fixture' : key, state: 'running',
+        updated_at: state.runUpdatedAt ? state.updatedAt : new Date().toISOString(),
       })),
     };
     else if (path === 'api/v1/runs/demo') {
@@ -398,6 +399,27 @@ test('the project links each run by key and its breadcrumb links home', async ()
   const link = await screen.findByRole('link', {name: 'Hosted fixture'});
   expect(link.getAttribute('href')).toBe('?run=demo');
   expect(screen.getByRole('link', {name: 'Projects'}).getAttribute('href')).toBe('./');
+});
+
+test('a failed hosted run shows finished, with how it ended, and no failure badge', async () => {
+  stubApi({revision: 1, state: 'failed'});
+  mount(<HostedReport runKey="demo" />);
+  await screen.findByText('Overview · Accuracy summary');
+  const badge = document.querySelector('.report-header .run-status');
+  expect(badge.textContent).toBe('finished');
+  expect(badge.getAttribute('title')).toBe('Workflow reported a failed job');
+  expect(document.querySelectorAll('.report-header .run-status')).toHaveLength(1);
+  // A failed run may be reopened: Refresh stays.
+  expect(screen.getByRole('button', {name: 'Refresh'})).toBeTruthy();
+});
+
+test('a project card shows a stale running run as finished', async () => {
+  stubApi({revision: 1, updatedAt: new Date(Date.now() - 25 * 60 * 60_000).toISOString(), runUpdatedAt: true});
+  mount(<RunList projectKey="mgpusim" />);
+  await screen.findByRole('link', {name: 'Hosted fixture'});
+  const badge = document.querySelector('.run-card .run-status');
+  expect(badge.textContent).toBe('finished');
+  expect(badge.getAttribute('title')).toMatch(/^No new data since /);
 });
 
 test('the persistent settings menu contains the theme choice', async () => {

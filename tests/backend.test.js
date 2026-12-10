@@ -33,6 +33,7 @@ import {
   percentileRanks,
   rankingStats,
   relabelPairs,
+  RUN_IDLE_MS,
   summaryCharts,
   mergeUnitTotals,
   rowMarks,
@@ -523,6 +524,42 @@ describe.skipIf(!dsn)('hosted backend', () => {
       const {body, headers} = await api('');
       expect(body.map((run) => run.key)).toContain('synthetic');
       expect(headers.get('cache-control')).toBe('no-cache');
+    });
+
+    it('derives each run’s status from its stored state and last write', async () => {
+      // Completed (`synthetic`), failed, running, and running without a
+      // write for 25 hours.
+      const small = {...report, data: report.data.slice(0, 20)};
+      importReport(small, 'status-failed', true);
+      await call('finish_run', 'status-failed', 'failed', null);
+      importReport(small, 'status-running', true);
+      importReport(small, 'status-stale', true);
+      await sql(`UPDATE cr.runs SET updated_at = now() - interval '25 hours' WHERE key = 'status-stale'`);
+      const expected = {
+        synthetic: ['completed', 'finished', 'completed'],
+        'status-failed': ['failed', 'finished', 'failed'],
+        'status-running': ['running', 'running', null],
+        'status-stale': ['running', 'finished', 'stale'],
+      };
+      const listed = new Map((await api('')).body.map((run) => [run.key, run]));
+      for (const [key, [state, status, ended]] of Object.entries(expected)) {
+        // The stored state stays; the shown status is added.
+        expect(listed.get(key)).toMatchObject({state, status, ended});
+        const manifest = (await api('/' + key)).body;
+        expect(manifest).toMatchObject({state, status, ended});
+        expect(manifest.report.live).toBe(status === 'running');
+        const stats = await api('/' + key + '/stats', {waitUntil: null});
+        expect(stats.body).toMatchObject({state, status, ended});
+      }
+      // Running for 24 hours less a millisecond after its last write, then
+      // finished at exactly 24 hours.
+      const written = Date.parse(listed.get('status-running').updated_at);
+      const at = (ms) => api('/status-running', {now: () => written + ms});
+      expect((await at(RUN_IDLE_MS - 1)).body).toMatchObject({status: 'running', ended: null});
+      expect((await at(RUN_IDLE_MS)).body).toMatchObject({status: 'finished', ended: 'stale'});
+      // A failed run reopened by a new job writes, so it shows running again.
+      importReport(small, 'status-failed', true);
+      expect((await api('/status-failed')).body).toMatchObject({state: 'running', status: 'running'});
     });
 
     it('locates a chart by its stable parameter identity', async () => {
@@ -1030,6 +1067,8 @@ describe.skipIf(!dsn)('hosted backend', () => {
         rid: manifest.id,
         key: 'stats-shape',
         state: 'running',
+        status: 'running',
+        ended: null,
         revision: manifest.revision,
         updated_at: manifest.updated_at,
         group_keys: Object.keys(manifest.report.groups),
