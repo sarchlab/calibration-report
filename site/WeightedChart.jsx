@@ -3,130 +3,145 @@
 // the smallest, with a box plot of its launches' errors, a large dot at the
 // benchmark's weighted error on top, and a line at the suite's. The
 // Overview ranks its selected groups' benchmarks together, as one suite.
-import {Paper} from '@mantine/core';
+import {Button, Paper, SegmentedControl} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
 import {useCallback, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {niceStep, tickLabel} from './ProjectRuns.jsx';
 import {benchmarkAnchor, SectionLink, summaryAnchor} from './ReportLinks.jsx';
-import {displayName, orderedMean, preferErrorLog} from './model.js';
+import {displayName, orderedMean, preferErrorLog, WEIGHTED_FLOOR} from './model.js';
 import {ChartModal, ExpandButton, PlotDetails, useEscapeClose} from './Charts.jsx';
 
 const H = 284,
   AXIS = 46,
   RIGHT = 12,
-  TOP = 12,
-  BOTTOM = 92,
+  // Room above and below the plot for the marks of launches beyond the
+  // axis (beyondMark), and below them the slanted labels.
+  TOP = 14,
+  BOTTOM = 102,
+  LABEL_GAP = 22,
   MIN_BAND = 18,
   BIG = 5,
   SMALL = 2.5;
 
 export const formatError = (error) => +error.toPrecision(3) + '%';
 
-// The error axis shared by the groups `data`: linear from 0 over every
-// value, or logarithmic by decades when the errors spread over orders of
-// magnitude. A log axis spans the values too, but at most a decade below
-// the least box (Q1) or dot and 1 above the greatest box (Q3) or dot, so a
-// few extreme launches do not squeeze the boxes; `bounds` then holds its
-// least and greatest powers of ten, and launches beyond them (exact
-// matches always) are beyond the axis (beyondAxis). A dot or box at 0
-// sits at the floor.
-// Decades a log axis keeps below the least box (Q1) or dot, and above the
-// greatest box (Q3), dot or weighted error.
-const FLOOR_DECADES = 1;
-const TOP_DECADES = 1;
-export function errorAxis(data) {
+// 10^k exactly as its decimal literal reads, and the powers of ten at or
+// below, and at or above, a positive value (checked against pow10, as
+// Math.log10 may round a value just off a power of ten onto it).
+const pow10 = (k) => Number('1e' + k);
+const floorPower = (value) => {
+  let k = Math.floor(Math.log10(value));
+  if (value < pow10(k)) k--;
+  else if (value >= pow10(k + 1)) k++;
+  return k;
+};
+const ceilPower = (value) => {
+  const k = floorPower(value);
+  return value === pow10(k) ? k : k + 1;
+};
+
+// Every value the groups `data` plot: weighted errors, boxes, whiskers and
+// outliers; their greatest, and their least positive.
+function plotted(data) {
   const values = [];
   let max = 0,
-    least = Infinity,
-    fitMax = 0,
-    fitLeast = Infinity;
-  const note = (value) => {
-    values.push(value);
+    least = Infinity;
+  for (const group of data) {
+    values.push(group.error);
+    for (const column of group.benchmarks)
+      values.push(column.error, column.q1, column.median, column.q3, column.lo, column.hi, ...column.outliers);
+  }
+  for (const value of values) {
     if (value > max) max = value;
     if (value > 0 && value < least) least = value;
-  };
-  // What the axis always shows: the dots, boxes and weighted error line.
-  const fit = (low, high = low) => {
-    if (high > fitMax) fitMax = high;
-    if (low > 0 && low < fitLeast) fitLeast = low;
-  };
-  for (const group of data) {
-    note(group.error);
-    fit(group.error);
-    for (const column of group.benchmarks) {
-      for (const value of [column.error, column.q1, column.median, column.q3, column.lo, column.hi, ...column.outliers])
-        note(value);
-      fit(column.error);
-      fit(column.q1, column.q3);
-    }
   }
-  // Few values may not sway preferErrorLog, so errors two orders of
-  // magnitude apart also choose log here, lest the least sit on 0.
-  if (max > 0 && (preferErrorLog(values) || max / least >= 100)) {
-    const decade = (value, round) => round(Math.log10(value));
-    let low = decade(least, Math.floor);
-    if (fitLeast < Infinity) low = Math.max(low, decade(fitLeast, Math.floor) - FLOOR_DECADES);
-    let high = decade(max, Math.ceil);
-    if (fitMax > 0) high = Math.min(high, decade(fitMax, Math.ceil) + TOP_DECADES);
-    high = Math.max(low + 1, high);
+  return {values, max, least};
+}
+
+// Whether the groups `data` take a log axis by default: when their errors
+// spread over orders of magnitude (preferErrorLog), or, as few values may
+// not sway that, when the greatest is 100 times the least positive one.
+export function autoErrorLog(data) {
+  const {values, max, least} = plotted(data);
+  return max > 0 && (preferErrorLog(values) || max / least >= 100);
+}
+
+// Whether the trimmed axis of the groups `data` (top edge `top`, on a log
+// axis also WEIGHTED_FLOOR: see weightedTop) leaves any launch out, so that
+// choosing between full and trimmed matters.
+export function weightedTrimmable(data, top, log) {
+  if (top == null) return false;
+  const floor = log && top > WEIGHTED_FLOOR;
+  return data.some((group) =>
+    group.benchmarks.some((column) => column.above > 0 || (floor && column.below > 0)));
+}
+
+// The error axis shared by the groups `data`, `log` or linear. Full, it
+// covers every value: linear from 0, log from the decade of the least
+// positive value (exact matches sit at its floor). With `clip` (Trimmed)
+// it ends at the top edge `top`, and a log one starts at WEIGHTED_FLOOR
+// (when `top` lies above it): values beyond are clamped to the edge, and
+// `top` and `floor` name the edges that cut (null otherwise).
+export function errorAxis(data, {log = false, clip = false, top = null} = {}) {
+  const {max, least} = plotted(data);
+  const trim = clip && top != null;
+  if (log && max > 0) {
+    const floored = trim && top > WEIGHTED_FLOOR;
+    const low = floored ? Math.log10(WEIGHTED_FLOOR) : floorPower(least);
+    const topValue = trim ? Math.max(top, pow10(low)) : pow10(Math.max(low + 1, ceilPower(max)));
+    const high = Math.max(Math.log10(topValue), low + 0.1);
     const ticks = [];
-    for (let power = low; power <= high; power++)
-      for (const m of high - low === 1 ? [1, 2, 5] : [1])
-        if (power + Math.log10(m) <= high) ticks.push(m * 10 ** power);
+    for (let power = low; power <= Math.floor(high); power++)
+      for (const m of high - low <= 1.5 ? [1, 2, 5] : [1])
+        if (m * pow10(power) <= topValue * (1 + 1e-9)) ticks.push(m * pow10(power));
+    // A trimmed top edge is labeled too, unless a tick is close below it.
+    if (trim && Math.log10(topValue / ticks.at(-1)) > 0.25) ticks.push(topValue);
+    const bottom = pow10(low);
     return {
       ticks,
       label: (tick) => +tick.toPrecision(3) + '%',
-      share: (value) => (Math.log10(Math.min(Math.max(value, 10 ** low), 10 ** high)) - low) / (high - low),
-      bounds: {low, high},
+      share: (value) => (Math.log10(Math.min(Math.max(value, bottom), topValue)) - low) / (high - low),
+      top: trim ? top : null,
+      floor: floored ? WEIGHTED_FLOOR : null,
     };
   }
-  const step = niceStep(max / 4);
-  const top = step * Math.max(1, Math.ceil(max / step));
+  const end = trim ? top : max;
+  const step = niceStep(end / 4);
+  const last = trim ? end : step * Math.max(1, Math.ceil(max / step));
+  const count = Math.floor(last / step + 1e-9) + 1;
+  const ticks = Array.from({length: count}, (_, i) => step * i);
+  // A trimmed top edge is labeled too, unless a tick is close below it.
+  if (trim && last - ticks.at(-1) > step * 0.4) ticks.push(last);
   return {
-    ticks: Array.from({length: Math.round(top / step) + 1}, (_, i) => step * i),
-    label: (tick) => tickLabel(tick, step) + '%',
-    share: (value) => value / top,
+    ticks,
+    label: (tick) => (trim && tick === last && tick % step ? +tick.toPrecision(3) : tickLabel(tick, step)) + '%',
+    share: (value) => Math.min(value, last) / last,
+    top: trim ? top : null,
+    floor: null,
   };
 }
 
-// How many launches of `column` lie beyond the log `axis`, {below, above}
-// (none on a linear one), counted exactly from its `decades`. Without them
-// (an older summary) the box and outliers only tell whether any do: the
-// counts are then null or 0.
-export function beyondAxis(column, axis) {
-  if (!axis.bounds) return {below: 0, above: 0};
-  const {low, high} = axis.bounds;
-  if (column.decades) {
-    const [zeros, first, ...counts] = column.decades;
-    let below = zeros,
-      above = 0;
-    counts.forEach((count, i) => {
-      if (first + i < 2 * low) below += count;
-      else if (first + i > 2 * high) above += count;
-    });
-    return {below, above};
-  }
-  const values = [column.lo, column.hi, ...column.outliers];
-  return {
-    below: values.some((value) => !(value >= 10 ** low)) ? null : 0,
-    above: values.some((value) => value > 10 ** high) ? null : 0,
-  };
-}
+// How many launches of `column` lie beyond the edges that cut `axis`,
+// {below, above}: its exact counts (weightedAccuracy), or 0 for an edge
+// that does not cut.
+export const beyondAxis = (column, axis) => ({
+  below: axis.floor != null ? column.below ?? 0 : 0,
+  above: axis.top != null ? column.above ?? 0 : 0,
+});
 
-// Whether a column of the groups `data` has launches beyond its axis.
-const truncates = (data) => {
-  const axis = errorAxis(data);
-  return data.some((group) => group.benchmarks.some((column) => {
-    const {below, above} = beyondAxis(column, axis);
-    return below !== 0 || above !== 0;
-  }));
-};
+// Whether `axis` draws an outlier at `value`: not when an edge cuts it off.
+const drawn = (value, axis) => (axis.top == null || value <= axis.top) && (axis.floor == null || value >= axis.floor);
 
-// A column's mark for launches beyond the axis: a small triangle, its tip
-// at the plot's `edge`, pointing down (`direction` 1) or up (-1) past it.
+// A column's mark for launches beyond the axis: a small triangle in the
+// margin past the plot's `edge`, pointing down (`direction` 1) or up (-1)
+// away from it, `gap` beyond the edge so that a dot on the edge (even
+// hovered, with its outline) never covers it.
 const TRIANGLE = 3;
-const beyondMark = (cx, edge, direction) =>
-  `M${cx - TRIANGLE},${edge - direction * 1.5 * TRIANGLE}L${cx + TRIANGLE},${edge - direction * 1.5 * TRIANGLE}L${cx},${edge}Z`;
+const MARK_GAP = BIG + 3;
+const beyondMark = (cx, edge, direction, gap = MARK_GAP) => {
+  const base = edge + direction * gap;
+  return `M${cx - TRIANGLE},${base}L${cx + TRIANGLE},${base}L${cx},${base + direction * 1.5 * TRIANGLE}Z`;
+};
 
 const MAX_CHARS = 16;
 // A column's React key: names may hold any character.
@@ -145,10 +160,11 @@ export function weightedSuite(data) {
 }
 
 // Where everything of the groups `data` sits in a plot `width` wide (0
-// before it is measured) and `height` high: the axis, the suite's columns,
+// before it is measured) and `height` high, on the axis `scale` ({log,
+// clip, top}: errorAxis): the axis, the suite's columns,
 // their labels and centers, and the width of a box.
-function layout(data, width, height) {
-  const axis = errorAxis(data);
+function layout(data, width, height, scale) {
+  const axis = errorAxis(data, scale);
   const {error, columns} = weightedSuite(data);
   const labels = columns.map(({benchmark}) => {
     const label = displayName(benchmark);
@@ -175,8 +191,8 @@ function layout(data, width, height) {
 // and scrolling sideways when its columns need more than its width; with
 // `fill`, as large as the expanded overlay's plot area. Each column is one
 // link to its benchmark; `onNavigate` runs when one is followed. `anchor`
-// is the chart's own fragment.
-function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNavigate = null}) {
+// is the chart's own fragment, `scale` the axis (errorAxis).
+function WeightedPlot({data, groupName, named, theme, anchor, scale, fill = false, onNavigate = null}) {
   const {ref, width, height: room} = useElementSize();
   // The overlay leaves room for a sideways scrollbar.
   const height = fill ? Math.max(H, room - 16) : H;
@@ -184,8 +200,8 @@ function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNa
   // in, so new data (a live update may reorder or drop columns) shows none.
   const [hovered, setHover] = useState(null);
   const {axis, error, columns, labels, left, W, band, box, plotHeight, y, centers, beyond} = useMemo(
-    () => layout(data, width, height),
-    [data, width, height],
+    () => layout(data, width, height, scale),
+    [data, width, height, scale],
   );
   const hover = hovered?.data === data && hovered.i < columns.length ? hovered.i : null;
   const shown = hover === null ? null : columns[hover];
@@ -258,7 +274,7 @@ function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNa
           {columns.map((column, i) => (
             <text
               key={columnKey(column)}
-              transform={`translate(${centers[i] + 3.5},${height - BOTTOM + 8}) rotate(-50)`}
+              transform={`translate(${centers[i] + 3.5},${height - BOTTOM + LABEL_GAP}) rotate(-50)`}
               textAnchor="end"
               className={'weighted-tick' + (hover === i ? ' active' : '')}
               fill={theme.label}
@@ -279,11 +295,9 @@ function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNa
           {/* Outliers, and the marks of launches beyond the axis (in place
               of those outliers), are not targets of their own. */}
           {columns.map((column, i) => {
-            const shownOutlier = (value) =>
-              !axis.bounds || (value >= 10 ** axis.bounds.low && value <= 10 ** axis.bounds.high);
             return (
               <g key={columnKey(column)} className="weighted-outliers" pointerEvents="none">
-                {column.outliers.filter(shownOutlier).map((value, j) => (
+                {column.outliers.filter((value) => drawn(value, axis)).map((value, j) => (
                   <circle key={j} cx={centers[i]} cy={y(value)} r={SMALL} fill="none" stroke={color} strokeOpacity={0.6} />
                 ))}
                 {beyond[i].below !== 0 && (
@@ -385,9 +399,7 @@ function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNa
               if (count === 0) return null;
               return (
                 <span key={side} className="weighted-beyond-count">
-                  {count === null
-                    ? 'Launches ' + side + ' the axis'
-                    : count.toLocaleString() + (count === 1 ? ' launch ' : ' launches ') + side + ' the axis'}
+                  {count.toLocaleString() + (count === 1 ? ' launch ' : ' launches ') + side + ' the axis'}
                 </span>
               );
             })}
@@ -399,17 +411,71 @@ function WeightedPlot({data, groupName, named, theme, anchor, fill = false, onNa
 }
 
 // The weighted chart of the groups `data` ([{group, error, benchmarks}],
-// see weightedCharts), drawn as one suite (weightedSuite); `count` is the
-// comparisons it covers. `groupName(key)` names a group, and `named` (an
-// Overview of several selected groups, even when only one of them has
-// comparisons) names each benchmark's group in its tooltip and label, as
-// groups may share benchmark names. Like the other summary charts, it
-// expands to a full-screen overlay.
-export function WeightedChart({data, count, groupName, named = false, scope, theme}) {
+// see weightedCharts), drawn as one suite (weightedSuite), with `top` the
+// top edge of its trimmed axis (weightedTop); `count` is the comparisons it
+// covers. `groupName(key)` names a group, and `named` (an Overview of
+// several selected groups, even when only one of them has comparisons)
+// names each benchmark's group in its tooltip and label, as groups may
+// share benchmark names. Like the CDF, its axis is log or linear (the
+// automatic choice unless toggled) and trimmed unless "Full" is chosen,
+// both remembered per scope in `preferences` (a Map; without one, the
+// chart keeps its own); like the other summary charts, it expands to a
+// full-screen overlay.
+export function WeightedChart({
+  data,
+  top = null,
+  count,
+  groupName,
+  named = false,
+  scope,
+  theme,
+  preferences = null,
+  setPreference = null,
+}) {
   const [expanded, setExpanded] = useState(false);
   const collapse = useCallback(() => setExpanded(false), []);
+  const [own, setOwn] = useState(() => new Map());
+  const choices = preferences ?? own;
+  const choose = setPreference ?? ((key, value) => setOwn((map) => new Map(map).set(key, value)));
   const {error} = useMemo(() => weightedSuite(data), [data]);
-  const truncated = useMemo(() => truncates(data), [data]);
+  const logKey = JSON.stringify(['weighted-log', scope]);
+  const autoLog = useMemo(() => autoErrorLog(data), [data]);
+  const log = choices.get(logKey) ?? autoLog;
+  const rangeKey = JSON.stringify(['weighted-range', scope]);
+  const trims = useMemo(() => weightedTrimmable(data, top, log), [data, top, log]);
+  const clip = trims && (choices.get(rangeKey) ?? true);
+  const scale = useMemo(() => ({log, clip, top}), [log, clip, top]);
+  const truncated = useMemo(() => {
+    const axis = errorAxis(data, scale);
+    return data.some((group) => group.benchmarks.some((column) => {
+      const {below, above} = beyondAxis(column, axis);
+      return below > 0 || above > 0;
+    }));
+  }, [data, scale]);
+  const controls = (
+    <>
+      {trims && (
+        <SegmentedControl
+          size="xs"
+          aria-label="Axis range"
+          value={clip ? 'trimmed' : 'full'}
+          data={[
+            {value: 'full', label: 'Full'},
+            {value: 'trimmed', label: 'Trimmed'},
+          ]}
+          onChange={(value) => choose(rangeKey, value === 'trimmed')}
+        />
+      )}
+      <Button
+        size="compact-xs"
+        variant={log ? 'filled' : 'default'}
+        aria-pressed={log}
+        onClick={() => choose(logKey, !log)}
+      >
+        Y log
+      </Button>
+    </>
+  );
   const anchor = summaryAnchor(scope, 'weighted');
   const title = 'Benchmark error (weighted)';
   const color = theme.palette[0];
@@ -447,15 +513,15 @@ export function WeightedChart({data, count, groupName, named = false, scope, the
       {truncated && (
         <li className="weighted-beyond-key">
           <svg className="key wide" viewBox="0 0 22 12" aria-hidden="true">
-            <path d={beyondMark(5, 8.25, 1)} fill={color} />
-            <path d={beyondMark(17, 3.75, -1)} fill={color} />
+            <path d={beyondMark(5, 3.75, 1, 0)} fill={color} />
+            <path d={beyondMark(17, 8.25, -1, 0)} fill={color} />
           </svg>
           Launches beyond the axis
         </li>
       )}
     </ul>
   );
-  const plot = {data, groupName, named, theme, anchor};
+  const plot = {data, groupName, named, theme, anchor, scale};
   return (
     <Paper component="figure" className="card report-anchor weighted-chart" id={anchor} withBorder radius="md" p="md">
       <figcaption className="linked-heading">
@@ -463,12 +529,13 @@ export function WeightedChart({data, count, groupName, named = false, scope, the
         <SectionLink id={anchor} title={title} />
       </figcaption>
       <div className="scale-controls" role="group" aria-label="Chart controls">
+        {controls}
         <ExpandButton title={title} onClick={() => setExpanded(true)} />
       </div>
       {legend}
       <WeightedPlot {...plot} />
       <ChartModal opened={expanded} onClose={collapse} title={title}>
-        <WeightedOverlay legend={legend} onClose={collapse}>
+        <WeightedOverlay legend={legend} controls={controls} onClose={collapse}>
           <WeightedPlot {...plot} fill onNavigate={collapse} />
         </WeightedOverlay>
       </ChartModal>
@@ -480,19 +547,24 @@ export function WeightedChart({data, count, groupName, named = false, scope, the
           shows the errors of all its launches, unweighted, so the dot can sit outside it. The box
           spans their middle half with a line at their median, the whiskers reach the furthest
           launch within 1.5 IQR of the box, and circles mark the launches beyond (a sample of them,
-          evenly spaced and always the extremes, when there are many). Click a column to show its
-          benchmark.
+          evenly spaced and always the extremes, when there are many). Trimmed, the axis ends where
+          the CDF's trimmed range does (but never below a box or dot) and a log axis starts at 1%;
+          triangles mark columns with launches beyond. Click a column to show its benchmark.
         </p>
       </PlotDetails>
     </Paper>
   );
 }
 
-// The expanded weighted chart: its legend and plot; Escape closes it.
-function WeightedOverlay({legend, onClose, children}) {
+// The expanded weighted chart: its controls, legend and plot; Escape
+// closes it.
+function WeightedOverlay({legend, controls, onClose, children}) {
   useEscapeClose(onClose);
   return (
     <>
+      <div className="scale-controls chart-overlay-controls" role="group" aria-label="Chart controls">
+        {controls}
+      </div>
       {legend}
       {children}
     </>

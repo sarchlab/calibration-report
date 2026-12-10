@@ -1482,9 +1482,12 @@ export function Summary({
             />
           ))}
         </Paper>
-        {model.weighted.length > 0 && (
+        {model.weighted.groups.length > 0 && (
           <WeightedChart
-            data={model.weighted}
+            data={model.weighted.groups}
+            top={model.weighted.top}
+            preferences={preferences}
+            setPreference={setPreference}
             count={count}
             groupName={groupName}
             named={named}

@@ -1,4 +1,5 @@
 import {expect, test} from 'vitest';
+import {cdfTrim} from '../site/drawing.js';
 import {
   OUTLIER_DOTS,
   OUTLIER_DOTS_TOTAL,
@@ -6,7 +7,9 @@ import {
   outlierDots,
   comparisonPairs,
   boxStats,
-  launchDecades,
+  launchesBeyond,
+  WEIGHTED_FLOOR,
+  weightedTop,
   weightedAccuracy,
   weightedCharts,
   weightedFromPairs,
@@ -32,7 +35,7 @@ const row = (group, name, x, error, extra = {}) => ({
 });
 const launch = (kernel, index) => ({launch: {kernel, index}});
 const weighted = (rows, groups = ['g']) =>
-  weightedFromPairs(comparisonPairs(rows, benchmarks), groups);
+  weightedFromPairs(comparisonPairs(rows, benchmarks), groups).groups;
 
 test('nests launches in x, x in series, series in benchmarks and benchmarks in the group', () => {
   const rows = [
@@ -121,18 +124,21 @@ test('the summary encodes the box plot of each benchmark compactly, as the file 
   const [first] = summary.weighted;
   expect(first[0]).toBe(0);
   // Series 12.35% and 20% (launches 10%, 30% and 12.35%): [benchmark,
-  // error, series, launches, q1, median, q3, lo, hi, outliers, decades]:
-  // no exact match, 10% itself (key 2), and two between 10% and 100% (key 3).
+  // error, series, launches, q1, median, q3, lo, hi, outliers, above,
+  // below]: none beyond the trimmed axis, whose top is the greatest launch
+  // error, 30% (under 100%).
   const [[benchmarkIndex, ...rest]] = first[2];
   expect(summary.benchmarks[benchmarkIndex]).toBe('a');
-  expect(rest).toEqual([16.17, 2, 3, 11.17, 12.35, 21.17, 10, 30, [], [0, 2, 1, 2]]);
+  expect(rest).toEqual([16.17, 2, 3, 11.17, 12.35, 21.17, 10, 30, [], 0, 0]);
+  expect(summary.weighted_top).toBe(30);
   // No plots beyond the samples' (none here).
   expect(summary.plots).toEqual({});
   const file = weightedFromPairs(comparisonPairs(rows, benchmarks), ['g', 'h']);
   const decoded = weightedCharts(summary);
   const compact = (value) => Number(value.toPrecision(4));
-  expect(decoded).toEqual(
-    file.map((group) => ({
+  expect(decoded).toEqual({
+    top: file.top,
+    groups: file.groups.map((group) => ({
       ...group,
       error: compact(group.error),
       benchmarks: group.benchmarks.map((b) => ({
@@ -141,7 +147,7 @@ test('the summary encodes the box plot of each benchmark compactly, as the file 
         outliers: b.outliers.map(compact),
       })),
     })),
-  );
+  });
 });
 
 test('weightedAccuracy groups series by the given parameter-set name', () => {
@@ -149,7 +155,7 @@ test('weightedAccuracy groups series by the given parameter-set name', () => {
     [row('g', 'b', 1, 10, {series: 7}), row('g', 'b', 1, 30, {series: 8})],
     benchmarks,
   );
-  const [group] = weightedAccuracy(pairs, (pair) => pair.point.series, ['g']);
+  const {groups: [group]} = weightedAccuracy(pairs, (pair) => pair.point.series, ['g']);
   expect([group.benchmarks[0].count, group.benchmarks[0].lo, group.benchmarks[0].hi]).toEqual([2, 10, 30]);
 });
 
@@ -178,26 +184,19 @@ test('a box plot has linearly interpolated quartiles, whiskers at 1.5 IQR and ou
   expect(box.q3).toBeCloseTo(11.75, 12);
   expect([box.lo, box.hi, box.outliers]).toEqual([3, 14, [-10, 40]]);
   // One series: everything is its error.
-  expect(boxStats([7])).toEqual({q1: 7, median: 7, q3: 7, lo: 7, hi: 7, outliers: [], decades: [0, 1, 1]});
+  expect(boxStats([7])).toEqual({q1: 7, median: 7, q3: 7, lo: 7, hi: 7, outliers: []});
   // All equal: a flat box and no outliers.
-  expect(boxStats([4, 4, 4, 4])).toEqual({q1: 4, median: 4, q3: 4, lo: 4, hi: 4, outliers: [], decades: [0, 1, 4]});
+  expect(boxStats([4, 4, 4, 4])).toEqual({q1: 4, median: 4, q3: 4, lo: 4, hi: 4, outliers: []});
   // Exact matches are values like any other.
-  expect(boxStats([0, 0, 0, 1])).toEqual({q1: 0, median: 0, q3: 0.25, lo: 0, hi: 0.25, outliers: [1], decades: [3, 0, 1]});
+  expect(boxStats([0, 0, 0, 1])).toEqual({q1: 0, median: 0, q3: 0.25, lo: 0, hi: 0.25, outliers: [1]});
 });
 
 test('a whisker never points into the box, and outliers stay those beyond the fences', () => {
   // q3 = 40 is interpolated past every value inside the upper fence (88.75):
   // the upper whisker has no length, and 100 is an outlier.
-  expect(boxStats([0, 10, 20, 100])).toEqual({q1: 7.5, median: 15, q3: 40, lo: 0, hi: 40, outliers: [100], decades: [1, 2, 1, 1, 1]});
+  expect(boxStats([0, 10, 20, 100])).toEqual({q1: 7.5, median: 15, q3: 40, lo: 0, hi: 40, outliers: [100]});
   // The mirror image: q1 = 60, below every value inside the lower fence.
-  expect(boxStats([0, 80, 90, 100])).toEqual({q1: 60, median: 85, q3: 92.5, lo: 60, hi: 100, outliers: [0], decades: [1, 3, 2, 1]});
-});
-
-test('launch counts by decade tell, exactly, how many lie beyond any power of ten', () => {
-  // Key 2k: 10^k itself; 2k + 1: between 10^k and 10^(k+1).
-  expect(launchDecades(Float64Array.from([0, 0, 0.001, 0.005, 1, 100, 250]))).toEqual([2, -6, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1]);
-  expect(launchDecades(Float64Array.from([0]))).toEqual([1]);
-  expect(launchDecades(new Float64Array(0))).toEqual([0]);
+  expect(boxStats([0, 80, 90, 100])).toEqual({q1: 60, median: 85, q3: 92.5, lo: 60, hi: 100, outliers: [0]});
 });
 
 test('a benchmark with many outliers keeps exact statistics and draws a rank sample, extremes included', () => {
@@ -226,9 +225,58 @@ test('a benchmark with many outliers keeps exact statistics and draws a rank sam
     rows: rows.map((r, i) => ({...r, plot: Math.floor(i / 2) + 1})),
     benchmarks, groups: [[1, 'g', 'G']], overview: false,
   })({scurve: 0, cdf: 0, scatter: 0});
-  const [decoded] = weightedCharts(summary)[0].benchmarks;
+  const [decoded] = weightedCharts(summary).groups[0].benchmarks;
   expect([decoded.count, decoded.launches, decoded.outliers.length]).toEqual([1600, 3200, OUTLIER_DOTS]);
   expect(decoded.outliers.at(-1)).toBe(1299);
+  // The counts beyond the trimmed axis are exact over every launch, alike in
+  // both viewers: the 600 launches under 1%, and those over the top edge.
+  const all = rows.map((r) => r.values.sim - r.values.hw);
+  const top = weightedCharts(summary).top;
+  expect(decoded.below).toBe(600);
+  expect(decoded.above).toBe(all.filter((error) => error > top).length);
+  expect(decoded.above).toBeGreaterThan(0);
+  expect([a.above, a.below]).toEqual([decoded.above, decoded.below]);
+});
+
+test('the trimmed top edge is the CDF edge, over the same comparisons', () => {
+  // One launch per error 1%–300%: the CDF's 98th percentile, past 100%.
+  const rows = Array.from({length: 300}, (_, i) => row('g', 'a', 1, i + 1, {non_scaling_params: {p: i}}));
+  const pairs = comparisonPairs(rows, benchmarks);
+  const cap = cdfTrim(pairs, pairs.length, false);
+  expect(cap).toBeGreaterThan(100);
+  const {top, groups} = weightedFromPairs(pairs, ['g']);
+  // Rounded up to four significant digits, as the summary encodes it.
+  expect(Number(top.toPrecision(4))).toBe(top);
+  expect(top).toBeGreaterThanOrEqual(cap);
+  expect(top - cap).toBeLessThan(0.1);
+  expect(groups[0].benchmarks[0].above).toBe(300 - Math.floor(top));
+});
+
+test('the trimmed top edge never cuts a box or a dot', () => {
+  // A thousand launches at 5% put the 98th percentile at 5%, so the CDF
+  // stops at 100%; a benchmark of ten launches at 500% raises the edge.
+  const rows = [
+    ...Array.from({length: 1000}, (_, i) => row('g', 'a', 1, 5, {non_scaling_params: {p: i}})),
+    ...Array.from({length: 10}, (_, i) => row('g', 'b', 1, 500, {...launch('k', i)})),
+  ];
+  const pairs = comparisonPairs(rows, benchmarks);
+  expect(cdfTrim(pairs, pairs.length, false)).toBe(100);
+  const {top, groups} = weightedFromPairs(pairs, ['g']);
+  expect(top).toBe(500);
+  expect(groups[0].benchmarks.map((b) => b.above)).toEqual([0, 0]);
+});
+
+test('launches beyond count those over the top edge and those under 1%, exact matches included', () => {
+  const sorted = Float64Array.from([0, 0, 0.5, 0.99999, 1, 50, 100, 100.0001, 300]);
+  expect(WEIGHTED_FLOOR).toBe(1);
+  expect(launchesBeyond(sorted, 100)).toEqual({above: 2, below: 4});
+  expect(launchesBeyond(new Float64Array(0), 100)).toEqual({above: 0, below: 0});
+  // The edge, from every launch and the groups' boxes and dots.
+  const groups = [{error: 20, benchmarks: [{error: 20, q3: 40}]}];
+  expect(weightedTop(Float64Array.from([1, 2, 3]), groups)).toBe(40);
+  // The 98th percentile of 1, 2 and 1234.56: 2 + 0.94 × 1232.56 = 1160.6,
+  // rounded up to four digits.
+  expect(weightedTop(Float64Array.from([1, 2, 1234.56]), groups)).toBe(1161);
 });
 
 test('many benchmarks share the dot budget, each keeping its extremes', () => {

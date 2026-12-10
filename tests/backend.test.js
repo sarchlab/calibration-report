@@ -1605,9 +1605,11 @@ describe.skipIf(!dsn)('hosted backend', () => {
       ]) {
         const {body} = await api(`/weighted/summary?rid=${manifest.id}&scope=${scope}`);
         const file = weightedFromPairs(pairs.filter((pair) => keys.includes(pair.group)), keys);
-        expect(weightedCharts(body)).toEqual(rounded(file));
+        // The same edge and exact counts beyond it; values to four digits.
+        expect(weightedCharts(body)).toEqual({top: file.top, groups: rounded(file.groups)});
+        expect(body.weighted_top).toBe(file.top);
       }
-      const [gpuWeighted] = weightedFromPairs(pairs, ['gpu']);
+      const [gpuWeighted] = weightedFromPairs(pairs, ['gpu']).groups;
       const nw = gpuWeighted.benchmarks.find((b) => b.benchmark === 'rodinia_nw');
       // One series per penalty, both kernels' launches in it; the box
       // counts every valid comparison of the benchmark.
@@ -1616,7 +1618,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect(nw.launches).toBeGreaterThan(nw.count);
       // The wide benchmark: all 450 counted, at most OUTLIER_DOTS outliers.
       const {body} = await api(`/weighted/summary?rid=${manifest.id}&scope=group:${cpu}`);
-      const wide = weightedCharts(body)[0].benchmarks.find((b) => b.benchmark === 'rodinia_nw_wide');
+      const wide = weightedCharts(body).groups[0].benchmarks.find((b) => b.benchmark === 'rodinia_nw_wide');
       expect(wide.count).toBe(450);
       expect(wide.outliers.length).toBeLessThanOrEqual(OUTLIER_DOTS);
       expect(wide.lo).toBeLessThanOrEqual(wide.q1);

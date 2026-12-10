@@ -3,7 +3,7 @@ import {fireEvent, render, screen, waitFor, within} from '@testing-library/react
 import {afterEach, expect, test} from 'vitest';
 import {Report} from '../site/App.jsx';
 import {benchmarkAnchor} from '../site/ReportLinks.jsx';
-import {boxStats} from '../site/model.js';
+import {boxStats, buildSummary, launchesBeyond, weightedCharts, weightedTop} from '../site/model.js';
 import {WeightedChart, weightedSuite} from '../site/WeightedChart.jsx';
 
 const values = {
@@ -183,14 +183,37 @@ const column = (benchmark, errors) => ({
   count: errors.length,
   launches: errors.length,
   ...boxStats(errors),
+  errors,
 });
+// The groups `data` with the trimmed axis's top edge and each column's
+// counts beyond it, as weightedAccuracy finds them (from the columns'
+// `errors`).
+const withEdges = (data) => {
+  const sorted = (errors) => Float64Array.from(errors).sort();
+  const every = data.flatMap((group) => group.benchmarks.flatMap((b) => b.errors ?? []));
+  if (!every.length) return {top: null, data};
+  const top = weightedTop(sorted(every), data);
+  return {
+    top,
+    data: data.map((group) => ({
+      ...group,
+      benchmarks: group.benchmarks.map((b) => (b.errors ? {...b, ...launchesBeyond(sorted(b.errors), top)} : b)),
+    })),
+  };
+};
 const dots = () => screen.getAllByRole('link', {name: /over \d+ series$/});
 const groupName = (key) => key;
-const chart = (data) => (
-  <MantineProvider>
-    <WeightedChart data={[data]} count={1} groupName={groupName} scope="a" theme={theme} />
-  </MantineProvider>
-);
+const chart = (data) => {
+  const edges = withEdges([data]);
+  return (
+    <MantineProvider>
+      <WeightedChart data={edges.data} top={edges.top} count={1} groupName={groupName} scope="a" theme={theme} />
+    </MantineProvider>
+  );
+};
+// Chooses a range or scale in the card.
+const choose = (name) =>
+  fireEvent.click(name === 'Y log' ? screen.getAllByRole('button', {name})[0] : screen.getAllByRole('radio', {name})[0]);
 const num = (element, name) => Number(element.getAttribute(name));
 
 test('a live update drops a hover whose column moved or went away', () => {
@@ -327,6 +350,8 @@ test('errors two orders of magnitude apart choose a log axis, even when few', ()
   const {container} = render(
     chart({group: 'a', error: 25.05, benchmarks: [column('big', [50]), column('small', [0.1])]}),
   );
+  // Full: the small benchmark is not clamped to 1%.
+  choose('Full');
   const ticks = [...container.querySelectorAll('.weighted-plot svg > g > text')].map((t) => t.textContent);
   expect(ticks).toEqual(['0.1%', '1%', '10%', '100%']);
   // The small benchmark sits on its decade, not on the floor of the plot.
@@ -379,29 +404,6 @@ test('equal launches draw a flat box at their error', () => {
   expect(document.querySelectorAll('.weighted-outliers circle')).toHaveLength(0);
 });
 
-test('exact matches sit at the floor of a log axis', () => {
-  // Errors over five decades choose a log axis.
-  const errors = [0, 0, 0, 0.01, 0.1, 1, 10, 100, 1000];
-  const {container} = render(chart({group: 'a', error: 123, benchmarks: [column('z', errors)]}));
-  const ticks = [...container.querySelectorAll('.weighted-tick')].map((t) => t.textContent);
-  // Decades from one below the dot (123%; the box's Q1 is 0) to 1000%.
-  expect(ticks.slice(0, 3)).toEqual(['10%', '100%', '1000%']);
-  const grid = [...container.querySelectorAll('.weighted-plot svg > g > line')].map((line) => num(line, 'y1'));
-  const floor = Math.max(...grid);
-  const [link] = dots();
-  // q1 and the low whisker are 0: at the floor.
-  const box = link.querySelector('.weighted-box rect');
-  expect(num(box, 'y') + num(box, 'height')).toBeCloseTo(floor, 9);
-  expect(num(link.querySelectorAll('.weighted-box line')[1], 'y2')).toBeCloseTo(floor, 9);
-  // Below any log axis, they and 0.01%, 0.1% and 1% (more than a decade
-  // under the dot's 123%) are launches beyond it: a triangle down at the floor.
-  expect(container.querySelectorAll('.weighted-beyond.below')).toHaveLength(1);
-  expect(container.querySelector('.weighted-beyond.above')).toBeNull();
-  fireEvent.mouseEnter(link);
-  expect(screen.getByRole('status').textContent).toContain('6 launches below the axis');
-  // The statistics are the true ones, not where the marks are clamped.
-  expect(screen.getByRole('status').textContent).toContain('Launch whiskers0% – ');
-});
 
 // Ticks, the plot's floor and top (the least and greatest grid lines' y),
 // and the column triangles of the chart in `container`.
@@ -411,74 +413,261 @@ const axisOf = (container) => {
     ticks: [...container.querySelectorAll('.weighted-plot svg > g > text')].map((t) => t.textContent),
     floor: Math.max(...grid),
     top: Math.min(...grid),
-    below: [...container.querySelectorAll('.weighted-beyond.below')],
-    above: [...container.querySelectorAll('.weighted-beyond.above')],
+    below: [...container.querySelectorAll('.weighted-plot .weighted-beyond.below')],
+    above: [...container.querySelectorAll('.weighted-plot .weighted-beyond.above')],
   };
 };
-// The y of a triangle's tip: its third point (beyondMark).
-const tip = (path) => Number(path.getAttribute('d').split('L')[2].split(',')[1].replace('Z', ''));
+// The ys of a triangle's base and tip (beyondMark: base, base, tip), and
+// its x.
+const triangle = (path) => {
+  const points = path.getAttribute('d').replace(/[MZ]/g, '').split('L').map((point) => point.split(',').map(Number));
+  return {base: points[0][1], tip: points[2][1], x: points[2][0]};
+};
+const tooltip = (index = 0) => {
+  fireEvent.mouseEnter(dots()[index]);
+  const text = screen.getByRole('status').textContent;
+  fireEvent.mouseLeave(dots()[index]);
+  return text;
+};
+// Box, whiskers and dot within 10%–15% over 200 launches; outliers at 0
+// and far below 1%, and far above 100%, the trimmed top edge (the 98th
+// percentile is 15%, so the CDF stops at 100%).
+const wide = () => ({
+  ...column('wide', [0, 1e-7, 2e-7, ...Array.from({length: 200}, (_, i) => 10 + (i % 11) / 2), 1e5, 2e5]),
+  error: 12,
+});
 
-test('a log axis stops a decade below and above the boxes and dots, marking launches beyond', () => {
-  // Box, whiskers and dot within 10%–15%; outliers at 0 and far below, and
-  // far above.
-  const middle = Array.from({length: 11}, (_, i) => 10 + i / 2);
-  const wide = {...column('wide', [0, 1e-7, 2e-7, ...middle, 1e5, 2e5]), error: 12};
-  // A sample of its outliers, as in a large summary: the counts still
-  // cover every launch.
-  wide.outliers = [0, 1e-7, 2e5];
-  const {container} = render(chart({group: 'a', error: 12, benchmarks: [wide]}));
+test('a trimmed log axis runs from 1% to the top edge, marking launches beyond', () => {
+  const {container} = render(chart({group: 'a', error: 12, benchmarks: [wide()]}));
   const axis = axisOf(container);
-  // From a decade below 10% (not 1e-7%) to one above 15% (not 2e5%).
-  expect(axis.ticks).toEqual(['1%', '10%', '100%', '1000%']);
-  // Triangles at both edges, their tips on them, inert and of the box's color.
+  expect(axis.ticks).toEqual(['1%', '10%', '100%']);
+  // Triangles in the margins past both edges, pointing away from the plot,
+  // inert and of the box's color.
   expect(axis.below).toHaveLength(1);
   expect(axis.above).toHaveLength(1);
-  expect(tip(axis.below[0])).toBeCloseTo(axis.floor, 9);
-  expect(tip(axis.above[0])).toBeCloseTo(axis.top, 9);
+  const [below, above] = [triangle(axis.below[0]), triangle(axis.above[0])];
+  expect(below.base).toBeGreaterThan(axis.floor);
+  expect(below.tip).toBeGreaterThan(below.base);
+  expect(above.base).toBeLessThan(axis.top);
+  expect(above.tip).toBeLessThan(above.base);
+  expect(above.tip).toBeGreaterThanOrEqual(0);
   expect(axis.below[0].getAttribute('fill')).toBe(theme.palette[0]);
   expect(axis.below[0].closest('a')).toBeNull();
   expect(axis.below[0].closest('[pointer-events="none"]')).not.toBeNull();
   // The outliers beyond are not drawn one by one.
   expect(container.querySelectorAll('.weighted-outliers circle')).toHaveLength(0);
-  // The legend explains the triangles.
   expect(container.querySelector('.weighted-beyond-key').textContent).toBe('Launches beyond the axis');
-  // The tooltip has the true statistics and counts every launch beyond.
-  fireEvent.mouseEnter(dots()[0]);
-  const text = screen.getByRole('status').textContent;
+  // The tooltip has the true statistics and the exact counts.
+  const text = tooltip();
   expect(text).toContain('3 launches below the axis');
   expect(text).toContain('2 launches above the axis');
   expect(text).toContain('Launch whiskers10% – 15%');
 });
 
-test('one launch beyond the axis reads as one', () => {
-  const middle = Array.from({length: 11}, (_, i) => 10 + i);
-  const one = {...column('one', [...middle, 1e5]), error: 15};
-  render(chart({group: 'a', error: 15, benchmarks: [one]}));
-  fireEvent.mouseEnter(dots()[0]);
-  expect(screen.getByRole('status').textContent).toContain('1 launch above the axis');
-  expect(screen.getByRole('status').textContent).not.toContain('below the axis');
-});
-
-test('a log axis that fits every launch has no triangles', () => {
-  const {container} = render(
-    chart({group: 'a', error: 25.05, benchmarks: [column('big', [50]), column('small', [0.1, 0.2])]}),
-  );
+test('Full cuts nothing: no triangles or counts, every outlier drawn', () => {
+  const {container} = render(chart({group: 'a', error: 12, benchmarks: [wide()]}));
+  choose('Full');
   const axis = axisOf(container);
-  expect(axis.ticks[0]).toBe('0.1%');
+  // A log axis from the least positive value's decade over everything.
+  expect(axis.ticks[0]).toBe('1e-7%');
+  expect(axis.ticks.at(-1)).toBe('1000000%');
   expect([axis.below, axis.above]).toEqual([[], []]);
+  expect(container.querySelectorAll('.weighted-outliers circle')).toHaveLength(5);
   expect(container.querySelector('.weighted-beyond-key')).toBeNull();
-  fireEvent.mouseEnter(dots()[1]);
-  expect(screen.getByRole('status').textContent).not.toContain('the axis');
+  expect(tooltip()).not.toContain('the axis');
+  // Linear and full: from 0 over everything.
+  choose('Y log');
+  const linear = axisOf(container);
+  expect(linear.ticks[0]).toBe('0%');
+  expect(parseFloat(linear.ticks.at(-1).replace(/,/g, ''))).toBeGreaterThanOrEqual(2e5);
+  expect([linear.below, linear.above]).toEqual([[], []]);
+  expect(container.querySelectorAll('.weighted-outliers circle')).toHaveLength(5);
 });
 
-test('a linear axis is never cut: from 0 over every launch', () => {
-  // A spread under two decades: linear.
-  const errors = [2, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 90];
-  const {container} = render(chart({group: 'a', error: 20, benchmarks: [column('s', errors)]}));
+test('a trimmed linear axis cuts only at the top: from 0, nothing below', () => {
+  const {container} = render(chart({group: 'a', error: 12, benchmarks: [wide()]}));
+  choose('Y log');
   const axis = axisOf(container);
   expect(axis.ticks[0]).toBe('0%');
-  expect(parseFloat(axis.ticks.at(-1))).toBeGreaterThanOrEqual(90);
-  expect([axis.below, axis.above]).toEqual([[], []]);
-  expect(container.querySelectorAll('.weighted-outliers circle')).toHaveLength(2);
+  expect(parseFloat(axis.ticks.at(-1))).toBeLessThanOrEqual(100);
+  expect(axis.below).toEqual([]);
+  expect(axis.above).toHaveLength(1);
+  // 0, 1e-7% and 2e-7% are drawn at the bottom; 1e5% and 2e5% are cut.
+  expect(container.querySelectorAll('.weighted-outliers circle')).toHaveLength(3);
+  const text = tooltip();
+  expect(text).toContain('2 launches above the axis');
+  expect(text).not.toContain('below the axis');
 });
 
+test('the axis scale and range are the automatic choice and Trimmed, remembered per scope', () => {
+  const preferences = new Map();
+  const set = [];
+  const card = (scope) => {
+    const edges = withEdges([{group: 'a', error: 12, benchmarks: [wide()]}]);
+    return (
+      <MantineProvider>
+        <WeightedChart
+          data={edges.data}
+          top={edges.top}
+          count={1}
+          groupName={groupName}
+          scope={scope}
+          theme={theme}
+          preferences={preferences}
+          setPreference={(key, value) => {
+            set.push([key, value]);
+            preferences.set(key, value);
+          }}
+        />
+      </MantineProvider>
+    );
+  };
+  const view = render(card('a'));
+  const pressed = () => screen.getByRole('button', {name: 'Y log'}).getAttribute('aria-pressed');
+  const checked = (name) => screen.getByRole('radio', {name}).checked;
+  expect([pressed(), checked('Trimmed')]).toEqual(['true', true]);
+  choose('Full');
+  view.rerender(card('a'));
+  choose('Y log');
+  view.rerender(card('a'));
+  expect(set).toEqual([
+    [JSON.stringify(['weighted-range', 'a']), false],
+    [JSON.stringify(['weighted-log', 'a']), false],
+  ]);
+  expect([pressed(), checked('Full')]).toEqual(['false', true]);
+  // Another scope has its own choices.
+  view.rerender(card('b'));
+  expect([pressed(), checked('Trimmed')]).toEqual(['true', true]);
+  view.rerender(card('a'));
+  expect([pressed(), checked('Full')]).toEqual(['false', true]);
+});
+
+test('the controls work in the full-screen overlay too', () => {
+  // A launch at 0.1% makes a log axis with a launch under 1% to trim.
+  const small = {
+    ...snapshot,
+    data: [
+      ...snapshot.data,
+      {group: 'a', benchmark: 'narrow', x: 2, non_scaling_params: {p: 1}, values: {hw: 100, sim: 100.1}},
+    ],
+  };
+  render(<MantineProvider env="test"><Report snapshot={small} /></MantineProvider>);
+  const card = figure('Benchmark error (weighted)');
+  fireEvent.click(within(card).getByRole('button', {name: 'Expand Benchmark error (weighted)'}));
+  const dialog = screen.getByRole('dialog');
+  expect(within(dialog).getByRole('radio', {name: 'Trimmed'}).checked).toBe(true);
+  fireEvent.click(within(dialog).getByRole('radio', {name: 'Full'}));
+  expect(within(dialog).getByRole('radio', {name: 'Full'}).checked).toBe(true);
+  const inline = card.querySelector(':scope > .scale-controls');
+  expect(within(inline).getByRole('radio', {name: 'Full'}).checked).toBe(true);
+  fireEvent.click(within(dialog).getByRole('button', {name: 'Y log'}));
+  expect(within(dialog).getByRole('button', {name: 'Y log'}).getAttribute('aria-pressed')).toBe('false');
+  expect(within(inline).getByRole('button', {name: 'Y log'}).getAttribute('aria-pressed')).toBe('false');
+});
+
+test('a trimmed log axis clamps boxes and dots under 1% to its floor, with their true values in the tooltip', () => {
+  const {container} = render(
+    chart({group: 'a', error: 25.2, benchmarks: [column('big', [50]), column('low', [0.2, 0.3, 0.4, 0.5, 0.6])]}),
+  );
+  const axis = axisOf(container);
+  // From 1% to the top edge, the greatest launch (50%), labeled.
+  expect(axis.ticks).toEqual(['1%', '10%', '50%']);
+  const link = dots()[1];
+  const box = link.querySelector('.weighted-box rect');
+  expect(num(box, 'y')).toBeCloseTo(axis.floor, 9);
+  expect(num(box, 'height')).toBeCloseTo(0, 9);
+  expect(num(link.querySelector(':scope > circle'), 'cy')).toBeCloseTo(axis.floor, 9);
+  expect(axis.below).toHaveLength(1);
+  const text = tooltip(1);
+  expect(text).toContain('Launch Q1–Q30.3% – 0.5%');
+  expect(text).toContain('5 launches below the axis');
+});
+
+test('one launch beyond the axis reads as one', () => {
+  const one = {...column('one', [...Array.from({length: 200}, (_, i) => 10 + (i % 11) / 2), 1e5]), error: 15};
+  render(chart({group: 'a', error: 15, benchmarks: [one]}));
+  const text = tooltip();
+  expect(text).toContain('1 launch above the axis');
+  expect(text).not.toContain('below the axis');
+});
+
+test('a dot at the floor never covers its down triangle', () => {
+  // A benchmark of exact matches only: its dot sits at the floor of the log
+  // axis, and all its launches are below it.
+  const {container} = render(
+    chart({
+      group: 'a',
+      error: 16.7,
+      benchmarks: [column('big', [50]), column('small', [0.1, 0.2]), column('exact', [0, 0, 0])],
+    }),
+  );
+  const axis = axisOf(container);
+  expect(axis.below).toHaveLength(2);
+  const link = dots().find((dot) => dot.getAttribute('aria-label').startsWith('exact'));
+  fireEvent.mouseEnter(link);
+  // Hovered, the dot is largest: radius BIG + 1, outline 1 more.
+  const dot = link.querySelector(':scope > circle');
+  expect(num(dot, 'cy')).toBeCloseTo(axis.floor, 9);
+  const reach = num(dot, 'cy') + num(dot, 'r') + num(dot, 'stroke-width') / 2;
+  const mark = axis.below.map(triangle).find((shape) => Math.abs(shape.x - num(dot, 'cx')) < 1e-9);
+  expect(mark.base).toBeGreaterThan(reach);
+  expect(screen.getByRole('status').textContent).toContain('3 launches below the axis');
+});
+
+test('nothing to trim: no range control, and the full axis', () => {
+  // 2%–500%: a log axis, nothing under 1% and nothing over the top edge.
+  const {container} = render(
+    chart({group: 'a', error: 251.25, benchmarks: [column('big', [500]), column('small', [2, 3])]}),
+  );
+  expect(screen.queryByRole('radio', {name: 'Full'})).toBeNull();
+  expect(screen.getByRole('button', {name: 'Y log'}).getAttribute('aria-pressed')).toBe('true');
+  const axis = axisOf(container);
+  expect(axis.ticks).toEqual(['1%', '10%', '100%', '1000%']);
+  expect([axis.below, axis.above]).toEqual([[], []]);
+  expect(container.querySelector('.weighted-beyond-key')).toBeNull();
+});
+
+test('a hosted summary draws an outlier exactly when its counts leave it inside the axis', () => {
+  // A thousand launches at 10% put the top edge at 100%; outliers just off
+  // it and off 1%, which four significant digits would round onto them.
+  const outliers = [0.99996, 1.00004, 99.996, 100.004];
+  const errors = [...Array(1000).fill(10), ...outliers];
+  const benchmark = {
+    scaling_param: 'x',
+    params: {x: {unit: ''}},
+    values: {
+      hw: {name: 'Measured', unit: 'ns', role: 'hardware_measurement'},
+      sim: {name: 'Simulated', unit: 'ns', role: 'simulator_output'},
+    },
+  };
+  const rows = errors.map((error, index) => ({
+    group: 'g',
+    benchmark: 'b',
+    x: 1,
+    non_scaling_params: {},
+    values: {hw: 100, sim: 100 + error},
+    launch: {kernel: 'k', index},
+  }));
+  const summary = buildSummary({rows, benchmarks: {b: benchmark}, groups: [[1, 'g', 'G']], overview: false})({
+    scurve: 0,
+    cdf: 0,
+    scatter: 0,
+  });
+  const {top, groups} = weightedCharts(summary);
+  expect(top).toBe(100);
+  const [encoded] = groups[0].benchmarks;
+  // Each stays on its side of 1% and of 100%, at four digits.
+  expect(encoded.outliers).toEqual([0.9999, 1, 100, 100.1]);
+  expect([encoded.below, encoded.above]).toEqual([1, 1]);
+  const {container} = render(
+    <MantineProvider>
+      <WeightedChart data={groups} top={top} count={1} groupName={groupName} scope="g" theme={theme} />
+    </MantineProvider>,
+  );
+  expect(axisOf(container).ticks).toEqual(['1%', '10%', '100%']);
+  // Drawn: 1% and 100%, the two the counts leave inside.
+  expect(container.querySelectorAll('.weighted-outliers circle')).toHaveLength(outliers.length - 1 - 1);
+  const text = tooltip();
+  expect(text).toContain('1 launch below the axis');
+  expect(text).toContain('1 launch above the axis');
+});
