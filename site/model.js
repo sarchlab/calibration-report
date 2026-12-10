@@ -968,7 +968,7 @@ export const outlierDots = (columns) =>
   Math.max(2, Math.min(OUTLIER_DOTS, Math.floor(OUTLIER_DOTS_TOTAL / Math.max(1, columns))));
 
 // Errors in a summary's `weighted` field, to four significant digits.
-const compactError = (error) => Number(error.toPrecision(4));
+export const compactError = (error) => Number(error.toPrecision(4));
 // The unit of the fourth significant digit of `value` > 0, and `value`
 // rounded up to four significant digits.
 const digit4 = (value) => Number('1e' + (Number(value.toExponential().split('e')[1]) - 3));

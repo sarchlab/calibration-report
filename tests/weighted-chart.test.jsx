@@ -134,14 +134,15 @@ test('the weighted chart expands to a full-screen overlay like the other summary
   expect(screen.queryByRole('dialog')).toBeNull();
 });
 
-test('a suite ranks by decreasing error, equal errors by group order, then benchmark', () => {
+test('a suite ranks by decreasing error, equal errors by group order, then in its group order', () => {
   const group = (key, names) => ({
     group: key,
     error: 10,
     benchmarks: names.map((benchmark) => ({benchmark, error: 10, count: 1})),
   });
   const top = {group: 'x', error: 50, benchmarks: [{benchmark: 'c', error: 50, count: 1}]};
-  const {error, columns} = weightedSuite([group('z', ['b', 'a']), group('y', ['a']), top]);
+  // Each group lists its benchmarks in order (weightedAccuracy).
+  const {error, columns} = weightedSuite([group('z', ['a', 'b']), group('y', ['a']), top]);
   expect(columns.map((column) => column.group + ' ' + column.benchmark)).toEqual(['x c', 'z a', 'z b', 'y a']);
   expect(error).toBe(20);
 });
@@ -751,4 +752,41 @@ test('a linear axis of tiny errors has distinct labels', () => {
   expect(ticks[0]).toBe('0%');
   expect(new Set(ticks).size).toBe(ticks.length);
   expect(ticks).toContain('3e-8%');
+});
+
+test('Y log on a scope of exact matches collapses onto 1%, and Full is linear from 0', () => {
+  const {container} = render(
+    chart({group: 'a', error: 0, benchmarks: [column('one', [0, 0, 0]), column('two', [0, 0])]}),
+  );
+  // Linear by default: nothing to trim.
+  expect(screen.queryByRole('radio', {name: 'Full'})).toBeNull();
+  choose('Y log');
+  expect(screen.getByRole('radio', {name: 'Trimmed'}).checked).toBe(true);
+  const axis = axisOf(container);
+  expect(axis.ticks).toEqual(['1%']);
+  const ys = dots().map((link) => num(link.querySelector(':scope > circle'), 'cy'));
+  expect(ys.every((y) => Number.isFinite(y) && Math.abs(y - axis.floor) < 1e-9)).toBe(true);
+  const line = container.querySelector('.weighted-plot line[stroke-dasharray="5 3"]');
+  expect(num(line, 'y1')).toBeCloseTo(axis.floor, 9);
+  expect(axis.below).toHaveLength(2);
+  expect(tooltip(0)).toContain('3 launches below the axis');
+  expect(tooltip(1)).toContain('2 launches below the axis');
+  choose('Full');
+  const full = axisOf(container);
+  expect(full.ticks[0]).toBe('0%');
+  expect(full.below).toEqual([]);
+  expect(dots().every((link) => Number.isFinite(num(link.querySelector(':scope > circle'), 'cy')))).toBe(true);
+});
+
+test('a full log axis of errors near the largest double stays finite', () => {
+  const {container} = render(
+    chart({group: 'a', error: 5e307, benchmarks: [column('huge', [1e308]), column('small', [1])]}),
+  );
+  // Nothing to trim: the full axis, whose next decade would overflow.
+  const axis = axisOf(container);
+  expect(axis.ticks[0]).toBe('1%');
+  expect(axis.ticks.at(-1)).toBe('1e+308%');
+  expect(dots().every((link) => Number.isFinite(num(link.querySelector(':scope > circle'), 'cy')))).toBe(true);
+  const [huge] = dots().map((link) => num(link.querySelector(':scope > circle'), 'cy'));
+  expect(huge).toBeCloseTo(axis.top, 6);
 });

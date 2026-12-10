@@ -284,3 +284,20 @@ test('many benchmarks share the dot budget, each keeping its extremes', () => {
   expect(outlierDots(1000)).toBe(OUTLIER_DOTS_TOTAL / 1000);
   expect(outlierDots(16000)).toBe(2);
 });
+
+test('benchmarks whose encoded errors tie rank alike in the hosted and file viewers', async () => {
+  const {weightedSuite} = await import('../site/WeightedChart.jsx');
+  // b and a differ past four digits, and c in another group ties them there.
+  const rows = [
+    row('g', 'a', 1, 10.00001),
+    row('g', 'b', 1, 10.00002),
+    row('h', 'c', 1, 10.00003),
+  ];
+  const input = {rows, benchmarks, groups: [[1, 'g', 'G'], [2, 'h', 'H']], overview: true};
+  const summary = buildSummary(input)({scurve: 0, cdf: 0, scatter: 0});
+  const order = (groups) => weightedSuite(groups).columns.map((column) => column.group + ' ' + column.benchmark);
+  const file = order(weightedFromPairs(comparisonPairs(rows, benchmarks), ['g', 'h']).groups);
+  expect(order(weightedCharts(summary).groups)).toEqual(file);
+  // Ties at four digits by group order, then by exact error within one.
+  expect(file).toEqual(['g b', 'g a', 'h c']);
+});

@@ -8,7 +8,7 @@ import {useElementSize} from '@mantine/hooks';
 import {useCallback, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {niceStep, tickLabel} from './ProjectRuns.jsx';
 import {benchmarkAnchor, SectionLink, summaryAnchor} from './ReportLinks.jsx';
-import {displayName, orderedMean, preferErrorLog, WEIGHTED_FLOOR} from './model.js';
+import {compactError, displayName, orderedMean, preferErrorLog, WEIGHTED_FLOOR} from './model.js';
 import {ChartModal, ExpandButton, PlotDetails, useEscapeClose} from './Charts.jsx';
 
 const H = 284,
@@ -106,20 +106,31 @@ const edgeLabel = (value, beside) => {
 export function errorAxis(data, {log = false, clip = false, top = null} = {}) {
   const {max, least} = plotted(data);
   const trim = clip && top != null;
+  // Even with every error 0 (a log axis then has nothing else to show).
+  if (log && trim && !(top > WEIGHTED_FLOOR)) {
+    return {
+      ticks: [WEIGHTED_FLOOR],
+      label: () => WEIGHTED_FLOOR + '%',
+      share: () => 0,
+      top: null,
+      floor: WEIGHTED_FLOOR,
+    };
+  }
   if (log && max > 0) {
-    const low = trim ? Math.log10(WEIGHTED_FLOOR) : floorPower(least);
+    // The least decade whose power of ten is a positive double.
+    const low = trim ? Math.log10(WEIGHTED_FLOOR) : Math.max(floorPower(least), -323);
     const bottom = pow10(low);
-    if (trim && !(top > bottom)) {
-      return {ticks: [bottom], label: () => WEIGHTED_FLOOR + '%', share: () => 0, top: null, floor: bottom};
-    }
     // Trimmed, the axis spans exactly the floor to the top edge, however
-    // narrow; full, whole decades.
-    const topValue = trim ? top : pow10(Math.max(low + 1, ceilPower(max)));
+    // narrow; full, whole decades, unless the next one would overflow.
+    const decade = pow10(Math.max(low + 1, ceilPower(max)));
+    const topValue = trim ? top : Number.isFinite(decade) ? decade : max;
     const high = Math.log10(topValue);
     const ticks = [];
-    for (let power = low; power <= Math.floor(high); power++)
-      for (const m of high - low <= 1.5 ? [1, 2, 5] : [1])
-        if (m * pow10(power) <= topValue * (1 + 1e-9)) ticks.push(m * pow10(power));
+    for (let power = low; power <= Math.min(Math.floor(high), 308); power++)
+      for (const m of high - low <= 1.5 ? [1, 2, 5] : [1]) {
+        const tick = m * pow10(power);
+        if (Number.isFinite(tick) && tick <= topValue * (1 + 1e-9)) ticks.push(tick);
+      }
     // A trimmed top edge is labeled too, unless a tick sits close below it.
     let edge = null;
     if (trim && ticks.at(-1) !== topValue && Math.log10(topValue / ticks.at(-1)) / (high - low) > 0.15) {
@@ -180,13 +191,17 @@ const MAX_CHARS = 16;
 const columnKey = (column) => JSON.stringify([column.group, column.benchmark]);
 
 // The groups `data` as one suite: every benchmark (with its `group`) in one
-// list by decreasing error, ties by group order and then benchmark, and the
-// suite's weighted error, the mean of all its benchmarks' errors (exact, as
-// each benchmark's error counts all its series). One group's is its own.
+// list by decreasing error to four significant digits (as a summary encodes
+// it), ties by group order and then in each group's own order (by exact
+// error and then benchmark: weightedAccuracy), so that the hosted and file
+// viewers rank alike; and the suite's weighted error, the mean of all its
+// benchmarks' errors (exact, as each benchmark's error counts all its
+// series). One group's is its own.
 export function weightedSuite(data) {
   const columns = data
     .flatMap(({group, benchmarks}, order) => benchmarks.map((column) => ({...column, group, order})))
-    .sort((a, b) => b.error - a.error || a.order - b.order || (a.benchmark < b.benchmark ? -1 : a.benchmark > b.benchmark ? 1 : 0));
+    // Array sort is stable: ties keep each group's order.
+    .sort((a, b) => compactError(b.error) - compactError(a.error) || a.order - b.order);
   const error = data.length === 1 ? data[0].error : orderedMean(columns.map((column) => column.error));
   return {error, columns};
 }
