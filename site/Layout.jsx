@@ -10,8 +10,9 @@ import {
   useComputedColorScheme,
   useMantineColorScheme,
 } from '@mantine/core';
-import {useMemo} from 'react';
+import {useId, useMemo} from 'react';
 import {projectHref} from './ReportLinks.jsx';
+import {runStatusTitle} from './model.js';
 
 const chartColors = {
   light: {
@@ -92,7 +93,43 @@ export function ReportBreadcrumb({project, title}) {
   );
 }
 
-export function ReportHeader({report, status, dataLink, actions, children}) {
+// A run's status badge, `running` or `finished` (runStatus in model.js),
+// its tooltip saying how a finished run ended or when a running one last
+// wrote. `run` is {status, ended, updated_at}; a data.json report only
+// knows whether it is live. The tooltip is a CSS bubble shown on hover and
+// on focus, so keyboard and touch (a tap focuses the badge) reach it too.
+export function RunStatusBadge({run}) {
+  const running = run.status === 'running';
+  const reason = runStatusTitle(run);
+  const id = useId();
+  return (
+    <span className="run-status-anchor">
+      <Badge
+        className={running ? 'live-badge run-status' : 'run-status'}
+        color={running ? 'teal' : 'gray'}
+        variant="light"
+        leftSection={running ? <span className="live-dot" aria-hidden="true" /> : undefined}
+        {...(reason && {
+          tabIndex: 0,
+          'aria-label': run.status + ': ' + reason,
+          'aria-describedby': id,
+        })}
+      >
+        {run.status}
+      </Badge>
+      {reason && (
+        <span className="run-status-tip" role="tooltip" id={id}>
+          {reason}
+        </span>
+      )}
+    </span>
+  );
+}
+
+// `run`, when given ({status, ended, updated_at}), names the run's status;
+// otherwise a live data.json report shows as running.
+export function ReportHeader({report, run = null, status, dataLink, actions, children}) {
+  const shown = run ?? (report.live === true ? {status: 'running'} : null);
   return (
     <header className="report-header">
       <h1 id="title">{report.title || 'Calibration report'}</h1>
@@ -101,16 +138,7 @@ export function ReportHeader({report, status, dataLink, actions, children}) {
       )}
       <div className="report-meta">
         <div className="report-status">
-          {report.live === true && (
-            <Badge
-              className="live-badge"
-              color="teal"
-              variant="light"
-              leftSection={<span className="live-dot" aria-hidden="true" />}
-            >
-              Live
-            </Badge>
-          )}
+          {shown && <RunStatusBadge run={shown} />}
           <span className="muted" aria-live="polite">
             {status}
           </span>

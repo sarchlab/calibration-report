@@ -1,6 +1,6 @@
 // API data source (docs/backend-design.md §6): the run list and one run read
 // from /api/v1 page by page, with server-computed summaries.
-import {Anchor, Badge, Button, Paper, Tabs} from '@mantine/core';
+import {Anchor, Button, Paper, Tabs} from '@mantine/core';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {PendingProgress, ReportBreadcrumb, ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
 import {Benchmark, Summary} from './Charts.jsx';
@@ -15,6 +15,7 @@ import {
   chartPromote,
   mergeUnitTotals,
   promotedParam,
+  withRunStatus,
 } from './model.js';
 import {OverviewGroups, useOverviewGroups} from './OverviewGroups.jsx';
 import {fullCharts} from './resample.js';
@@ -298,14 +299,32 @@ const isLive = (manifest) =>
   document.visibilityState === 'visible';
 
 // The next manifest to show: never an older revision of the same run, and
-// the previous objects when the data is unchanged, so charts do not redraw.
+// the previous objects when the data is unchanged, so charts do not redraw;
+// a same-revision manifest still brings its `updated_at`, `status`, `ended`
+// and `report.live`.
 function mergeManifest(previous, next) {
   if (!previous || previous.id !== next.id) return next;
   if (next.revision < previous.revision) return previous;
   if (next.revision > previous.revision) return next;
-  return previous.updated_at === next.updated_at
-    ? previous
-    : {...previous, updated_at: next.updated_at};
+  // The same data: only the last write and what the run shows (runStatus,
+  // which crosses the idle cutoff or comes back on a heartbeat without a
+  // new revision) may have changed.
+  if (
+    previous.updated_at === next.updated_at &&
+    previous.status === next.status &&
+    previous.ended === next.ended &&
+    previous.report.live === next.report.live
+  )
+    return previous;
+  return {
+    ...previous,
+    updated_at: next.updated_at,
+    status: next.status,
+    ended: next.ended,
+    report: previous.report.live === next.report.live
+      ? previous.report
+      : {...previous.report, live: next.report.live},
+  };
 }
 
 // One poll chain: at most one manifest request in flight and one timer. It
@@ -928,6 +947,11 @@ export function HostedReport({runKey}) {
         </p>
       </main>
     );
+  // What the run shows, resolved once (a legacy manifest has no `status`):
+  // the header badge and the progress card agree. Polling keys off the
+  // stored state.
+  const run = withRunStatus(manifest);
+  const live = run.status === 'running';
   const {report, progress} = manifest;
   // Derived from the run's points (§5) once a summary has it. The stored
   // progress, which counts configurations, is never shown as counts.
@@ -961,6 +985,7 @@ export function HostedReport({runKey}) {
         {manifest.project && <ReportBreadcrumb project={manifest.project} title={report.title} />}
         <ReportHeader
           report={report}
+          run={run}
           actions={<DownloadCsv key={manifest.id} runKey={runKey} manifest={manifest} />}
           status={
             error
@@ -975,11 +1000,6 @@ export function HostedReport({runKey}) {
               {error ? 'Retry' : 'Refresh'}
             </Button>
           )}
-          {manifest.state === 'failed' && (
-            <Badge color="red" variant="light">
-              Failed
-            </Badge>
-          )}
         </ReportHeader>
         {derived ? (
           <RunProgress
@@ -991,7 +1011,7 @@ export function HostedReport({runKey}) {
               unsuccessful: derived.failed,
               started_at: progress?.started_at,
             }}
-            live={report.live === true}
+            live={live}
             unit="points"
           />
         ) : (
@@ -999,7 +1019,7 @@ export function HostedReport({runKey}) {
             loading={scope !== null && !received && !summaryError}
             total={progress?.points ?? progress?.total ?? 0}
             startedAt={progress?.started_at}
-            live={report.live === true}
+            live={live}
             retry={scope !== null && summaryError ? retrySummary : null}
           />
         )}

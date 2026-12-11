@@ -201,7 +201,8 @@ function stubApi(state) {
     else if (path === 'api/v1/runs?project=mgpusim') body = {
       project: {key: 'mgpusim', name: 'MGPUSim'},
       runs: (state.runKeys ?? ['demo']).map((key) => ({
-        key, title: key === 'demo' ? 'Hosted fixture' : key, state: 'running', updated_at: new Date().toISOString(),
+        key, title: key === 'demo' ? 'Hosted fixture' : key, state: 'running',
+        updated_at: state.runUpdatedAt ? state.updatedAt : new Date().toISOString(),
       })),
     };
     else if (path === 'api/v1/runs/demo') {
@@ -211,6 +212,11 @@ function stubApi(state) {
         Object.entries(report.groups).map(([key, group]) =>
           [key, state.headline.includes(key) ? {...group, headline: true} : group]))};
       if (state.title) body.report = {...body.report, title: state.title};
+      // What the API derives (runStatus) when the test sets it.
+      if (state.status) {
+        Object.assign(body, {status: state.status, ended: state.ended ?? null});
+        body.report = {...body.report, live: state.status === 'running'};
+      }
       if (state.finished) body.report = {...body.report, live: false};
       if (state.noGroups)
         Object.assign(body, {report: {...report, groups: {}}, group_ids: {}, group_order: [], plots: {}});
@@ -384,6 +390,8 @@ afterEach(() => {
 });
 
 const mount = (element) => render(<MantineProvider>{element}</MantineProvider>);
+// A status badge's tooltip text, through its aria-describedby.
+const tip = (badge) => document.getElementById(badge.getAttribute('aria-describedby'))?.textContent ?? null;
 
 test('projects link to their own run list', async () => {
   stubApi({revision: 1});
@@ -398,6 +406,83 @@ test('the project links each run by key and its breadcrumb links home', async ()
   const link = await screen.findByRole('link', {name: 'Hosted fixture'});
   expect(link.getAttribute('href')).toBe('?run=demo');
   expect(screen.getByRole('link', {name: 'Projects'}).getAttribute('href')).toBe('./');
+});
+
+test('a failed hosted run shows finished, with how it ended, and no failure badge', async () => {
+  stubApi({revision: 1, state: 'failed'});
+  mount(<HostedReport runKey="demo" />);
+  await screen.findByText('Overview · Accuracy summary');
+  const badge = document.querySelector('.report-header .run-status');
+  expect(badge.textContent).toBe('finished');
+  expect(tip(badge)).toBe('Workflow reported a failed job');
+  expect(document.querySelectorAll('.report-header .run-status')).toHaveLength(1);
+  // A failed run may be reopened: Refresh stays.
+  expect(screen.getByRole('button', {name: 'Refresh'})).toBeTruthy();
+});
+
+describe('a refreshed manifest of the same revision', () => {
+  const hour = 60 * 60_000;
+  const badge = () => document.querySelector('.report-header .run-status');
+  const live = () => document.querySelector('.live-progress') !== null;
+  const pointProgress = {total: 24, completed: 12, running: 2, failed: 0, queued: 10};
+
+  test('turns running into finished across the idle cutoff', async () => {
+    // Last written just under 24 hours ago: quiet, so the viewer stops
+    // polling and offers Refresh.
+    const written = new Date(Date.now() - 24 * hour + 60_000).toISOString();
+    const state = {revision: 1, updatedAt: written, status: 'running', computedAt: written, pointProgress};
+    stubApi(state);
+    mount(<HostedReport runKey="demo" />);
+    await screen.findByText('Overview · Accuracy summary');
+    expect(badge().textContent).toBe('running');
+    await waitFor(() => expect(live()).toBe(true));
+    // The cutoff passes: same revision and write, now finished.
+    Object.assign(state, {status: 'finished', ended: 'stale'});
+    fireEvent.click(screen.getByRole('button', {name: 'Refresh'}));
+    await waitFor(() => expect(badge().textContent).toBe('finished'));
+    expect(tip(badge())).toBe('No new data since ' + new Date(written).toLocaleString());
+    expect(live()).toBe(false);
+  });
+
+  test('turns a stale run back into running after a heartbeat', async () => {
+    const written = new Date(Date.now() - 25 * hour).toISOString();
+    const state = {revision: 1, updatedAt: written, status: 'finished', ended: 'stale', computedAt: written, pointProgress};
+    stubApi(state);
+    mount(<HostedReport runKey="demo" />);
+    await screen.findByText('Overview · Accuracy summary');
+    expect(badge().textContent).toBe('finished');
+    expect(live()).toBe(false);
+    // A heartbeat: a new write time, no new revision.
+    const beat = new Date().toISOString();
+    Object.assign(state, {updatedAt: beat, status: 'running', ended: null});
+    fireEvent.click(screen.getByRole('button', {name: 'Refresh'}));
+    await waitFor(() => expect(badge().textContent).toBe('running'));
+    expect(tip(badge())).toBe('Last data ' + new Date(beat).toLocaleString());
+    await waitFor(() => expect(live()).toBe(true));
+  });
+});
+
+test('a legacy manifest without a status, quiet for over a day, shows finished without live progress', async () => {
+  // No `status` and the fixture's stale `report.live: true`: the status is
+  // worked out once, and the badge and the progress card agree.
+  const written = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+  stubApi({revision: 1, updatedAt: written, computedAt: written,
+    pointProgress: {total: 24, completed: 12, running: 2, failed: 0, queued: 10}});
+  mount(<HostedReport runKey="demo" />);
+  await screen.findByText('Overview · Accuracy summary');
+  const badge = document.querySelector('.report-header .run-status');
+  expect(badge.textContent).toBe('finished');
+  expect(tip(badge)).toBe('No new data since ' + new Date(written).toLocaleString());
+  expect(document.querySelector('.live-progress')).toBeNull();
+});
+
+test('a project card shows a stale running run as finished', async () => {
+  stubApi({revision: 1, updatedAt: new Date(Date.now() - 25 * 60 * 60_000).toISOString(), runUpdatedAt: true});
+  mount(<RunList projectKey="mgpusim" />);
+  await screen.findByRole('link', {name: 'Hosted fixture'});
+  const badge = document.querySelector('.run-card .run-status');
+  expect(badge.textContent).toBe('finished');
+  expect(tip(badge)).toMatch(/^No new data since /);
 });
 
 test('the persistent settings menu contains the theme choice', async () => {

@@ -8,6 +8,7 @@ import {
   PLOTS_FORMAT,
   STALE_MS,
   SUMMARY_FORMAT,
+  runStatus,
   buildPairs,
   buildSummary,
   addPointErrors,
@@ -128,7 +129,7 @@ async function listProjects(pool) {
   return json(projects);
 }
 
-async function listRuns(pool, project) {
+async function listRuns(pool, project, now) {
   return read(pool, async (client) => {
     const [item] = project === null ? [] : await rows(
       client, 'SELECT key, name FROM cr.projects WHERE key = $1', [project],
@@ -141,11 +142,12 @@ async function listRuns(pool, project) {
        ORDER BY created_at DESC, id DESC`,
       [project],
     );
-    return json(item ? {project: item, runs} : runs);
+    const shown = runs.map((run) => ({...run, ...runStatus(run, now())}));
+    return json(item ? {project: item, runs: shown} : shown);
   });
 }
 
-async function manifest(pool, key) {
+async function manifest(pool, key, now) {
   return read(
     pool,
     async (client) => {
@@ -227,16 +229,20 @@ async function manifest(pool, key) {
         reportGroups[g.key] = g.headline ? {name: g.name, headline: true} : {name: g.name};
         groupIds[g.key] = g.id;
       }
+      // `state` stays the stored one; `status` and `ended` are what the run
+      // shows (runStatus), and `live` follows `status`.
+      const shown = runStatus(run, now());
       return json({
         id: Number(run.id),
         revision: Number(run.revision),
         state: run.state,
+        ...shown,
         updated_at: run.updated_at,
         project: {key: run.project_key, name: run.project_name},
         report: {
           title: run.title,
           description: run.description,
-          live: run.state === 'running',
+          live: shown.status === 'running',
           groups: reportGroups,
         },
         group_ids: groupIds,
@@ -1279,6 +1285,7 @@ async function statsResponse(pool, store, key, query, env, now, waitUntil) {
     rid: Number(run.id),
     key,
     state: current.state,
+    ...runStatus(current, now()),
     revision: current.revision,
     updated_at: current.updated_at,
     group_keys: current.group_keys,
@@ -1361,9 +1368,9 @@ export async function handleApi(
         }
       });
     const query = url.searchParams;
-    if (parts.length === 0) return await listRuns(pool, query.get('project'));
+    if (parts.length === 0) return await listRuns(pool, query.get('project'), now);
     const [key, resource, ...rest] = parts;
-    if (resource === undefined) return await manifest(pool, key);
+    if (resource === undefined) return await manifest(pool, key, now);
     if (resource === 'summary' && rest.length === 0)
       return await summaryResponse(pool, store, key, query, env, now, waitUntil);
     if (resource === 'stats' && rest.length === 0)

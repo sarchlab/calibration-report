@@ -810,6 +810,33 @@ export const API_VERSION = 'v1';
 // the hosted viewer stops polling it (site/Hosted.jsx), so the API refreshes
 // its summary before answering rather than in the background.
 export const STALE_MS = 30 * 60_000;
+// A run stored as running shows as finished once its last write (cr.runs
+// `updated_at`: every point write, a heartbeat, a reopened or changed run)
+// is this old (README, "Run status").
+export const RUN_IDLE_MS = 24 * 60 * 60_000;
+// The status a run shows, worked out when it is read from its stored
+// `state` and `updated_at` (ms, a Date or an ISO string) at time `now` (ms):
+// {status: 'running' | 'finished', ended}, `ended` being null while running,
+// else 'completed' or 'failed' (as stored) or 'stale' (stored running, no
+// write for RUN_IDLE_MS or more). The API adds it to every run it returns.
+export function runStatus({state, updated_at}, now = Date.now()) {
+  if (state === 'completed' || state === 'failed') return {status: 'finished', ended: state};
+  const idle = now - new Date(updated_at).getTime();
+  return idle < RUN_IDLE_MS ? {status: 'running', ended: null} : {status: 'finished', ended: 'stale'};
+}
+// The tooltip of a run's status badge: how a finished run ended, or when a
+// running one last wrote; null without the fields to say.
+export function runStatusTitle({status, ended, updated_at}) {
+  const time = updated_at ? new Date(updated_at).toLocaleString() : null;
+  if (ended === 'completed') return 'Workflow finished normally';
+  if (ended === 'failed') return 'Workflow reported a failed job';
+  if (!time) return null;
+  if (ended === 'stale') return 'No new data since ' + time;
+  return status === 'running' ? 'Last data ' + time : null;
+}
+// `run` with its status, as the API sends it, or worked out here when absent.
+export const withRunStatus = (run, now = Date.now()) =>
+  run.status ? run : {...run, ...runStatus(run, now)};
 // Version of the summary response within API_VERSION, bumped when only the
 // summary changes (2: point_progress; 3: the CDF's log choice ignores exact
 // matches; 4: samples name a launch, plots their kernel; 5: `weighted`;
