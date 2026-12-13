@@ -13,7 +13,7 @@ import {
   correlationStats,
   launchSum,
   pearsonCorrelations,
-  percentileRanks,
+  rankPairs,
   summaryLimits,
   SUMMARY_FORMAT,
   unitErrorTotals,
@@ -1479,13 +1479,13 @@ describe('expanded summary charts', () => {
     ]);
     // The overview's twelve comparisons, ranked as the file viewer ranks them.
     const exact = new Set(
-      percentileRanks(comparisonPairs(rows, benchmarks)).flatMap((pair) =>
-        [pair.measuredPercentile, pair.simulatedPercentile].map((p) => p.toFixed(2) + '%'),
+      rankPairs(comparisonPairs(rows, benchmarks)).flatMap((pair) =>
+        [pair.measuredRank, pair.simulatedRank].map(String),
       ),
     );
     const ranksOf = (details) =>
       ['Measured', 'Simulated'].map(
-        (side) => details.textContent.match(new RegExp(side + ' percentile rank([\\d.]+%)'))[1],
+        (side) => details.textContent.match(new RegExp(side + ' rank([\\d.]+)'))[1],
       );
     const canvas = await overlay('Rank: measured vs. simulated');
     let details = lastPoint(canvas);

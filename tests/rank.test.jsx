@@ -11,8 +11,7 @@ import {
   correlationStats,
   pearson,
   pearsonCorrelations,
-  percentileRanks,
-  rankPercentile,
+  rankPairs,
   summaryCharts,
 } from '../site/model.js';
 import {fullCharts, visibleRank} from '../site/resample.js';
@@ -49,24 +48,20 @@ const byUnit = Map.groupBy(pairs, (pair) => pair.unit);
 // A comparison's identity across decoded and original pair objects.
 const identity = (pair) => JSON.stringify([pair.unit, pair.point.x, pair.actual, pair.prediction]);
 
-describe('percentile ranks', () => {
-  test('ties share their average rank; percentiles run 0–100%, 50% for one value', () => {
+describe('ranks', () => {
+  test('ties share their average rank; a single value ranks first', () => {
     expect([...averageRanks([30, 10, 20, 20])]).toEqual([4, 1, 2.5, 2.5]);
     expect([...averageRanks([])]).toEqual([]);
-    expect(rankPercentile(1, 4)).toBe(0);
-    expect(rankPercentile(2.5, 4)).toBe(50);
-    expect(rankPercentile(4, 4)).toBe(100);
-    expect(rankPercentile(1, 1)).toBe(50);
-    const ranked = percentileRanks([
+    const ranked = rankPairs([
       {actual: 30, prediction: 1},
       {actual: 10, prediction: 1},
       {actual: 20, prediction: 2},
       {actual: 20, prediction: 3},
     ]);
-    expect(ranked.map((pair) => pair.measuredPercentile)).toEqual([100, 0, 50, 50]);
-    expect(ranked.map((pair) => pair.simulatedPercentile)).toEqual([100 / 6, 100 / 6, 200 / 3, 100]);
-    const [single] = percentileRanks([{actual: 5, prediction: 7}]);
-    expect([single.measuredPercentile, single.simulatedPercentile]).toEqual([50, 50]);
+    expect(ranked.map((pair) => pair.measuredRank)).toEqual([4, 1, 2.5, 2.5]);
+    expect(ranked.map((pair) => pair.simulatedRank)).toEqual([1.5, 1.5, 3, 4]);
+    const [single] = rankPairs([{actual: 5, prediction: 7}]);
+    expect([single.measuredRank, single.simulatedRank]).toEqual([1, 1]);
   });
 
   test('a summary ranks its sampled points among all comparisons of their unit', () => {
@@ -78,16 +73,16 @@ describe('percentile ranks', () => {
       expect(unit.count).toBe(all.length);
       expect(unit.ranked).toHaveLength(4);
       // The file viewer's ranks over every comparison of the unit.
-      const exact = new Map(percentileRanks(all).map((pair) => [identity(pair), pair]));
+      const exact = new Map(rankPairs(all).map((pair) => [identity(pair), pair]));
       // Ranks among the sample alone would differ.
-      const amongSample = new Map(percentileRanks(unit.pairs).map((pair) => [identity(pair), pair]));
+      const amongSample = new Map(rankPairs(unit.pairs).map((pair) => [identity(pair), pair]));
       let differs = false;
       for (const pair of unit.ranked) {
         const expected = exact.get(identity(pair));
-        expect(pair.measuredPercentile).toBe(expected.measuredPercentile);
-        expect(pair.simulatedPercentile).toBe(expected.simulatedPercentile);
+        expect(pair.measuredRank).toBe(expected.measuredRank);
+        expect(pair.simulatedRank).toBe(expected.simulatedRank);
         const sampled = amongSample.get(identity(pair));
-        differs ||= sampled.measuredPercentile !== pair.measuredPercentile;
+        differs ||= sampled.measuredRank !== pair.measuredRank;
       }
       expect(differs).toBe(true);
     }
@@ -101,19 +96,19 @@ describe('percentile ranks', () => {
   test('zoomed full data ranks every comparison of a unit as the file viewer does', () => {
     const full = fullCharts([{...buildPairs(input), revision: 1}]);
     for (const [unit, all] of byUnit) {
-      const exact = new Map(percentileRanks(all).map((pair) => [identity(pair), pair]));
+      const exact = new Map(rankPairs(all).map((pair) => [identity(pair), pair]));
       const shown = visibleRank(full, unit, null, 1000);
       expect(shown).toHaveLength(all.length);
       for (const pair of shown) {
-        expect(pair.measuredPercentile).toBe(exact.get(identity(pair)).measuredPercentile);
-        expect(pair.simulatedPercentile).toBe(exact.get(identity(pair)).simulatedPercentile);
+        expect(pair.measuredRank).toBe(exact.get(identity(pair)).measuredRank);
+        expect(pair.simulatedRank).toBe(exact.get(identity(pair)).simulatedRank);
       }
       // A view keeps the comparisons inside it, at most `limit`.
-      const view = {x: [0, 50], y: [0, 100]};
+      const view = {x: [1, 10], y: [1, 20]};
       const inside = visibleRank(full, unit, view, 1000);
       expect(inside.length).toBeGreaterThan(0);
       expect(inside.length).toBeLessThan(all.length);
-      expect(inside.every((pair) => pair.measuredPercentile <= 50)).toBe(true);
+      expect(inside.every((pair) => pair.measuredRank <= 10)).toBe(true);
       expect(visibleRank(full, unit, null, 3)).toHaveLength(3);
     }
   });
@@ -260,36 +255,36 @@ function drawRecorded(spec) {
 }
 
 describe('rank chart drawing', () => {
-  const ranked = percentileRanks(byUnit.get('ns'));
-  test('linear 0–100% axes, a y = x diagonal and points at their percentile ranks', () => {
+  const ranked = rankPairs(byUnit.get('ns'));
+  test('linear 1–N axes, a y = x diagonal and points at their ranks', () => {
     const {result, dashed, canvas} = drawRecorded({kind: 'rank', pairs: ranked, colors: new Map(), unit: 'ns'});
     const {x, y} = result.axes;
     expect(x.scale).toBe('linear');
-    expect(x.domain).toEqual([0, 100]);
-    expect(y.domain).toEqual([0, 100]);
-    expect(x.ticks.map((tick) => tick.label)).toContain('100%');
+    expect(x.domain).toEqual([1, 20]);
+    expect(y.domain).toEqual([1, 20]);
+    expect(x.ticks.map((tick) => tick.label)).toContain('20');
     expect(dashed).toContainEqual([
-      [x.position(0), y.position(0)],
-      [x.position(100), y.position(100)],
+      [x.position(1), y.position(1)],
+      [x.position(20), y.position(20)],
     ]);
-    expect(canvas.getAttribute('aria-label')).toMatch(/^Percentile rank of measured versus simulated/);
+    expect(canvas.getAttribute('aria-label')).toMatch(/^Rank of measured versus simulated/);
     expect(result.hitPoints).toHaveLength(ranked.length);
     for (const point of result.hitPoints) {
       const pair = point.description.comparisons[0];
-      expect(point.x).toBeCloseTo(x.position(pair.measuredPercentile));
-      expect(point.y).toBeCloseTo(y.position(pair.simulatedPercentile));
+      expect(point.x).toBeCloseTo(x.position(pair.measuredRank));
+      expect(point.y).toBeCloseTo(y.position(pair.simulatedRank));
       expect(point.description.extra).toEqual({
-        'Measured percentile rank': pair.measuredPercentile.toFixed(2) + '%',
-        'Simulated percentile rank': pair.simulatedPercentile.toFixed(2) + '%',
+        'Measured rank': String(pair.measuredRank),
+        'Simulated rank': String(pair.simulatedRank),
       });
     }
     expect(zoomAxes.rank).toEqual(['x', 'y']);
   });
 
-  test('zoomed percent ticks keep distinct labels', () => {
+  test('zoomed rank ticks keep distinct labels', () => {
     const canvas = document.createElement('canvas');
     const theme = {grid: '#ddd', label: '#333', reference: '#555', palette: ['#078'], roles: new Map()};
-    for (const view of [{x: [40, 41], y: [40.01, 40.03]}, {x: [0, 100], y: [10, 12]}]) {
+    for (const view of [{x: [10, 11], y: [10.01, 10.03]}, {x: [1, 20], y: [10, 12]}]) {
       const {axes} = drawChart(canvas, {kind: 'rank', pairs: ranked, colors: new Map()}, theme, {}, {view});
       for (const axis of [axes.x, axes.y]) {
         const labels = axis.ticks.map((tick) => tick.label);
@@ -298,14 +293,25 @@ describe('rank chart drawing', () => {
       }
     }
     const {axes} = drawChart(canvas, {kind: 'rank', pairs: ranked, colors: new Map()}, theme, {},
-      {view: {x: [40, 41], y: [0, 100]}});
-    expect(axes.x.ticks.map((tick) => tick.label)).toEqual(['40.0%', '40.2%', '40.4%', '40.6%', '40.8%', '41.0%']);
-    expect(axes.y.ticks.map((tick) => tick.label)).toContain('100%');
+      {view: {x: [10, 11], y: [1, 20]}});
+    expect(axes.x.ticks.map((tick) => tick.label)).toEqual(['10', '10.2', '10.4', '10.6', '10.8', '11']);
+    expect(axes.y.ticks.map((tick) => tick.label)).toContain('20');
+  });
+
+  test('the domain uses total count rather than sample size, and centers a singleton', () => {
+    const spec = {kind: 'rank', pairs: ranked.slice(0, 2), colors: new Map(), count: 1203};
+    const {axes} = drawRecorded(spec).result;
+    expect(axes.x.domain).toEqual([1, 1203]);
+    expect(axes.y.ticks.at(-1).label).toBe('1,203');
+    const one = rankPairs(ranked.slice(0, 1));
+    const {result} = drawRecorded({...spec, pairs: one, count: 1});
+    expect(result.axes.x.ticks.map((tick) => tick.label)).toEqual(['1']);
+    expect(result.hitPoints[0].x).toBeCloseTo(result.axes.x.position(1));
   });
 
   test('`shown` points are drawn over the same axes', () => {
     const {result} = drawRecorded({kind: 'rank', pairs: ranked, colors: new Map(), shown: ranked.slice(0, 3)});
-    expect(result.axes.x.domain).toEqual([0, 100]);
+    expect(result.axes.x.domain).toEqual([1, 20]);
     expect(result.hitPoints).toHaveLength(3);
   });
 });
@@ -345,13 +351,13 @@ describe('file viewer rank card', () => {
     const [log, raw] = pearsonCorrelations(byUnit.get('ns'));
     expect(within(scatter).getByText(log.toFixed(4))).toBeTruthy();
     expect(within(scatter).getByText(raw.toFixed(4))).toBeTruthy();
-    // Point details show both percentile ranks.
+    // Point details show both ranks.
     const canvas = within(plots[0]).getByRole('img');
     canvas.focus();
     fireEvent.keyDown(canvas, {key: 'Home'});
     const details = screen.getByRole('group', {name: 'Point details'});
-    expect(details.textContent).toMatch(/Measured percentile rank\d+\.\d\d%/);
-    expect(details.textContent).toMatch(/Simulated percentile rank\d+\.\d\d%/);
+    expect(details.textContent).toMatch(/Measured rank\d+(?:\.5)?/);
+    expect(details.textContent).toMatch(/Simulated rank\d+(?:\.5)?/);
   });
 
   test('expands to a full-screen overlay', () => {
@@ -359,7 +365,7 @@ describe('file viewer rank card', () => {
     fireEvent.click(screen.getByRole('button', {name: 'Expand Rank: measured vs. simulated · ms'}));
     const dialog = screen.getByRole('dialog');
     expect(within(dialog).getByText('Rank: measured vs. simulated · ms')).toBeTruthy();
-    expect(within(dialog).getByRole('img').getAttribute('aria-label')).toMatch(/^Percentile rank/);
+    expect(within(dialog).getByRole('img').getAttribute('aria-label')).toMatch(/^Rank of measured/);
     expect(within(dialog).getByRole('button', {name: 'Reset zoom'})).toBeTruthy();
   });
 });

@@ -148,20 +148,15 @@ export function averageRanks(values) {
   return ranks;
 }
 
-// The percentile of (average) rank `rank` among `count` values: 0% for the
-// smallest, 100% for the largest, and 50% for a single value.
-export const rankPercentile = (rank, count) =>
-  count > 1 ? (100 * (rank - 1)) / (count - 1) : 50;
-
-// `pairs` (all of one unit) as new pair objects with the percentile ranks of
+// `pairs` (all of one unit) as new pair objects with the ranks of
 // their measured and simulated values among all of them (rank card).
-export function percentileRanks(pairs) {
+export function rankPairs(pairs) {
   const measured = averageRanks(pairs.map((pair) => pair.actual));
   const simulated = averageRanks(pairs.map((pair) => pair.prediction));
   return pairs.map((pair, i) => ({
     ...pair,
-    measuredPercentile: rankPercentile(measured[i], pairs.length),
-    simulatedPercentile: rankPercentile(simulated[i], pairs.length),
+    measuredRank: measured[i],
+    simulatedRank: simulated[i],
   }));
 }
 
@@ -1487,14 +1482,14 @@ export function summaryCharts(summary) {
       stats: chart.stats,
       pearson: chart.pearson ?? null,
       pairs: chart.sample.map((sample) => pairs[sample]),
-      // The rank card's points: the same sample, with percentile ranks among
+      // The rank card's points: the same sample, with ranks among
       // all `count` comparisons of the unit. None from a summary without them.
       ranked:
         chart.measured_rank && chart.simulated_rank
           ? chart.sample.map((sample, i) => ({
               ...pairs[sample],
-              measuredPercentile: rankPercentile(chart.measured_rank[i], chart.count),
-              simulatedPercentile: rankPercentile(chart.simulated_rank[i], chart.count),
+              measuredRank: chart.measured_rank[i],
+              simulatedRank: chart.simulated_rank[i],
             }))
           : [],
     })),

@@ -16,7 +16,7 @@ import {
   mergeErrorTotals,
   parameterLabel,
   pearsonCorrelations,
-  percentileRanks,
+  rankPairs,
   pointDescription,
   preferErrorLog,
   preferLogScale,
@@ -1231,11 +1231,12 @@ function Scatter({
     </div>
   );
 }
-// One unit of the rank card: each comparison at the percentile ranks of its
+// One unit of the rank card: each comparison at the ranks of its
 // measured and simulated values among all comparisons of the unit (`pairs`
-// carry them: percentileRanks, or the summary's ranks of its sample).
+// carry them: rankPairs, or the summary's ranks of its sample).
 function RankScatter({scope, pairs, unit, colors, theme, exact, legend, loadPairs, revision}) {
-  const spec = useMemo(() => ({kind: 'rank', pairs, unit, colors}), [pairs, unit, colors]);
+  const count = exact?.count ?? pairs.length;
+  const spec = useMemo(() => ({kind: 'rank', pairs, unit, colors, count}), [pairs, unit, colors, count]);
   const fullData = useFullData(loadPairs, revision, spec, rankShown);
   // The ranking statistics of a summary's unit, without the average and
   // maximum error (those show under the S-curve).
@@ -1243,7 +1244,6 @@ function RankScatter({scope, pairs, unit, colors, theme, exact, legend, loadPair
     () => (exact ? exact.stats.filter(([name]) => !errorStatNames.has(name)) : rankingStats(pairs)),
     [pairs, exact],
   );
-  const count = exact?.count ?? pairs.length;
   const anchor = summaryAnchor(scope, 'rank', unit);
   return (
     <div className="plot report-anchor" id={anchor}>
@@ -1257,7 +1257,7 @@ function RankScatter({scope, pairs, unit, colors, theme, exact, legend, loadPair
       />
       <SampleNote shown={pairs.length} count={count} />
       <PlotDetails entries={stats} count={count}>
-        <p>Dashed line indicates equal ranks. Ties share their average rank.</p>
+        <p>Rank 1 is the smallest value. The dashed line indicates equal ranks. Ties share their average rank.</p>
         <p>Pairwise accuracy uses pairs with distinct measured values.</p>
       </PlotDetails>
     </div>
@@ -1373,7 +1373,7 @@ export function Summary({
       },
       scatter: Array.from(
         Map.groupBy(pairs, (pair) => pair.unit),
-        ([unit, values]) => ({unit, pairs: values, ranked: percentileRanks(values)}),
+        ([unit, values]) => ({unit, pairs: values, ranked: rankPairs(values)}),
       ),
       weighted: weightedFromPairs(sourcePairs, Object.keys(groups)),
     };

@@ -30,7 +30,7 @@ import {
   indexReport,
   PAIRS_FORMAT,
   pearsonCorrelations,
-  percentileRanks,
+  rankPairs,
   rankingStats,
   relabelPairs,
   RUN_IDLE_MS,
@@ -676,11 +676,11 @@ describe.skipIf(!dsn)('hosted backend', () => {
           expect(ranked.length).toBe(body.scatter[unit].sample.length);
           const id = (p) => JSON.stringify([p.point.benchmark, p.point.x, p.point.launch?.index ?? null,
             p.point.non_scaling_params ?? {}, p.actual, p.prediction]);
-          const exact = new Map(percentileRanks(unitPairs).map((p) => [id(p), p]));
+          const exact = new Map(rankPairs(unitPairs).map((p) => [id(p), p]));
           for (const p of ranked) {
             const expected = exact.get(id(p));
-            expect([p.measuredPercentile, p.simulatedPercentile]).toEqual(
-              [expected.measuredPercentile, expected.simulatedPercentile]);
+            expect([p.measuredRank, p.simulatedRank]).toEqual(
+              [expected.measuredRank, expected.simulatedRank]);
           }
         }
         expect(body.relabeled).toBe(overview);

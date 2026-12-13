@@ -1032,47 +1032,41 @@ export function drawChart(
     return finish(chart);
   }
 
-  // The rank card: each comparison at the percentile ranks of its measured
-  // and simulated values (measuredPercentile, simulatedPercentile) among
-  // all comparisons of its unit, on linear 0–100% axes.
-  function rankScatter(pairs, colors, shown = pairs) {
-    // Percent ticks with as many decimals as their spacing needs, so a
-    // close zoom keeps its labels distinct.
-    const percentAxis = () => {
-      let format = percentNumber;
-      return {
-        values: (min, max, count) => {
-          const ticks = linearTicks(min, max, count);
-          const step = ticks.length > 1 ? ticks[1] - ticks[0] : 0;
-          const digits = step > 0 ? Math.min(20, Math.max(0, -Math.floor(Math.log10(step) + 1e-9))) : 0;
-          format = new Intl.NumberFormat('en-US', {
-            minimumFractionDigits: digits,
-            maximumFractionDigits: digits,
-          });
-          return ticks;
-        },
-        format: (value) => format.format(value) + '%',
-      };
+  // Use the entire unit's count even if only a sample is visible.
+  function rankScatter(pairs, colors, shown = pairs, count = pairs.length) {
+    const domain = count > 1 ? [1, count] : [0.5, 1.5];
+    const rankAxis = {
+      values(min, max, n) {
+        if (count <= 1) return [1];
+        if (min !== 1 || max !== count) return linearTicks(min, max, n);
+        // Include both endpoint ranks without crowding the interior ticks.
+        const gap = (max - min) / (n - 1) * 0.65;
+        const inner = linearTicks(min, max, n).filter(
+          (v) => Number.isInteger(v) && v - min >= gap && max - v >= gap,
+        );
+        return [min, ...inner, max];
+      },
+      format: (value) => value.toLocaleString('en-US', {maximumFractionDigits: 12}),
     };
     const chart = summaryAxes(
-      'Percentile rank of measured versus simulated values, linear X and Y axes from 0% to 100%',
-      'Measured percentile rank',
-      'Simulated percentile rank',
-      [0, 100],
-      [0, 100],
-      percentAxis(),
-      percentAxis(),
+      `Rank of measured versus simulated values, 1 to ${count}`,
+      'Measured rank',
+      'Simulated rank',
+      domain,
+      domain,
+      rankAxis,
+      rankAxis,
     );
-    referenceLine(chart, 0, 0, 100, 100);
+    referenceLine(chart, domain[0], domain[0], domain[1], domain[1]);
     for (const pair of shown)
       summaryPoint(
         chart,
-        pair.measuredPercentile,
-        pair.simulatedPercentile,
+        pair.measuredRank,
+        pair.simulatedRank,
         colors.get(pair.id)?.color ?? chartTheme.palette[0],
         pairDescription(pair, {
-          'Measured percentile rank': pair.measuredPercentile.toFixed(2) + '%',
-          'Simulated percentile rank': pair.simulatedPercentile.toFixed(2) + '%',
+          'Measured rank': pair.measuredRank.toLocaleString('en-US'),
+          'Simulated rank': pair.simulatedRank.toLocaleString('en-US'),
         }),
       );
     return finish(chart);
@@ -1093,6 +1087,6 @@ export function drawChart(
     return rankedErrors(spec.pairs, spec.colors, spec.total, spec.bands, spec.factor, spec.shown, spec.clip);
   if (spec.kind === 'cdf')
     return absoluteErrorCDF(spec.pairs, spec.total, spec.log, spec.bands, spec.shown, spec.clip);
-  if (spec.kind === 'rank') return rankScatter(spec.pairs, spec.colors, spec.shown);
+  if (spec.kind === 'rank') return rankScatter(spec.pairs, spec.colors, spec.shown, spec.count);
   return comparisonScatter(spec.pairs, spec.unit, spec.colors, spec.log, spec.shown);
 }
