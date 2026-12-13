@@ -37,7 +37,7 @@ export function runStats(summary, groupKeys = []) {
   return {
     count: summary.count ?? 0,
     covers: partial ? summary.groups.map(([, , name]) => name).join(', ') : null,
-    points: summary.point_progress ?? null,
+    points: summary.program_progress ?? null,
     computedAt: summary.computed_at ?? null,
     errors: ['P50', 'P90', 'P98', 'Average error'].map((name) => [name, named.get(name)]),
     units,
@@ -63,7 +63,7 @@ const POINT_LEGEND = [
 ];
 const percent = (part, whole) => (whole ? (100 * part) / whole : 0);
 
-// A stacked bar of a run's points by state, like the run page's progress.
+// A stacked bar of a run's configurations by state, like the run page's progress.
 function PointsBar({points}) {
   return (
     <div className="progress-track run-points-track" aria-hidden="true">
@@ -114,7 +114,7 @@ export function RunCard({run, stats}) {
         <div className="run-groups">
           {points && (
             <section className="run-group">
-              <h3>Points</h3>
+              <h3>Configurations</h3>
               <p className="run-points">
                 <strong>{points.completed.toLocaleString()}</strong>
                 <span className="muted"> / {points.total.toLocaleString()}</span>
@@ -291,7 +291,7 @@ export function RunTrend({runs}) {
       domain: rankingDomain,
     },
     {
-      title: 'Completed points',
+      title: 'Completed configurations',
       kind: 'bar',
       series: [
         {name: 'Completed', key: 'completed', color: 'var(--completed)'},
@@ -399,7 +399,7 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
   const gap = panel.domain === rankingDomain;
   const magnitude = (n) => gap ? 1 - n : n;
   const canLog = values.length > 0 && values.every((n) => magnitude(n) > 0);
-  const log = useLog && canLog;
+  const log = panel.kind === 'line' && useLog && canLog;
   const max = values.length ? Math.max(...values) : 0;
   const fixed = panel.domain?.(values);
   const step = fixed ? fixed[2] : axisStep(max, panel.integer);
