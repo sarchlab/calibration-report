@@ -1,3 +1,4 @@
+import {Level} from './Level.jsx';
 import {ActionIcon, Button, Modal, NativeSelect, Paper, SegmentedControl, VisuallyHidden} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
@@ -924,21 +925,24 @@ function chartLabel(chart, meta, order) {
 
 // The promotion selector of a benchmark: none, or one of its non-scaling
 // parameters, which becomes the X axis of its charts.
-function PromoteSelect({benchmark, params, promote, onPromote}) {
-  if (!params.length || !onPromote) return null;
+function PromoteSelect({benchmark, scaling, params, promote, onPromote}) {
   return (
-    <NativeSelect
-      className="promote-select"
-      size="xs"
-      label="X axis"
-      aria-label={'X axis of ' + displayName(benchmark)}
-      value={promote ?? ''}
-      onChange={(event) => onPromote(event.currentTarget.value)}
-      data={[
-        {value: '', label: 'Scaling parameter'},
-        ...params.map((key) => ({value: key, label: 'Slope by ' + displayName(key)})),
-      ]}
-    />
+    <div className="benchmark-axis">
+      <span>X axis</span>
+      {params.length && onPromote ? (
+        <NativeSelect
+          className="promote-select"
+          size="xs"
+          aria-label={'X axis of ' + displayName(benchmark)}
+          value={promote ?? ''}
+          onChange={(event) => onPromote(event.currentTarget.value)}
+          data={[
+            {value: '', label: displayName(scaling)},
+            ...params.map((key) => ({value: key, label: 'Slope by ' + displayName(key)})),
+          ]}
+        />
+      ) : <strong>{displayName(scaling)}</strong>}
+    </div>
   );
 }
 
@@ -954,6 +958,9 @@ export function Benchmark({
   id,
   groupId,
   charts: sourceCharts,
+  program = false,
+  programOnly = false,
+  onLevel,
   count = sourceCharts.length,
   meta,
   pairs,
@@ -1014,7 +1021,7 @@ export function Benchmark({
                   (curve) => Number.isFinite(row.values[curve.id]) || isMarked(row, curve.id),
                 ),
               );
-          // Statistics always use every raw comparison, never sums or slopes.
+          // Statistics use the selected level before slope fitting.
           const totals = mergeErrorTotals(
             sources.map(({totals}) => (Object.hasOwn(totals, unit) ? totals[unit] : [0, 0, 0])),
           );
@@ -1061,33 +1068,50 @@ export function Benchmark({
       radius="md"
       p="md"
     >
-      <h2 className="linked-heading">
-        {displayName(id)}
-        <SectionLink id={anchor} title={displayName(id)} />
-      </h2>
-      {benchmarkWide.count > 0 && (
-        <div className="benchmark-error">
-          <p>Benchmark-wide error</p>
-          <Stats entries={benchmarkWide.stats} count={benchmarkWide.count} />
+      <header className="benchmark-header">
+        <div className="benchmark-heading">
+          <h2 className="linked-heading">
+            {displayName(id).replace(/\b(cfd|fft|shoc|gpu|cpu|aes|gemm|atax|srad|nw|lbm|lds|h2d|fp\d+)\b/g, (word) => word.toUpperCase())}
+            <SectionLink id={anchor} title={displayName(id)} />
+          </h2>
+          {benchmarkWide.count > 0 && (
+            <div className="benchmark-error" role="group" aria-label="Benchmark-wide error">
+              <VisuallyHidden>Benchmark-wide error</VisuallyHidden>
+              <Stats entries={benchmarkWide.stats.map(([name, value]) => [
+                name === 'Average error' ? 'Mean error' : name, value,
+              ])} count={benchmarkWide.count} />
+            </div>
+          )}
         </div>
-      )}
-      <PromoteSelect
-        benchmark={id}
-        params={promotable}
-        promote={promote}
-        onPromote={(choice) => {
-          close();
-          onPromote(choice);
-        }}
-      />
-      <PageControls
-        label={'Series for ' + displayName(id)}
-        noun="series"
-        count={count}
-        window={window}
-        sizes={seriesPageSizes}
-        onChange={setPagination}
-      />
+        <div className="benchmark-toolbar">
+          {onLevel && (
+            <Level compact programOnly={programOnly} label={id + ' curve level'}
+              program={program} onChange={(value) => { close(); onLevel(value); }} />
+          )}
+          <PromoteSelect
+            benchmark={id}
+            scaling={scaling}
+            params={promotable}
+            promote={promote}
+            onPromote={onPromote && ((choice) => {
+              close();
+              onPromote(choice);
+            })}
+          />
+          {count <= seriesPageSizes[0] ? (
+            <span className="series-count">{count} series</span>
+          ) : (
+            <PageControls
+              label={'Series for ' + displayName(id)}
+              noun="series"
+              count={count}
+              window={window}
+              sizes={seriesPageSizes}
+              onChange={setPagination}
+            />
+          )}
+        </div>
+      </header>
       <div className="series-grid">
         {charts.map((chart) => (
           <Paper
@@ -1098,7 +1122,7 @@ export function Benchmark({
           >
             <h3>{chart.label}</h3>
             {chart.plots.map((plot) => {
-              const anchor = chartAnchor(groupId, id, chart.parameters, plot.unit);
+              const anchor = chartAnchor(groupId, id, chart.parameters, plot.unit, program);
               const title = displayName(id) + ' · ' + chart.label +
                 (chart.plots.length > 1 ? ' · ' + displayUnit(plot.unit) : '');
               return (
@@ -1285,6 +1309,7 @@ function useFullData(loadPairs, revision, spec, shown) {
 // summary's scope and revision (fullCharts), which expanded charts draw
 // zoomed views from.
 export function Summary({
+  program = false,
   pairs: sourcePairs,
   summary,
   loadPairs,
@@ -1549,7 +1574,7 @@ export function Summary({
           ))}
         </Paper>
         {model.weighted.groups.length > 0 && (
-          <WeightedChart
+          <WeightedChart program={program}
             data={model.weighted.groups}
             top={model.weighted.top}
             preferences={preferences}

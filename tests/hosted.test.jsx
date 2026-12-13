@@ -265,6 +265,9 @@ function stubApi(state) {
         state.headline,
         state.pageParams,
       );
+      body.alternate_stats = body.benchmark_stats.map(([b, count, stats]) => [
+        body.benchmarks[b], count, stats,
+      ]);
       if (state.emptyScope === query.get('scope'))
         Object.assign(body, {count: 0, stats: [], percentiles: [], scatter: {}});
       if (state.state) body.state = state.state;
@@ -299,6 +302,10 @@ function stubApi(state) {
       if (state.pairsTooLarge)
         return {ok: false, status: 413, json: async () => ({error: 'Full data too large; the summary keeps its sample'})};
     }
+    else if (path.includes('/plots') && query.has('levels') && state.programOnly &&
+      !query.has('level')) {
+      body = {revision: state.revision, program_only: true};
+    }
     else if (path.includes('/plots') && query.has('point')) {
       // The chart of a point's plot: its index on the benchmark's only page.
       if (state.locateMissing)
@@ -322,6 +329,7 @@ function stubApi(state) {
     }
     else if (path.includes('/plots')) {
       body = plotPage(query.get('group'), state.bump, state.pageParams === 'same');
+      if (state.programOnly && query.has('levels')) body.program_only = true;
       // Promoted, the plots differ only in the promoted parameter: one chart.
       const promote = query.get('promote');
       if (promote) body = {...body, total: 1, plots: body.plots.map((plot) => {
@@ -781,7 +789,7 @@ test('a hosted run shows the server summary and server-paged series', async () =
   expect(within(weighted).getAllByRole('link')).toHaveLength(2);
   expect(column.getAttribute('href')).toBe('#' + benchmarkAnchor('a', 'gemm'));
   fireEvent.mouseEnter(column);
-  expect(within(weighted).getByRole('status').textContent).toMatch(/^gemmLaunches\d+Series\d+(Error|Mean \(weighted\))/);
+  expect(within(weighted).getByRole('status').textContent).toMatch(/^gemmConfigurations\d+Series\d+(Error|Mean \(weighted\))/);
   // The average and maximum error are in the S-curve card only.
   const summaryCard = (name) => screen.getByText(name, {selector: 'figcaption'}).closest('figure');
   expect(within(summaryCard('S-curve')).getByText('Average error')).toBeTruthy();
@@ -801,8 +809,41 @@ test('a hosted run shows the server summary and server-paged series', async () =
   // Parameters follow declaration order, not the API's key order.
   for (const heading of card.querySelectorAll('.series h3'))
     expect(heading.textContent).toMatch(/^launch=\d · {3}proto {2}=a · constructor=b · 10=c · 2=d$/);
-  expect(calls).toContain(`api/v1/runs/demo/summary?rid=7&scope=group%3A3&format=${SUMMARY_FORMAT}`);
+  expect(calls).toContain(`api/v1/runs/demo/summary?rid=7&scope=group%3A3&format=${SUMMARY_FORMAT}&level=program`);
   expect(calls.some((c) => c.includes('/plots?rid=7&group=a&benchmark=gemm&offset=0&limit=6&format=4'))).toBe(true);
+});
+
+test.each([true, false])('a hosted link respects the launch limit (program %s)', async (program) => {
+  const chart = plotPage('b').plots[1];
+  const hash = chartAnchor('b', 'gemm', chart.chart_key, 'ns', program);
+  window.history.replaceState(null, '', '#' + hash);
+  const calls = stubApi({revision: 1, deepLink: true, computedAt: new Date().toISOString(), programOnly: true});
+  mount(<HostedReport runKey="demo" />);
+  const selector = await screen.findByRole('group', {name: 'gemm curve level'});
+  expect(within(selector).getByRole('button', {name: 'Kernel'}).disabled).toBe(true);
+  expect(within(selector).getByRole('button', {name: 'Program'}).getAttribute('aria-pressed')).toBe('true');
+  expect(calls.some((url) => url.includes('/plots?') && url.includes('level=program'))).toBe(true);
+});
+
+test('a hosted chart stays in Program when the summary switches to Kernel', async () => {
+  const calls = stubApi({revision: 1, computedAt: new Date().toISOString(), promote: 'launch'});
+  mount(<HostedReport runKey="demo" />);
+  fireEvent.click(await screen.findByRole('tab', {name: 'Device A'}));
+  const summary = () => within(screen.getByRole('group', {name: 'Summary level'}));
+  const chart = () => within(screen.getByRole('group', {name: 'gemm curve level'}));
+  await screen.findByText('Benchmark-wide error');
+  expect(summary().getByRole('button', {name: 'Program'}).getAttribute('aria-pressed')).toBe('true');
+  expect(chart().getByRole('button', {name: 'Kernel'}).getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(chart().getByRole('button', {name: 'Program'}));
+  await screen.findByText('Benchmark-wide error');
+  const pages = calls.filter((path) => path.includes('/plots?'));
+  expect(pages.at(-1)).toContain('&level=program');
+  expect(screen.getByRole('combobox', {name: 'X axis of gemm'}).value).toBe('launch');
+  fireEvent.click(summary().getByRole('button', {name: 'Kernel'}));
+  await screen.findByText('Benchmark-wide error');
+  expect(chart().getByRole('button', {name: 'Program'}).getAttribute('aria-pressed')).toBe('true');
+  expect(calls.filter((path) => path.includes('/plots?'))).toEqual(pages);
+  expect(calls.filter((path) => path.includes('/summary?')).at(-1)).not.toContain('level=program');
 });
 
 test('a hosted benchmark pages its declared promotion until the selector changes it', async () => {
@@ -1408,8 +1449,8 @@ describe('expanded summary charts', () => {
     // Paged: continuations name the canonical scope and the first page's revision.
     const pages = pairsCalls(calls);
     expect(pages.length).toBeGreaterThan(1);
-    expect(pages[0]).toBe('api/v1/runs/demo/pairs?rid=7&scope=overview&format=2');
-    expect(pages[1]).toMatch(/scope=overview&format=2&offset=\d+&revision=1$/);
+    expect(pages[0]).toBe('api/v1/runs/demo/pairs?rid=7&scope=overview&format=2&level=program');
+    expect(pages[1]).toMatch(/scope=overview&format=2&level=program&offset=\d+&revision=1$/);
     // The zoomed view draws all twelve, ranked among all twelve.
     const details = lastPoint(canvas);
     expect(details.textContent).toContain('12 / 12');
@@ -1823,7 +1864,7 @@ describe('Overview group toggles', () => {
     const calls = stubApi(live({headline: ['b'], pointProgress}));
     mount(<RunList projectKey="mgpusim" />);
     expect(await screen.findByText('Error and ranking cover Device B only.')).toBeTruthy();
-    expect(calls.filter((path) => path.includes('/stats'))).toEqual(['api/v1/runs/demo/stats']);
+    expect(calls.filter((path) => path.includes('/stats'))).toEqual(['api/v1/runs/demo/stats?level=program']);
     // The points bar stays the whole run's.
     expect(screen.getByText('/ 24')).toBeTruthy();
     // Launch 1 of x=1 is 20% off and launch 0 10%, and so on by 1/x.
@@ -1860,7 +1901,7 @@ describe('project card statistics', () => {
     const {unmount} = mount(<RunList projectKey="mgpusim" />);
     await screen.findByRole('heading', {name: 'Error'});
     await advance(30);
-    expect(statsCalls(calls)).toEqual(['api/v1/runs/demo/stats']);
+    expect(statsCalls(calls)).toEqual(['api/v1/runs/demo/stats?level=program']);
     expect(calls.some((path) => path === 'api/v1/runs/demo' || path.includes('/summary'))).toBe(false);
     unmount();
   });
@@ -1873,7 +1914,7 @@ describe('project card statistics', () => {
     const {unmount} = mount(<RunList projectKey="mgpusim" />);
     expect(await screen.findByText(asOf(first))).toBeTruthy();
     await advance(10);
-    expect(statsCalls(calls)).toEqual(['api/v1/runs/demo/stats', 'api/v1/runs/demo/stats?rid=7']);
+    expect(statsCalls(calls)).toEqual(['api/v1/runs/demo/stats?level=program', 'api/v1/runs/demo/stats?level=program&rid=7']);
     expect(screen.getByText(asOf(first))).toBeTruthy();
     const second = new Date().toISOString();
     Object.assign(state, {summaryRevision: 2, computedAt: second});

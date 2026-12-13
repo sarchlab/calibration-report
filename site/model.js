@@ -844,10 +844,11 @@ export const withRunStatus = (run, now = Date.now()) =>
 // `weighted` benchmarks carry a box plot instead of series dots; 8: the box
 // is over launches, with their count; 9: `weighted_top` and each
 // benchmark's counts beyond the trimmed axis; 10: each unit's `pearson`
-// and its sample's `measured_rank` and `simulated_rank`);
+// and its sample's `measured_rank` and `simulated_rank`; 11: per-benchmark
+// statistics for the alternate level);
 // part of the summary URL (`format=`) and of its cache key, so cached
 // old-format summaries are never served.
-export const SUMMARY_FORMAT = 10;
+export const SUMMARY_FORMAT = 11;
 // Version of the plots response within API_VERSION (2: pages charts, plots
 // carry `chart`; 3: launch-ordinal charts; 4: plots carry `kernel` and
 // error totals, rows are launch sums unless `raw=1`, charts may be
@@ -1534,4 +1535,40 @@ export function weightedCharts(summary) {
 
 export function weightedFromPairs(pairs, groupOrder) {
   return weightedAccuracy(pairs, (pair) => plotKey(pair.point.non_scaling_params ?? {}), groupOrder);
+}
+
+// Earlier MGPUSim releases stored "#N kernel" and its group as parameters.
+// A genuine workload parameter named launch must remain part of the case.
+export const KERNEL_LAUNCH_LIMIT = 100;
+export const launchLabels = ['launch', 'launch_group'];
+
+export function programParams(params) {
+  if (typeof params?.launch !== 'string' || !/^#[0-9]+ /.test(params.launch)) return params;
+  const {launch, launch_group, ...fixed} = params;
+  return fixed;
+}
+
+// Sum before pairing. A missing result invalidates only the affected series.
+// Keep one actual plot id per configuration for the hosted viewer.
+export function programRows(rows) {
+  const cases = new Map();
+  for (const row of rows) {
+    const params = programParams(row.non_scaling_params);
+    // Hosted rows have an exact PostgreSQL parameter-set id. Preserve it
+    // even for distinct integer parameters that round to the same JS number.
+    const key = JSON.stringify([row.group, row.benchmark, row.programId ?? plotKey(params), row.x]);
+    if (!cases.has(key))
+      cases.set(key, {first: row, params, sum: launchAccumulator(), launchCount: 0});
+    const one = cases.get(key);
+    if (row.launch || params !== row.non_scaling_params) one.launchCount++;
+    one.sum.add(row);
+  }
+  return Array.from(cases.values(), ({first, params, sum, launchCount}) => {
+    const {values, statuses} = sum.row();
+    return {
+      group: first.group, benchmark: first.benchmark, x: first.x, launchCount,
+      non_scaling_params: params, values, ...(statuses && {statuses}),
+      ...(first.plot != null && {plot: first.programId ?? first.plot, series: first.programId ?? plotKey(params)}),
+    };
+  });
 }

@@ -13,15 +13,15 @@ function targetHash(parts) {
 }
 
 export const benchmarkAnchor = (group, benchmark) => targetHash(['benchmark', group, benchmark]);
-export const chartAnchor = (group, benchmark, parameters, unit) =>
-  targetHash(['chart', group, benchmark, parameters, unit]);
+export const chartAnchor = (group, benchmark, parameters, unit, program = false) =>
+  targetHash(['chart', group, benchmark, parameters, unit, ...(program ? [null, null, true] : [])]);
 export const summaryAnchor = (scope, chart, unit = null) =>
   targetHash(['summary', scope, chart, unit]);
 // A point of a benchmark chart, by its group, benchmark, plot id (exact and
 // run-scoped) and x; `unit` and `series` name the plot and curve to select
 // it in.
-export const pointAnchor = (group, benchmark, plot, x, unit, series) =>
-  targetHash(['point', group, benchmark, plot, x, unit, series]);
+export const pointAnchor = (group, benchmark, plot, x, unit, series, program = false) =>
+  targetHash(['point', group, benchmark, plot, x, unit, series, ...(program ? [true] : [])]);
 
 function readTarget() {
   const id = window.location.hash.slice(1);
@@ -29,18 +29,18 @@ function readTarget() {
   try {
     const binary = atob(id.slice(prefix.length).replaceAll('-', '+').replaceAll('_', '/'));
     const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-    const [kind, group, name, parameters, x, unit, series] =
+    const [kind, group, name, parameters, x, unit, series, program] =
       JSON.parse(new TextDecoder().decode(bytes));
     if (typeof name !== 'string') return null;
     if (kind === 'point' && typeof group === 'string' && Number.isFinite(x) &&
         Number.isSafeInteger(parameters) && parameters >= 0 &&
         typeof unit === 'string' && typeof series === 'string')
-      return {id, kind, group, name, plot: parameters, x, unit, series};
+      return {id, kind, group, name, plot: parameters, x, unit, series, program};
     if (kind === 'summary' && (group === null || typeof group === 'string'))
       return {id, kind, group, name};
     if (typeof group === 'string' &&
         (kind === 'benchmark' || (kind === 'chart' && typeof parameters === 'string')))
-      return {id, kind, group, name, parameters};
+      return {id, kind, group, name, parameters, program};
   } catch {
     // An unrelated or malformed fragment does not select a report view.
   }

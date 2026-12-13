@@ -4,6 +4,7 @@ import {Anchor, Button, Paper, Tabs} from '@mantine/core';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {PendingProgress, ReportBreadcrumb, ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
 import {Benchmark, Summary} from './Charts.jsx';
+import {Level, useLevels} from './Level.jsx';
 import {LaunchesChanged, PointProvider} from './PointDetails.jsx';
 import {
   API_VERSION,
@@ -14,6 +15,7 @@ import {
   canonicalScope,
   chartPromote,
   mergeUnitTotals,
+  launchLabels,
   promotedParam,
   withRunStatus,
 } from './model.js';
@@ -63,9 +65,9 @@ async function fetchJson(path, signal, resource = 'runs') {
 // Every comparison of a summary's scope (§5 Pairs) as fullCharts data. A
 // continuation answered 503 means the cached record moved to a newer
 // revision between pages: start over.
-async function fetchPairs(runKey, rid, scope) {
+async function fetchPairs(runKey, rid, scope, program) {
   const base = (scope) =>
-    `${runPath(runKey)}/pairs?rid=${rid}&scope=${encodeURIComponent(scope)}&format=${PAIRS_FORMAT}`;
+    `${runPath(runKey)}/pairs?rid=${rid}&scope=${encodeURIComponent(scope)}&format=${PAIRS_FORMAT}${program ? '&level=program' : ''}`;
   for (let attempt = 1; ; attempt++) {
     try {
       const pages = [await fetchJson(base(scope))];
@@ -87,17 +89,17 @@ async function fetchPairs(runKey, rid, scope) {
 // most once per run id, revision and scope, keeping only the latest load.
 // A failed load, or pairs older than the summary (the server's record
 // trailing it), is forgotten, so a later call loads again.
-function usePairsLoader(runKey, summary) {
+function usePairsLoader(runKey, summary, program) {
   const latest = useRef(null);
   const rid = summary?.rid;
   const revision = summary?.revision;
   const scope = summary?.scope;
   return useMemo(() => {
     if (rid === undefined) return undefined;
-    const id = JSON.stringify([runKey, rid, revision, scope]);
+    const id = JSON.stringify([runKey, rid, revision, scope, program]);
     return () => {
       if (latest.current?.id !== id) {
-        const promise = fetchPairs(runKey, rid, scope);
+        const promise = fetchPairs(runKey, rid, scope, program);
         const entry = {id, promise};
         latest.current = entry;
         const forget = () => {
@@ -107,7 +109,7 @@ function usePairsLoader(runKey, summary) {
       }
       return latest.current.promise;
     };
-  }, [runKey, rid, revision, scope]);
+  }, [runKey, rid, revision, scope, program]);
 }
 
 const runPath = (key) => '/' + encodeURIComponent(key);
@@ -178,7 +180,7 @@ function useRunStats(runs) {
       });
       try {
         const body = await fetchJson(
-          `${runPath(job.key)}/stats${job.rid === null ? '' : '?rid=' + job.rid}`,
+          `${runPath(job.key)}/stats?level=program${job.rid === null ? '' : '&rid=' + job.rid}`,
           request.signal,
         );
         if (job.retired) return;
@@ -274,6 +276,7 @@ export function RunList({projectKey}) {
       {!page && !error && <p role="status">Loading {projectKey ? 'runs' : 'projects'}</p>}
       {project && page.runs.length === 0 && <p>No runs yet.</p>}
       {Array.isArray(page) && page.length === 0 && <p>No projects yet.</p>}
+      {project && <p className="muted">Program level · one comparison per complete configuration</p>}
       {project && <RunTrend runs={trend} />}
       <ul className="run-list">
         {project ? page.runs.map((run) => (
@@ -433,12 +436,12 @@ function useRequest() {
 // passed. The first completed manifest supersedes any live request with a
 // request for the final summary, and a live summary that settles after
 // completion is followed by one request for the final summary.
-function useSummary(runKey, manifest, polls, scope, onReplaced) {
+function useSummary(runKey, manifest, polls, scope, onReplaced, program) {
   const [summary, setSummary] = useState(null);
   const request = useRequest();
   const {start, cancel, pending} = request;
   const rid = manifest?.id;
-  const scopeKey = rid + '|' + scope;
+  const scopeKey = rid + '|' + scope + '|' + program;
   // Scopes whose final summary was requested, by trigger; a request made
   // while the manifest is completed is already the final one.
   const finals = useRef({completion: new Set(), settled: new Set()});
@@ -446,16 +449,16 @@ function useSummary(runKey, manifest, polls, scope, onReplaced) {
   const latest = useRef(null);
   const load = useCallback(() => {
     if (latest.current?.manifest?.state === 'completed')
-      finals.current.completion.add(rid + '|' + scope);
+      finals.current.completion.add(scopeKey);
     start(
       (signal) =>
         fetchJson(
-          `${runPath(runKey)}/summary?rid=${rid}&scope=${encodeURIComponent(scope)}&format=${SUMMARY_FORMAT}`,
+          `${runPath(runKey)}/summary?rid=${rid}&scope=${encodeURIComponent(scope)}&format=${SUMMARY_FORMAT}${program ? '&level=program' : ''}`,
           signal,
         ),
-      (body) => setSummary({...body, requested: scope}),
+      (body) => setSummary({...body, requested: scopeKey}),
     );
-  }, [runKey, rid, scope, start]);
+  }, [runKey, rid, scope, start, scopeKey, program]);
   useEffect(() => {
     if (rid === undefined) return;
     load();
@@ -465,14 +468,14 @@ function useSummary(runKey, manifest, polls, scope, onReplaced) {
     if (request.error instanceof ReplacedRun) onReplaced();
   }, [request.error, onReplaced]);
   const received =
-    summary?.requested === scope && summary.rid === rid ? summary : null;
+    summary?.requested === scopeKey && summary.rid === rid ? summary : null;
   // A summary ahead of the manifest may name benchmarks or series the
   // manifest does not declare yet: show it once a poll catches up.
   const shown = useRef(null);
   if (received && manifest && received.revision <= manifest.revision)
     shown.current = received;
   const current =
-    shown.current?.requested === scope && shown.current.rid === rid
+    shown.current?.requested === scopeKey && shown.current.rid === rid
       ? shown.current
       : null;
   latest.current = {current: received, load, manifest, scopeKey};
@@ -509,7 +512,7 @@ function useSummary(runKey, manifest, polls, scope, onReplaced) {
 // the promoted parameter `promote` (or none). After a failed refresh the
 // previous page of the same query stays, marked stale. `total` is the
 // page's chart count.
-function usePlotPage(runKey, manifest, group, benchmark, window, promote, onReplaced) {
+function usePlotPage(runKey, manifest, group, benchmark, window, promote, onReplaced, program) {
   const [page, setPage] = useState(null);
   const [attempt, setAttempt] = useState(0);
   const request = useRequest();
@@ -524,6 +527,8 @@ function usePlotPage(runKey, manifest, group, benchmark, window, promote, onRepl
     format: PLOTS_FORMAT,
     // Completed pages are immutable. Request the cache variant with keys.
     links: '1',
+    levels: '1',
+    ...(program && {level: 'program'}),
     ...(promote && {promote}),
   }).toString();
   const revision = manifest.state === 'running' ? manifest.revision : 'final';
@@ -542,12 +547,17 @@ function usePlotPage(runKey, manifest, group, benchmark, window, promote, onRepl
           let after = null,
             first = null,
             total = 0,
-            mixed = false;
+            mixed = false,
+            programOnly = false;
           do {
             const body = await fetchJson(
               `${runPath(runKey)}/plots?${query}${after ? '&after=' + encodeURIComponent(after) : ''}`,
               signal,
             );
+            if (body.program_only) {
+              programOnly = true;
+              if (!program) return {programOnly};
+            }
             first ??= body.revision;
             if (body.revision !== first) {
               mixed = true;
@@ -589,7 +599,7 @@ function usePlotPage(runKey, manifest, group, benchmark, window, promote, onRepl
               plots: list,
             };
           });
-          return {charts: gathered, total};
+          return {charts: gathered, total, programOnly};
         }
         throw new Error('The run kept changing while its page loaded');
       },
@@ -612,6 +622,7 @@ function usePlotPage(runKey, manifest, group, benchmark, window, promote, onRepl
   }, [request.error, onReplaced]);
   const current = page?.query === query ? page : null;
   return {
+    programOnly: !!current?.programOnly,
     charts: current?.charts ?? null,
     total: current?.total,
     error: request.error,
@@ -634,11 +645,11 @@ function RequestError({what, error, retry, stale = false}) {
 
 // `count` is the benchmark's unpromoted chart count (the manifest's); a
 // promoted view counts its charts from its pages.
-function HostedBenchmark({runKey, manifest, group, benchmark, count, wide, promote, onReplaced, ...props}) {
+function HostedBenchmark({runKey, manifest, group, benchmark, count, wide, promote, onReplaced, program, numbered, lockProgram, locked, ...props}) {
   const [promotedCount, setPromotedCount] = useState(null);
-  const shown = promote ? (promotedCount?.promote === promote ? promotedCount.total : count) : count;
+  const shown = promote || program ? (promotedCount?.promote === promote ? promotedCount.total : count) : count;
   const window = pageWindow(shown, props.pagination, 6);
-  const {charts, total, error, retry} = usePlotPage(
+  const {charts, total, error, retry, programOnly} = usePlotPage(
     runKey,
     manifest,
     group,
@@ -646,10 +657,14 @@ function HostedBenchmark({runKey, manifest, group, benchmark, count, wide, promo
     window,
     promote,
     onReplaced,
+    program,
   );
   useEffect(() => {
-    if (promote && total !== undefined) setPromotedCount({promote, total});
-  }, [promote, total]);
+    if (programOnly) lockProgram(manifest.id, group, benchmark);
+  }, [programOnly, lockProgram, manifest.id, group, benchmark]);
+  useEffect(() => {
+    if ((promote || program) && total !== undefined) setPromotedCount({promote, total});
+  }, [promote, total, program]);
   const failed = error && !(error instanceof ReplacedRun);
   if (!charts)
     return (
@@ -668,12 +683,15 @@ function HostedBenchmark({runKey, manifest, group, benchmark, count, wide, promo
         id={benchmark}
         groupId={group}
         charts={charts}
-        count={promote ? (total ?? shown) : count}
+        count={promote || program ? (total ?? shown) : count}
         promote={promote}
         meta={manifest.benchmarks[benchmark]}
         paged
         wide={wide}
-        parameterOrder={manifest.param_keys[manifest.benchmark_keys.indexOf(benchmark)]}
+        program={program}
+        programOnly={programOnly || locked}
+        parameterOrder={manifest.param_keys[manifest.benchmark_keys.indexOf(benchmark)].filter(
+          (key) => !numbered || !program || !launchLabels.includes(key))}
         {...props}
       />
     </div>
@@ -770,6 +788,18 @@ export function HostedReport({runKey}) {
   const [pages, setPages] = useState(() => new Map());
   // The viewer's promotion choice per benchmark ('' for none); a benchmark
   // without one uses its declared default (promotedParam).
+  // Calls are append-only for a run. Keep confirmed limits across
+  // pagination, promotion and refresh, and discard them on replacement.
+  const [locks, setLocks] = useState(null);
+  const lockProgram = useCallback((id, group, name) => {
+    const key = JSON.stringify([group, name]);
+    setLocks((previous) => {
+      const keys = previous?.id === id ? previous.keys : new Set();
+      return keys.has(key) ? previous : {id, keys: new Set(keys).add(key)};
+    });
+  }, []);
+  const programOnly = locks?.id === manifest?.id ? locks?.keys : null;
+  const {program, setProgram, programs, select} = useLevels(programOnly);
   const [promotions, setPromotions] = useState(() => new Map());
   const rid = manifest?.id;
   const revision = manifest?.revision;
@@ -797,21 +827,32 @@ export function HostedReport({runKey}) {
     setPages((current) => pageContaining(current, JSON.stringify([group]), targetBenchmark, 10));
     if (kind !== 'chart' && !point) return;
 
+    if (!target.program && programOnly?.has(JSON.stringify([group, name]))) {
+      setJump(null);
+      redirect(target, {kind: 'benchmark', group, name, id: benchmarkAnchor(group, name)});
+      return;
+    }
     // A point is drawn in its unpromoted chart; a chart link names its
     // promotion, if any.
+    select(JSON.stringify([group, name]), !!target.program);
     const promote = point ? null : chartPromote(parameters);
     setPromotions((current) =>
       (current.get(name) ?? null) === (promote ?? '') ? current : new Map(current).set(name, promote ?? ''));
     const controller = new AbortController();
-    const query = new URLSearchParams({rid, group, benchmark: name, format: PLOTS_FORMAT,
+    const query = new URLSearchParams({rid, group, benchmark: name, format: PLOTS_FORMAT, levels: 1,
       ...(promote && {promote}),
+      ...(target.program && {level: 'program'}),
       ...(point ? {point: JSON.stringify([target.plot, target.x])} : {locate: parameters})});
     fetchJson(`${runPath(runKey)}/plots?${query}`, controller.signal).then(
-      ({index, chart_key: chartKey}) => {
+      ({index, chart_key: chartKey, program_only: locked}) => {
         if (controller.signal.aborted) return;
+        if (locked) {
+          lockProgram(rid, group, name);
+          return;
+        }
         setPages((current) => pageContaining(current, JSON.stringify([group, name]), index, 6));
         if (point)
-          setJump({target, chartKey, anchor: chartAnchor(group, name, chartKey, target.unit)});
+          setJump({target, chartKey, anchor: chartAnchor(group, name, chartKey, target.unit, target.program)});
       },
       (error) => {
         if (controller.signal.aborted) return;
@@ -825,7 +866,7 @@ export function HostedReport({runKey}) {
       },
     );
     return () => controller.abort();
-  }, [target, cancelTarget, fallBack, refresh, rid, revision, completed, groupExists, targetBenchmark, runKey]);
+  }, [target, cancelTarget, redirect, fallBack, refresh, rid, revision, completed, groupExists, targetBenchmark, runKey, programOnly, lockProgram]);
   const [preferences, setPreferences] = useState(() => new Map());
   const setPreference = useCallback(
     (key, value) =>
@@ -856,8 +897,8 @@ export function HostedReport({runKey}) {
     received,
     error: summaryError,
     retry: retrySummary,
-  } = useSummary(runKey, manifest, polls, scope, refresh);
-  const loadPairs = usePairsLoader(runKey, summary);
+  } = useSummary(runKey, manifest, polls, scope, refresh, program);
+  const loadPairs = usePairsLoader(runKey, summary, program);
   // The located point's chart selects it once the summary of the new view
   // has loaded, whose arrival would otherwise drop the selection.
   const ready = summary !== null;
@@ -896,8 +937,8 @@ export function HostedReport({runKey}) {
     if (!series || !Number.isSafeInteger(plot) || !manifest.group_order.includes(point.group))
       return null;
     return '#' + pointAnchor(point.group, point.benchmark, plot, point.x,
-      comparisons[0].unit, series);
-  }, [manifest]);
+      comparisons[0].unit, series, program);
+  }, [manifest, program]);
   // The launches of a loaded launch sum, page by page, from the revision of
   // its plot page: a page of another revision is discarded.
   const loadLaunches = useCallback(async (row, after, signal) => {
@@ -909,6 +950,9 @@ export function HostedReport({runKey}) {
     if (page.revision !== rowRevision.get(row)) throw new LaunchesChanged();
     return page;
   }, [runKey, manifest?.id]);
+  const alternateStats = useMemo(() => new Map(
+    summary?.alternate_stats?.map(([key, count, stats]) => [key, {count, stats}]),
+  ), [summary]);
   const benchmarkStats = useMemo(
     () =>
       new Map(
@@ -1057,6 +1101,7 @@ export function HostedReport({runKey}) {
                 }}
               />
             )}
+            <Level label="Summary level" program={program} onChange={setProgram} />
             {behind && (
               <p className="summary-note">
                 Summary as of {new Date(summary.computed_at).toLocaleTimeString()}
@@ -1075,7 +1120,7 @@ export function HostedReport({runKey}) {
               </p>
             )}
             {summary && (
-              <Summary
+              <Summary key={String(program)} program={program}
                 summary={summary}
                 loadPairs={loadPairs}
                 scope={group}
@@ -1104,16 +1149,27 @@ export function HostedReport({runKey}) {
                     .slice(benchmarkWindow.start, benchmarkWindow.end)
                     .map(({key, count}) => {
                       const pageKey = JSON.stringify([group, key]);
+                      const summed = programs.has(pageKey);
+                      const numbered = manifest.numbered_plots?.some(([g, b]) => g === group && b === key);
+                      const promotion = promotedParam(promotions.get(key), manifest.benchmarks[key]);
                       return (
                         <HostedBenchmark
-                          key={pageKey}
+                          key={pageKey + summed}
+                          program={summed}
+                          locked={programOnly?.has(pageKey)}
+                          lockProgram={lockProgram}
+                          numbered={numbered}
+                          onLevel={(value) => {
+                            select(pageKey, value);
+                            setPage(pageKey, {page: 1, size: pages.get(pageKey)?.size ?? 6});
+                          }}
                           runKey={runKey}
                           manifest={manifest}
                           group={group}
                           benchmark={key}
                           count={count}
-                          wide={benchmarkStats.get(key)}
-                          promote={promotedParam(promotions.get(key), manifest.benchmarks[key])}
+                          wide={(program === summed ? benchmarkStats : alternateStats).get(key)}
+                          promote={summed && numbered && launchLabels.includes(promotion) ? null : promotion}
                           onPromote={(choice) => {
                             cancelTarget();
                             setPromotions((current) => new Map(current).set(key, choice));
