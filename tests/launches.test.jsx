@@ -260,6 +260,20 @@ describe('slopes', () => {
   });
 });
 
+test('only numbered historical launch labels and their groups fold into a program', () => {
+  const point = (label, group) => ({
+    group: 'gpu', benchmark: 'example', x: 10,
+    non_scaling_params: {launch: label, launch_group: group, size: 3},
+    values: {hw: 2, sim: 3},
+  });
+  const rows = model.programRows([point('#1 first', 'a'), point('#2 next', 'b'),
+    point('normal', 'a'), point('normal', 'b')]);
+  expect(rows).toHaveLength(3);
+  expect(rows[0].values).toEqual({hw: 4, sim: 6});
+  expect(rows[0].non_scaling_params).toEqual({size: 3});
+  expect(rows[1].non_scaling_params.launch_group).toBe('a');
+});
+
 describe('removed launch groupings', () => {
   test('leave no code behind', () => {
     for (const name of ['chartParams', 'isLaunchGroup', 'parseLaunch', 'launchOrdinalBenchmarks',
@@ -269,7 +283,7 @@ describe('removed launch groupings', () => {
       'site/Hosted.jsx', 'site/App.jsx', 'site/csv.js', 'netlify/lib/api.js']
       .map((file) => readFileSync(join(process.cwd(), file), 'utf8'))
       .join('\n');
-    for (const pattern of [/launch_group/, /launch_ordinal/, /launchOrdinal/, /\bxOf\b/, /\blineOf\b/,
+    for (const pattern of [/launch_ordinal/, /launchOrdinal/, /\bxOf\b/, /\blineOf\b/,
       /non_scaling_params\.launch/, /dispatches/])
       expect(sources).not.toMatch(pattern);
   });
@@ -303,6 +317,20 @@ function disclose(summary) {
 }
 
 describe('file viewer', () => {
+  test('summary defaults to program while each chart stays independently on kernel', () => {
+    mount(launchReport(nwPoints()));
+    expect(screen.getByText('6 paired measurements')).toBeTruthy();
+    fireEvent.click(screen.getByRole('tab', {name: 'GPU'}));
+    const [nw] = articles();
+    expect(headings(nw)).toHaveLength(4);
+    fireEvent.click(within(nw).getByRole('button', {name: 'Program'}));
+    expect(headings(nw)).toEqual(['penalty=1', 'penalty=10']);
+    const summary = screen.getByRole('group', {name: 'Summary level'});
+    fireEvent.click(within(summary).getByRole('button', {name: 'Kernel'}));
+    expect(screen.getByText('30 paired measurements')).toBeTruthy();
+    expect(headings(nw)).toHaveLength(2);
+  });
+
   test('charts sum launches per kernel, with launch details and counted markers', () => {
     const data = [
       ...nwPoints({unavailable: (n, k) => (n === 48 && k <= 2 ? {state: 'timeout'} : null)}),

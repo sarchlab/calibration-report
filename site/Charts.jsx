@@ -1,3 +1,4 @@
+import {Level} from './Level.jsx';
 import {ActionIcon, Button, Modal, NativeSelect, Paper, SegmentedControl, VisuallyHidden} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
@@ -954,6 +955,8 @@ export function Benchmark({
   id,
   groupId,
   charts: sourceCharts,
+  program = false,
+  onLevel,
   count = sourceCharts.length,
   meta,
   pairs,
@@ -1065,6 +1068,7 @@ export function Benchmark({
         {displayName(id)}
         <SectionLink id={anchor} title={displayName(id)} />
       </h2>
+      {onLevel && <Level label={id + " curve level"} program={program} onChange={onLevel} />}
       {benchmarkWide.count > 0 && (
         <div className="benchmark-error">
           <p>Benchmark-wide error</p>
@@ -1098,7 +1102,7 @@ export function Benchmark({
           >
             <h3>{chart.label}</h3>
             {chart.plots.map((plot) => {
-              const anchor = chartAnchor(groupId, id, chart.parameters, plot.unit);
+              const anchor = chartAnchor(groupId, id, chart.parameters, plot.unit, program);
               const title = displayName(id) + ' · ' + chart.label +
                 (chart.plots.length > 1 ? ' · ' + displayUnit(plot.unit) : '');
               return (
@@ -1285,6 +1289,7 @@ function useFullData(loadPairs, revision, spec, shown) {
 // summary's scope and revision (fullCharts), which expanded charts draw
 // zoomed views from.
 export function Summary({
+  program = false,
   pairs: sourcePairs,
   summary,
   loadPairs,
@@ -1549,7 +1554,7 @@ export function Summary({
           ))}
         </Paper>
         {model.weighted.groups.length > 0 && (
-          <WeightedChart
+          <WeightedChart program={program}
             data={model.weighted.groups}
             top={model.weighted.top}
             preferences={preferences}

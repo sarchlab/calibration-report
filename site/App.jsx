@@ -1,3 +1,4 @@
+import {Level, useLevels} from './Level.jsx';
 import {
   MantineProvider,
   Tabs,
@@ -16,7 +17,7 @@ import {Benchmark, Summary} from './Charts.jsx';
 import {HostedReport, RunList} from './Hosted.jsx';
 import {ReportHeader, RunProgress, SiteHeader, useChartTheme} from './Layout.jsx';
 import {PointProvider} from './PointDetails.jsx';
-import {chartPromote, groupCharts, indexReport, promotedParam} from './model.js';
+import {chartPromote, groupCharts, indexReport, launchLabels, programParams, programRows, promotedParam} from './model.js';
 import {OverviewGroups, useOverviewGroups} from './OverviewGroups.jsx';
 import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
 import {useReportTarget} from './ReportLinks.jsx';
@@ -111,11 +112,24 @@ export function Report({snapshot, revision = 0, waiting = false}) {
     () => indexReport(data, benchmarks),
     [data, benchmarks],
   );
-  const {pairs} = index;
+  const {program, setProgram, programs, select} = useLevels();
+  const totals = useMemo(() => indexReport(programRows(data), benchmarks), [data, benchmarks]);
+  const summaries = program ? totals : index;
+  const {pairs} = summaries;
+  const curve = (group, benchmark) =>
+    programs.has(JSON.stringify([group, benchmark.id]))
+      ? totals.groups.get(group)?.benchmarks.find((b) => b.id === benchmark.id) ?? benchmark
+      : benchmark;
   const groupIds = [...index.groups.keys()];
+  const collapsed = (group, benchmark) => programs.has(JSON.stringify([group, benchmark.id])) &&
+    benchmark.plots.every(({params}) => programParams(params) !== params);
   // The viewer's promotion choice per benchmark ('' for none); a benchmark
   // without one uses its declared default (promotedParam).
   const [promotions, setPromotions] = useState(() => new Map());
+  const promotion = (group, benchmark) => {
+    const key = promotedParam(promotions.get(benchmark.id), benchmarks[benchmark.id]);
+    return collapsed(group, benchmark) && launchLabels.includes(key) ? null : key;
+  };
   // The charts of each benchmark of each group, under its promotion.
   const charts = useMemo(() => {
     const all = new Map();
@@ -124,12 +138,12 @@ export function Report({snapshot, revision = 0, waiting = false}) {
         all.set(
           JSON.stringify([groupId, benchmark.id]),
           groupCharts(
-            benchmark.plots,
-            promotedParam(promotions.get(benchmark.id), benchmarks[benchmark.id]),
+            curve(groupId, benchmark).plots,
+            promotion(groupId, benchmark),
           ),
         );
     return all;
-  }, [index, promotions, benchmarks]);
+  }, [index, promotions, benchmarks, programs, totals]);
   // Clamp every remembered page on a live update, including inactive views.
   // Persist the clamp so later growth does not unexpectedly restore an old page.
   useEffect(() => {
@@ -181,8 +195,10 @@ export function Report({snapshot, revision = 0, waiting = false}) {
     if (kind === 'chart')
       setPromotions((current) =>
         (current.get(name) ?? null) === (promote ?? '') ? current : new Map(current).set(name, promote ?? ''));
+    if (kind === 'chart') select(JSON.stringify([group, name]), !!target.program);
+    const targetView = target.program ? totals.groups.get(group) : view;
     const j = kind === 'chart'
-      ? groupCharts(view.benchmarks[i].plots, promote).findIndex(
+      ? groupCharts(targetView?.benchmarks.find((b) => b.id === name)?.plots ?? [], promote).findIndex(
           (chart) => chart.parameters === parameters,
         )
       : -1;
@@ -205,7 +221,7 @@ export function Report({snapshot, revision = 0, waiting = false}) {
         : pairs.filter((pair) => overviewKeys.has(pair.group)),
     [pairs, declaredGroups, overviewKeys],
   );
-  const groupPairs = overview ? overviewPairs : view.pairs;
+  const groupPairs = overview ? overviewPairs : summaries.groups.get(group)?.pairs ?? [];
   const benchmarkPageKey = JSON.stringify([group]);
   const benchmarkWindow = pageWindow(
     view.benchmarks.length,
@@ -268,7 +284,8 @@ export function Report({snapshot, revision = 0, waiting = false}) {
                 }}
               />
             )}
-            <Summary
+            <Level label="Summary level" program={program} onChange={setProgram} />
+            <Summary program={program}
               pairs={groupPairs}
               scope={group}
               groups={report.groups}
@@ -306,8 +323,16 @@ export function Report({snapshot, revision = 0, waiting = false}) {
                           groupId={group}
                           charts={charts.get(pageKey)}
                           meta={benchmarks[benchmark.id]}
-                          pairs={benchmark.pairs}
-                          promote={promotedParam(promotions.get(benchmark.id), benchmarks[benchmark.id])}
+                          pairs={curve(group, benchmark).pairs}
+                          program={programs.has(pageKey)}
+                          onLevel={(value) => {
+                            select(pageKey, value);
+                            setPage(pageKey, {page: 1, size: pages.get(pageKey)?.size ?? 6});
+                          }}
+                          parameterOrder={collapsed(group, benchmark)
+                            ? Object.keys(benchmarks[benchmark.id].params).filter((key) => !launchLabels.includes(key))
+                            : undefined}
+                          promote={promotion(group, benchmark)}
                           onPromote={(choice) => {
                             cancelTarget();
                             setPromotions((current) => new Map(current).set(benchmark.id, choice));

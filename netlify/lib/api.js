@@ -10,6 +10,9 @@ import {
   SUMMARY_FORMAT,
   runStatus,
   buildPairs,
+  programRows,
+  totalStats,
+  mergeErrorTotals,
   buildSummary,
   addPointErrors,
   canonicalScope,
@@ -20,6 +23,11 @@ import {
   seriesComparisons,
   summaryLimits,
 } from '../../site/model.js';
+
+// Mirrors programParams in site/model.js for historical MGPUSim data.
+const numberedLaunch = `coalesce(params->>'launch' ~ '^#[0-9]+ ', false)`;
+const programParamsSQL = `CASE WHEN ${numberedLaunch} THEN params - 'launch' - 'launch_group'
+                               ELSE params END`;
 
 const PAGE_BYTES = 4 * 1024 * 1024;
 const PAGE_ROWS = 20000;
@@ -32,6 +40,9 @@ const PAGE_BATCH = 256;
 // not. A sum is built incrementally (launchAccumulator), so its size and
 // memory do not grow with its launches.
 const RAW_BATCH = 256;
+// Program rows may span many source plots. Batch their point ids before
+// collecting observations so only the current batch builds JSON.
+const PROGRAM_BATCH = 2048;
 const RAW_ROWS = 200000;
 // Launches per /launches page, at most; PAGE_BYTES also bounds a page,
 // which reads LAUNCH_BATCH launches per query until it is full.
@@ -182,7 +193,8 @@ async function manifest(pool, key, now) {
       );
       const counts = await rows(
         client,
-        `SELECT group_id, benchmark_id, count(*)::int AS plots, min(id) AS first
+        `SELECT group_id, benchmark_id, count(*)::int AS plots, min(id) AS first,
+                bool_and(${numberedLaunch}) AS numbered
          FROM cr.plots WHERE run_id = $1 AND visible
          GROUP BY group_id, benchmark_id ORDER BY first`,
         [run.id],
@@ -215,13 +227,16 @@ async function manifest(pool, key, now) {
       const groupKey = new Map(groups.map((g) => [String(g.id), g.key]));
       const plots = record();
       const groupOrder = [];
+      const numberedPlots = [];
       for (const count of counts) {
         const group = groupKey.get(String(count.group_id));
         if (!plots[group]) {
           plots[group] = [];
           groupOrder.push(group);
         }
-        plots[group].push([benchmarkById.get(String(count.benchmark_id)).index, count.plots]);
+        const {index, key} = benchmarkById.get(String(count.benchmark_id));
+        plots[group].push([index, count.plots]);
+        if (count.numbered) numberedPlots.push([group, key]);
       }
       const reportGroups = record();
       const groupIds = record();
@@ -249,6 +264,7 @@ async function manifest(pool, key, now) {
         group_order: groupOrder,
         benchmark_keys: benchmarks.map((b) => b.key),
         param_keys: paramKeys,
+        ...(numberedPlots.length && {numbered_plots: numberedPlots}),
         progress: run.progress,
         benchmarks: benchmarkMeta,
         plots,
@@ -260,12 +276,12 @@ async function manifest(pool, key, now) {
 
 // One data.json point per row: values and statuses aggregated from
 // observations, and the point's launch index (null without one).
-const pointColumns = `
-  p.plot_id, p.x, p.launch,
+const observations = `
   coalesce(jsonb_object_agg(s.key, o.value) FILTER (WHERE o.in_values), '{}') AS values,
   jsonb_object_agg(s.key, jsonb_strip_nulls(jsonb_build_object(
     'state', o.state, 'reason', o.reason, 'symbol', o.symbol)))
     FILTER (WHERE o.state IS NOT NULL) AS statuses`;
+const pointColumns = `p.plot_id, p.x, p.launch, ${observations}`;
 const pointJoins = `
   FROM cr.points p
   JOIN cr.observations o ON o.point_id = p.id
@@ -379,6 +395,7 @@ async function plotPage(pool, key, query, env = {}) {
     nonNegativeInteger(query.get('limit'), 6, 'limit'),
   );
   const raw = query.get('raw') === '1';
+  const program = !raw && query.get('level') === 'program';
   // `PLOT_RAW_ROWS` and `PLOT_PAGE_BYTES` in the environment lower the read
   // and byte budgets (tests).
   const rawRows = Number(env.PLOT_RAW_ROWS ?? RAW_ROWS);
@@ -410,7 +427,17 @@ async function plotPage(pool, key, query, env = {}) {
       // Charts are paged; each is named by its first plot id and lists its
       // plots, which page together.
       const scope = [ids.group_id, ids.benchmark_id, ...(promote ? [promote] : [])];
-      const visible = `SELECT id, params, kernel,
+      // Collapse before paging, even when calls span thousands of legacy plots.
+      // Include invisible siblings so a missing launch cannot yield a partial sum.
+      const members = `SELECT id AS source, params,
+          min(id) OVER (PARTITION BY params) AS id,
+          bool_or(visible) OVER (PARTITION BY params) AS drawn
+        FROM (SELECT id, visible,
+          ${programParamsSQL} AS params
+          FROM cr.plots WHERE group_id = $1 AND benchmark_id = $2) normalized`;
+      const visible = program ? `SELECT DISTINCT id, params, NULL::text AS kernel,
+          ${promote ? 'min(id) OVER (PARTITION BY params - $3::text)' : 'id'} AS chart
+        FROM (${members}) combined WHERE drawn` : `SELECT id, params, kernel,
           ${promote ? 'min(id) OVER (PARTITION BY params - $3::text, kernel)' : 'id'} AS chart
         FROM cr.plots WHERE group_id = $1 AND benchmark_id = $2 AND visible`;
       const token = chartToken(promote);
@@ -462,6 +489,9 @@ async function plotPage(pool, key, query, env = {}) {
          ORDER BY v.id`,
         [...scope, offset, limit],
       );
+      const sources = program ? await rows(client,
+        `SELECT source, id FROM (${members}) combined WHERE id = ANY ($3::bigint[])`,
+        [ids.group_id, ids.benchmark_id, plots.map((p) => p.id)]) : [];
       const plotOf = new Map(plots.map((p) => [String(p.id), p]));
       const meta = {[benchmarkKey]: {values: await benchmarkSeries(client, ids.benchmark_id)}};
       const comparisons = seriesComparisons(Object.entries(meta[benchmarkKey].values));
@@ -549,16 +579,32 @@ async function plotPage(pool, key, query, env = {}) {
         const {id, sum, reads, end, totals} = current;
         current = null;
         const row = sum.row();
+        if (program) delete row.launches;
         // A sum that draws nothing (no value, no drawn status) is no row.
+        if (program) addPointErrors(totals, row, comparisons);
         return add(id, isVisibleRow(row) ? row : null, reads, end, totals);
       };
       // Bounded batches inside this snapshot. Summed pages read every point
       // (an undrawn launch makes its sum unavailable); raw pages read every
       // launch and the drawn points without one (the CSV).
-      const batchSize = raw ? PAGE_BATCH : RAW_BATCH;
+      const batchSize = program ? PROGRAM_BATCH : raw ? PAGE_BATCH : RAW_BATCH;
+      const sourceIds = program ? sources.map((p) => p.source) : plots.map((p) => p.id);
+      const destinations = program ? sources.map((p) => p.id) : null;
       while (!done) {
         const batch = await rows(
           client,
+          program ? `WITH batch AS MATERIALIZED (
+             SELECT m.id AS plot_id, p.id, p.x
+             FROM cr.points p
+             JOIN unnest($1::bigint[], $5::bigint[]) AS m(source, id) ON m.source = p.plot_id
+             WHERE $2::bigint IS NULL OR (m.id, p.x) > ($2::bigint, $3::float8)
+               OR ((m.id, p.x) = ($2::bigint, $3::float8) AND p.id > $4::bigint)
+             ORDER BY m.id, p.x, p.id LIMIT ${batchSize}
+           )
+           SELECT b.plot_id, b.x, b.id AS point_id, ${observations}
+           FROM batch b LEFT JOIN cr.observations o ON o.point_id = b.id
+           LEFT JOIN cr.series s ON s.id = o.series_id
+           GROUP BY b.plot_id, b.x, b.id ORDER BY b.plot_id, b.x, b.id` :
           `SELECT ${pointColumns} ${pointJoins}
            WHERE p.plot_id = ANY ($1::bigint[]) AND ${afterCursor}
            GROUP BY p.id
@@ -566,10 +612,13 @@ async function plotPage(pool, key, query, env = {}) {
            ORDER BY ${pointOrder}
            LIMIT ${batchSize}`,
           [
-            plots.map((p) => p.id),
+            sourceIds,
             position?.plot ?? null,
             position?.x ?? 0,
-            position?.launch ?? 0,
+            // External cursors follow a complete x. An internal batch can
+            // end within it, so only those cursors carry a point id.
+            program ? position?.pointId ?? null : position?.launch ?? 0,
+            ...(program ? [destinations] : []),
             ...(raw ? [drawnStates] : []),
           ],
         );
@@ -593,11 +642,11 @@ async function plotPage(pool, key, query, env = {}) {
           current.sum.add(point);
           current.reads++;
           current.end = row;
-          addPointErrors(current.totals, point, comparisons);
+          if (!program) addPointErrors(current.totals, point, comparisons);
         }
         // The next batch starts after the last point read.
         const end = batch.at(-1);
-        if (end) position = {plot: String(end.plot_id), x: end.x, launch: end.launch ?? 0};
+        if (end) position = {plot: String(end.plot_id), x: end.x, launch: end.launch, pointId: end.point_id};
         if (batch.length < batchSize) {
           if (!done) flush();
           done = true;
@@ -802,7 +851,7 @@ function resolveScope(requested, groups) {
 // in the caller's snapshot: `all` is every group of the run, `input` what
 // buildSummary and buildPairs take. Returns null when `requested` no longer
 // resolves to the same scope.
-async function readScope(client, run, requested, scope) {
+async function readScope(client, run, requested, scope, program, includeAlternate = false) {
   const all = await runGroups(client, run.id);
   const current = resolveScope(requested, all);
   if (current.scope !== scope) return null;
@@ -824,6 +873,7 @@ async function readScope(client, run, requested, scope) {
     benchmarks[benchmark].values[key] = role ? {name, unit, role} : {name, unit};
   }
   const groupKey = new Map(groups.map(([id, key]) => [String(id), key]));
+  const needPrograms = program || (includeAlternate && groups.length === 1);
   // The kernel of each plot of the scope, and its parameter set: the
   // lowest id among the plots of its group and benchmark with the same
   // parameters, whatever their kernel (a series of weightedAccuracy).
@@ -831,22 +881,28 @@ async function readScope(client, run, requested, scope) {
     (
       await rows(
         client,
-        `SELECT id, kernel, min(id) OVER (PARTITION BY group_id, benchmark_id, params) AS series
+        `SELECT id, kernel,
+                min(id) OVER (PARTITION BY group_id, benchmark_id, params) AS series
+                ${needPrograms ? `, params, min(id) OVER (
+                  PARTITION BY group_id, benchmark_id, ${programParamsSQL}) AS program_id` : ''}
          FROM cr.plots WHERE group_id = ANY ($1::bigint[])`,
         [groups.map(([id]) => id)],
       )
-    ).map(({id, kernel, series}) => [String(id), {kernel, series: Number(series)}]),
+    ).map(({id, kernel, params, series, program_id}) => [
+      String(id), {kernel, params, series: Number(series), programId: Number(program_id)},
+    ]),
   );
   // One row per point: the values of its role-tagged series.
   const points = await rows(
     client,
     `SELECT p.group_id, p.benchmark_id, p.plot_id, p.x, p.launch,
-            array_agg(s.key ORDER BY s.id) AS keys,
-            array_agg(o.value ORDER BY s.id) AS vals
+            array_agg(s.key ORDER BY s.id) FILTER (WHERE s.role IS NOT NULL) AS keys,
+            array_agg(o.value ORDER BY s.id) FILTER (WHERE s.role IS NOT NULL) AS vals
      FROM cr.points p
-     JOIN cr.observations o ON o.point_id = p.id
-     JOIN cr.series s ON s.id = o.series_id
-     WHERE p.group_id = ANY ($1::bigint[]) AND s.role IS NOT NULL AND o.value IS NOT NULL
+     LEFT JOIN cr.observations o ON o.point_id = p.id
+     LEFT JOIN cr.series s ON s.id = o.series_id
+     WHERE p.group_id = ANY ($1::bigint[])
+       ${needPrograms ? '' : 'AND s.role IS NOT NULL AND o.value IS NOT NULL'}
      GROUP BY p.id ORDER BY p.id`,
     [groups.map(([id]) => id)],
   );
@@ -854,6 +910,10 @@ async function readScope(client, run, requested, scope) {
     all,
     input: {
       rows: points.map((point) => ({
+        ...(needPrograms && {
+          non_scaling_params: plots.get(String(point.plot_id)).params,
+          programId: plots.get(String(point.plot_id)).programId,
+        }),
         group: groupKey.get(String(point.group_id)),
         benchmark: benchmarkKey.get(String(point.benchmark_id)),
         plot: Number(point.plot_id),
@@ -862,7 +922,7 @@ async function readScope(client, run, requested, scope) {
         ...(point.launch !== null && {
           launch: {kernel: plots.get(String(point.plot_id)).kernel, index: point.launch},
         }),
-        values: Object.fromEntries(point.keys.map((k, i) => [k, point.vals[i]])),
+        values: Object.fromEntries((point.keys ?? []).map((k, i) => [k, point.vals[i]])),
       })),
       benchmarks,
       groups,
@@ -889,20 +949,39 @@ async function fillPlotParams(client, plots, known = new Map()) {
 // parameters included) fits the budget; the exact part never changes, and at
 // limit 0 only the exact part remains. Returns null when `requested` no
 // longer resolves to `resolved`.
-async function computeSummary(pool, key, rid, requested, resolved, envelope) {
+async function computeSummary(pool, key, rid, requested, resolved, envelope, program) {
   return read(
     pool,
     async (client) => {
       const run = await currentRun(client, key, rid);
-      const scoped = await readScope(client, run, requested, resolved.scope);
+      const scoped = await readScope(client, run, requested, resolved.scope, program, true);
       if (!scoped) return null;
+      // Chart-level toggles are independent. Supply only the other level's
+      // benchmark totals, from this same snapshot, without a second summary.
+      const input = scoped.input;
+      const launches = input.rows;
+      const sums = program || !input.overview ? programRows(launches) : [];
+      const alternate = [];
+      if (!input.overview) {
+        for (const [name, points] of Map.groupBy(program ? launches : sums, (row) => row.benchmark)) {
+          const comparisons = seriesComparisons(Object.entries(input.benchmarks[name].values));
+          const totals = Object.create(null);
+          for (const point of points) addPointErrors(totals, point, comparisons);
+          const stats = mergeErrorTotals(Object.values(totals));
+          alternate.push([name, stats[0], totalStats(stats)]);
+        }
+      }
+      input.rows = program ? sums : launches;
       const pointProgress = await runPointProgress(client, run, scoped.all);
       const sample = buildSummary(scoped.input);
       const plotParams = new Map();
       for (let limits = {...summaryLimits}; ; limits = halve(limits)) {
         const summary = sample(limits);
-        await fillPlotParams(client, summary.plots, plotParams);
-        const body = envelope(run, {...summary, point_progress: pointProgress});
+        if (!program) await fillPlotParams(client, summary.plots, plotParams);
+        const body = envelope(run, {
+          ...summary, point_progress: pointProgress,
+          ...(!input.overview && {alternate_stats: alternate}),
+        });
         const exactOnly = !Object.values(limits).some(Boolean);
         if (encoder.encode(JSON.stringify(body)).length <= SUMMARY_MAX_BYTES)
           return body;
@@ -974,15 +1053,16 @@ export function pairPages(body, envelope, limit = PAGE_BYTES, total = PAIRS_MAX_
 
 // Every comparison of one resolved scope, paged; null when `requested` no
 // longer resolves to `resolved`.
-async function computePairs(pool, key, rid, requested, resolved, computedAt, interval, maxBytes) {
+async function computePairs(pool, key, rid, requested, resolved, computedAt, interval, maxBytes, program) {
   return read(
     pool,
     async (client) => {
       const run = await currentRun(client, key, rid);
-      const scoped = await readScope(client, run, requested, resolved.scope);
+      const scoped = await readScope(client, run, requested, resolved.scope, program);
       if (!scoped) return null;
+      if (program) scoped.input.rows = programRows(scoped.input.rows);
       const body = buildPairs(scoped.input);
-      await fillPlotParams(client, body.plots);
+      if (!program) await fillPlotParams(client, body.plots);
       const envelope = {
         rid: run.id,
         key,
@@ -1188,13 +1268,15 @@ async function summaryResponse(pool, store, key, query, env, now, waitUntil) {
   const format = query.get('format');
   if (format !== null && format !== String(SUMMARY_FORMAT))
     throw new HttpError(400, 'Unsupported summary format; reload the page');
-  const {value: body} = await cachedScope(summaryCache({pool, store, key, rid, requested, env, now, waitUntil}));
+  const {value: body} = await cachedScope(summaryCache({
+    pool, store, key, rid, requested, env, now, waitUntil, program: query.get('level') === 'program',
+  }));
   return json(body, {immutable: body.state === 'completed'});
 }
 
 // The cachedScope arguments of the summary record of one requested scope,
 // shared by the summary and stats endpoints.
-function summaryCache({pool, store, key, rid, requested, env, now, waitUntil}) {
+function summaryCache({pool, store, key, rid, requested, env, now, waitUntil, program}) {
   const interval = Number(env.SUMMARY_MIN_INTERVAL ?? 60);
   return {
     pool,
@@ -1204,7 +1286,7 @@ function summaryCache({pool, store, key, rid, requested, env, now, waitUntil}) {
     requested,
     interval,
     now,
-    blobKey: (scope) => `${API_VERSION}/summary${SUMMARY_FORMAT}/${rid}/${scope}`,
+    blobKey: (scope) => `${API_VERSION}/summary${SUMMARY_FORMAT}${program ? '-program' : ''}/${rid}/${scope}`,
     waitUntil,
     compute: (resolved, computedAt) =>
       computeSummary(pool, key, rid, requested, resolved, (current, summary) => ({
@@ -1216,7 +1298,7 @@ function summaryCache({pool, store, key, rid, requested, env, now, waitUntil}) {
         computed_at: computedAt,
         min_interval: interval,
         ...summary,
-      })),
+      }), program),
   };
 }
 
@@ -1273,7 +1355,7 @@ async function statsResponse(pool, store, key, query, env, now, waitUntil) {
   const run = await runRow(given);
   const rid = String(run.id);
   const {value: summary, run: judged, groups} = await cachedScope({
-    ...summaryCache({pool, store, key, rid, requested: 'overview', env, now, waitUntil}),
+    ...summaryCache({pool, store, key, rid, requested: 'overview', env, now, waitUntil, program: query.get('level') === 'program'}),
     pending: true,
   });
   // A value from another snapshot is paired with a run no older than it:
@@ -1305,7 +1387,8 @@ async function pairsResponse(pool, store, key, query, env, now) {
     throw new HttpError(400, 'Unsupported pairs format; reload the page');
   const offset = nonNegativeInteger(query.get('offset'), 0, 'offset');
   const revision = query.get('revision');
-  const blobKey = (scope) => `${API_VERSION}/pairs${PAIRS_FORMAT}/${rid}/${scope}`;
+  const program = query.get('level') === 'program';
+  const blobKey = (scope) => `${API_VERSION}/pairs${PAIRS_FORMAT}${program ? '-program' : ''}/${rid}/${scope}`;
   let value;
   if (revision === null) {
     if (offset !== 0) throw new HttpError(400, 'A continuation needs its revision');
@@ -1329,6 +1412,7 @@ async function pairsResponse(pool, store, key, query, env, now) {
           computedAt,
           interval,
           Number(env.PAIRS_MAX_BYTES ?? PAIRS_MAX_BYTES),
+          program,
         ),
     }));
   } else {

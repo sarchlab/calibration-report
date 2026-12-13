@@ -239,7 +239,7 @@ function layout(data, width, height, scale) {
 // `fill`, as large as the expanded overlay's plot area. Each column is one
 // link to its benchmark; `onNavigate` runs when one is followed. `anchor`
 // is the chart's own fragment, `scale` the axis (errorAxis).
-function WeightedPlot({data, groupName, named, theme, anchor, scale, fill = false, onNavigate = null}) {
+function WeightedPlot({program, data, groupName, named, theme, anchor, scale, fill = false, onNavigate = null}) {
   const {ref, width, height: room} = useElementSize();
   // The overlay leaves room for a sideways scrollbar.
   const height = fill ? Math.max(H, room - 16) : H;
@@ -429,16 +429,16 @@ function WeightedPlot({data, groupName, named, theme, anchor, scale, fill = fals
             role="status"
           >
             <strong>{prefix(shown) + displayName(shown.benchmark)}</strong>
-            <span>Launches<b>{shown.launches.toLocaleString()}</b></span>
+            <span>{program ? 'Configurations' : 'Launches'}<b>{shown.launches.toLocaleString()}</b></span>
             <span>Series<b>{shown.count.toLocaleString()}</b></span>
             {shown.launches === 1 ? (
               <span>Error<b>{formatError(shown.error)}</b></span>
             ) : (
               <>
                 <span>Mean (weighted)<b>{formatError(shown.error)}</b></span>
-                <span>Launch median<b>{formatError(shown.median)}</b></span>
-                <span>Launch Q1–Q3<b>{range(shown.q1, shown.q3)}</b></span>
-                <span>Launch whiskers<b>{range(shown.lo, shown.hi)}</b></span>
+                <span>{program ? 'Configuration' : 'Launch'} median<b>{formatError(shown.median)}</b></span>
+                <span>{program ? 'Configuration' : 'Launch'} Q1–Q3<b>{range(shown.q1, shown.q3)}</b></span>
+                <span>{program ? 'Configuration' : 'Launch'} whiskers<b>{range(shown.lo, shown.hi)}</b></span>
               </>
             )}
             {['below', 'above'].map((side) => {
@@ -446,7 +446,7 @@ function WeightedPlot({data, groupName, named, theme, anchor, scale, fill = fals
               if (count === 0) return null;
               return (
                 <span key={side} className="weighted-beyond-count">
-                  {count.toLocaleString() + (count === 1 ? ' launch ' : ' launches ') + side + ' the axis'}
+                  {count.toLocaleString() + (program ? (count === 1 ? ' configuration ' : ' configurations ') : (count === 1 ? ' launch ' : ' launches ')) + side + ' the axis'}
                 </span>
               );
             })}
@@ -469,6 +469,7 @@ function WeightedPlot({data, groupName, named, theme, anchor, scale, fill = fals
 // chart keeps its own); like the other summary charts, it expands to a
 // full-screen overlay.
 export function WeightedChart({
+  program = false,
   data,
   top = null,
   count,
@@ -543,13 +544,13 @@ export function WeightedChart({
             <line x1={2} x2={10} y1={6.5} y2={6.5} strokeWidth={1.5} />
           </g>
         </svg>
-        Launches: Q1–Q3, median, whiskers 1.5 IQR
+        {program ? 'Configurations' : 'Launches'}: Q1–Q3, median, whiskers 1.5 IQR
       </li>
       <li>
         <svg className="key" viewBox="0 0 12 12" aria-hidden="true">
           <circle cx={6} cy={6} r={SMALL + 0.5} fill="none" stroke={color} />
         </svg>
-        Outlier launches
+        Outlier {program ? 'configurations' : 'launches'}
       </li>
       <li>
         <svg className="key" viewBox="0 0 12 12" aria-hidden="true">
@@ -563,12 +564,12 @@ export function WeightedChart({
             <path d={beyondMark(5, 3.75, 1, 0)} fill={color} />
             <path d={beyondMark(17, 8.25, -1, 0)} fill={color} />
           </svg>
-          Launches beyond the axis
+          {program ? 'Configurations' : 'Launches'} beyond the axis
         </li>
       )}
     </ul>
   );
-  const plot = {data, groupName, named, theme, anchor, scale};
+  const plot = {program, data, groupName, named, theme, anchor, scale};
   return (
     <Paper component="figure" className="card report-anchor weighted-chart" id={anchor} withBorder radius="md" p="md">
       <figcaption className="linked-heading">
@@ -588,6 +589,7 @@ export function WeightedChart({
       </ChartModal>
       <PlotDetails entries={[['Weighted error', formatError(error)]]} count={count}>
         <p className="summary-note">
+          {program ? 'Each benchmark counts equally. Within it each series counts equally, and each configuration within a series counts equally. Dots show weighted means. Boxes show the middle half of configuration errors and the median. Whiskers extend to the furthest values within 1.5 IQR. Click a column to open its benchmark.' : <>
           Each benchmark counts equally{named ? ', across the selected groups' : ''}, each parameter
           series equally within its benchmark, each x equally within its series and each launch
           equally within its x; errors are absolute. A benchmark's dot is this weighted mean; its box
@@ -596,7 +598,7 @@ export function WeightedChart({
           launch within 1.5 IQR of the box, and circles mark the launches beyond (a sample of them,
           evenly spaced and always the extremes, when there are many). Trimmed, the axis ends where
           the CDF's trimmed range does (but never below a box or dot) and a log axis starts at 1%;
-          triangles mark columns with launches beyond. Click a column to show its benchmark.
+          triangles mark columns with launches beyond. Click a column to show its benchmark.</>}
         </p>
       </PlotDetails>
     </Paper>

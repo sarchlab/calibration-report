@@ -76,7 +76,7 @@ test('the Overview draws one weighted chart ranking the selected groups as one s
   expect(links[0].getAttribute('href')).toBe('#' + benchmarkAnchor('a', 'wide'));
   expect(links[1].getAttribute('href')).toBe('#' + benchmarkAnchor('b', 'wide'));
   fireEvent.mouseEnter(links[1]);
-  expect(within(chart).getByRole('status').textContent).toBe('Device B · wideLaunches1Series1Error30%');
+  expect(within(chart).getByRole('status').textContent).toBe('Device B · wideConfigurations1Series1Error30%');
   // One group selected: its own error, no group names, the same title.
   fireEvent.click(within(screen.getByRole('group', {name: 'Groups in the summary'})).getByRole('button', {name: 'Device B'}));
   expect(charts()).toHaveLength(1);
@@ -99,7 +99,7 @@ test('an Overview of several groups names its one group with comparisons', () =>
   const links = within(chart).getAllByRole('link', {name: /over \d+ series$/});
   expect(links[1].getAttribute('aria-label')).toBe('Device A · narrow: 20% over 1 series');
   fireEvent.mouseEnter(links[1]);
-  expect(within(chart).getByRole('status').textContent).toBe('Device A · narrowLaunches1Series1Error20%');
+  expect(within(chart).getByRole('status').textContent).toBe('Device A · narrowConfigurations1Series1Error20%');
 });
 
 test('the average and maximum error are in the S-curve card only', () => {
@@ -122,7 +122,7 @@ test('the weighted chart expands to a full-screen overlay like the other summary
   fireEvent.click(screen.getByRole('button', {name: 'Expand Benchmark error (weighted)'}));
   const dialog = () => screen.getByRole('dialog');
   expect(within(dialog()).getByText('Benchmark error (weighted)')).toBeTruthy();
-  expect(within(dialog()).getByText('Outlier launches')).toBeTruthy();
+  expect(within(dialog()).getByText('Outlier configurations')).toBeTruthy();
   const plot = within(dialog()).getByRole('img');
   expect(plot.closest('.chart-overlay-plot')).toBeTruthy();
   fireEvent.keyDown(document.activeElement ?? document.body, {key: 'Escape'});
@@ -168,12 +168,12 @@ test('a column is one link to its benchmark, whose tooltip gives its box plot', 
   // Series at 10% and 90%: quartiles 30, 50, 70; whiskers at the extremes.
   fireEvent.mouseEnter(links[0]);
   expect(within(chart).getByRole('status').textContent).toBe(
-    'wideLaunches2Series2Mean (weighted)50%Launch median50%Launch Q1–Q330% – 70%Launch whiskers10% – 90%',
+    'wideConfigurations2Series2Mean (weighted)50%Configuration median50%Configuration Q1–Q330% – 70%Configuration whiskers10% – 90%',
   );
   fireEvent.mouseLeave(links[0]);
   // A lone launch has no box; its dot is the benchmark's.
   fireEvent.focus(links[1]);
-  expect(within(chart).getByRole('status').textContent).toBe('narrowLaunches1Series1Error20%');
+  expect(within(chart).getByRole('status').textContent).toBe('narrowConfigurations1Series1Error20%');
   expect(links[0].querySelector('.weighted-box')).toBeTruthy();
   expect(links[1].querySelector('.weighted-box')).toBeNull();
   fireEvent.mouseLeave(svg);

@@ -156,6 +156,7 @@ a { color: var(--link); text-underline-offset: 3px; }
 }
 
 .overview-groups { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.report-level { align-items: center; margin-top: 10px; font-size: 13px; }
 .overview-groups button { height: auto; min-height: 30px; max-width: 100%; }
 .overview-groups .mantine-Button-label { white-space: normal; overflow-wrap: anywhere; }
 .overview-groups button[aria-disabled="true"] { cursor: default; }
