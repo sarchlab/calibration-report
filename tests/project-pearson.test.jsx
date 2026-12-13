@@ -79,3 +79,37 @@ test('the trend has Pearson r (log) as a third ranking series, with a gap where 
   fireEvent.mouseEnter(panel.querySelectorAll('svg[role="img"] rect[fill="transparent"]')[2]);
   expect(within(panel).getByRole('status').textContent).toContain('Pearson r (log)0.930');
 });
+
+test('dense trends keep version labels and reveal exact completion on tap', () => {
+  const runs = Array.from({length: 11}, (_, i) => ({
+    ...run('build-' + i, null), shortLabel: 'v5.6.' + i,
+    numbers: runStats(summary(null)).numbers,
+    points: {total: 200000, completed: 104267, failed: 0, running: 0, queued: 95733},
+  }));
+  mount(<RunTrend runs={runs} />);
+  expect(screen.getAllByText('v5.6.10')).toHaveLength(3);
+  const bars = screen.getByRole('img', {name: /^Completed points by run/});
+  expect(bars.querySelector('.run-trend-bar-value').textContent).toBe('104K');
+  fireEvent.click(bars.querySelector('rect[fill="transparent"]'));
+  expect(screen.getByRole('status').textContent).toContain('104,267');
+  expect(screen.getByRole('status').textContent).toContain('52.1%');
+});
+
+test('log axes toggle independently and only for valid data', () => {
+  const data = (v) => ['a', 'b'].map(key => ({
+    ...run(key, null), numbers: {...runStats(summary(null)).numbers, ...v}, points: null,
+  }));
+  const {unmount} = mount(<RunTrend runs={data({})} />);
+  const error = screen.getByRole('button', {name: 'Log Y'});
+  const ranking = screen.getByRole('button', {name: 'Log gap to 1'});
+  fireEvent.click(error);
+  expect(error.getAttribute('aria-pressed')).toBe('true');
+  expect(ranking.getAttribute('aria-pressed')).toBe('false');
+  fireEvent.click(ranking);
+  expect(ranking.getAttribute('aria-pressed')).toBe('true');
+  expect(screen.getByRole('img', {name: /^Ranking by run/}).innerHTML).not.toMatch(/NaN|Infinity/);
+  unmount();
+  mount(<RunTrend runs={data({P50: 0, Spearman: 1})} />);
+  expect(screen.getByRole('button', {name: 'Log Y'}).disabled).toBe(true);
+  expect(screen.getByRole('button', {name: 'Log gap to 1'}).disabled).toBe(true);
+});
