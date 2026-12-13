@@ -89,6 +89,12 @@ test('dense trends keep version labels and reveal exact completion on tap', () =
   mount(<RunTrend runs={runs} />);
   expect(screen.getAllByText('v5.6.10')).toHaveLength(3);
   const bars = screen.getByRole('img', {name: /^Completed configurations by run/});
+  // Stacks and their clip paths must start at zero even when all totals are positive.
+  expect(bars.innerHTML).not.toMatch(/NaN|Infinity/);
+  expect([...bars.querySelectorAll('.run-trend-tick')].map(t => t.textContent)).toContain('0');
+  const segments = bars.querySelectorAll('g[clip-path] rect');
+  expect(segments).toHaveLength(22);
+  for (const rect of segments) expect(Number(rect.getAttribute('height'))).toBeGreaterThan(0);
   expect(bars.querySelector('.run-trend-bar-value').textContent).toBe('104K');
   fireEvent.click(bars.querySelector('rect[fill="transparent"]'));
   expect(screen.getByRole('status').textContent).toContain('104,267');

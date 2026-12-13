@@ -399,7 +399,7 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
   const gap = panel.domain === rankingDomain;
   const magnitude = (n) => gap ? 1 - n : n;
   const canLog = values.length > 0 && values.every((n) => magnitude(n) > 0);
-  const log = useLog && canLog;
+  const log = panel.kind === 'line' && useLog && canLog;
   const max = values.length ? Math.max(...values) : 0;
   const fixed = panel.domain?.(values);
   const step = fixed ? fixed[2] : axisStep(max, panel.integer);
