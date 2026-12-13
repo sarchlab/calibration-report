@@ -393,7 +393,7 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
     : runs.flatMap((run) =>
         panel.series.map(({name}) => panel.value(run, name)).filter((n) => n !== null),
       );
-  const [useLog, setUseLog] = useState(false);
+  const [useLog, setUseLog] = useState(true);
   // A log of the distance from a perfect score separates near-ties.
   // Keep the tick labels in the original units, with higher scores above.
   const gap = panel.domain === rankingDomain;

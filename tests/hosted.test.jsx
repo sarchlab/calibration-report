@@ -272,6 +272,7 @@ function stubApi(state) {
         Object.assign(body, {count: 0, stats: [], percentiles: [], scatter: {}});
       if (state.state) body.state = state.state;
       if (state.pointProgress) body.point_progress = state.pointProgress;
+      if (state.programProgress) body.program_progress = state.programProgress;
     }
     else if (path.includes('/pairs')) {
       // Every pair of the scope; with `pairsLimit`, in pages of that size.
@@ -1228,6 +1229,20 @@ describe('the progress card', () => {
   const skeletons = () => card().querySelectorAll('.mantine-Skeleton-root');
   const loading = () => screen.queryByText('Loading run progress');
   const retry = () => within(card()).queryByRole('button', {name: 'Retry run progress'});
+
+  test('the summary level switches progress between configurations and launches', async () => {
+    stubApi(live({programProgress: {total: 10, completed: 6, running: 1, failed: 1, queued: 2}}));
+    mount(<HostedReport runKey="demo" />);
+    await screen.findByText('10 configurations');
+    const level = within(await screen.findByRole('group', {name: 'Summary level'}));
+    const completed = () => within(card()).getByText('Completed').closest('li').querySelector('strong').textContent;
+    expect(completed()).toBe('6');
+    fireEvent.click(level.getByRole('button', {name: 'Kernel'}));
+    expect(within(card()).getByText('30 points')).toBeTruthy();
+    expect(completed()).toBe('20');
+    fireEvent.click(level.getByRole('button', {name: 'Program'}));
+    expect(within(card()).getByText('10 configurations')).toBeTruthy();
+  });
 
   test('is a placeholder until the summary gives the point progress', async () => {
     const gate = deferred();
