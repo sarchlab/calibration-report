@@ -1065,8 +1065,8 @@ export function drawChart(
         pair.simulatedRank,
         colors.get(pair.id)?.color ?? chartTheme.palette[0],
         pairDescription(pair, {
-          'Measured rank': String(pair.measuredRank),
-          'Simulated rank': String(pair.simulatedRank),
+          'Measured rank': pair.measuredRank.toLocaleString('en-US'),
+          'Simulated rank': pair.simulatedRank.toLocaleString('en-US'),
         }),
       );
     return finish(chart);

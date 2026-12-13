@@ -82,7 +82,7 @@ Every chart (S-curve, CDF, scatter, rank, the weighted benchmark error, and ever
 
 ## Point details
 
-Hover over a point in a benchmark plot, S-curve, CDF, scatter or rank plot for a compact preview of its measurements and error. Click, tap, or use keyboard navigation for full details. Details separate the benchmark and GPU header, measured and simulated values, error metrics, and configuration. Comparison plots show signed error with its direction; the S-curve includes rank, the CDF includes absolute error and cumulative fraction (labeled CDF percentile), and the rank plot includes both percentile ranks. Values use the same units as the axes.
+Hover over a point in a benchmark plot, S-curve, CDF, scatter or rank plot for a compact preview of its measurements and error. Click, tap, or use keyboard navigation for full details. Details separate the benchmark and GPU header, measured and simulated values, error metrics, and configuration. Comparison plots show signed error with its direction; the S-curve includes rank, the CDF includes absolute error and cumulative fraction (labeled CDF percentile), and the rank plot includes both one-based ranks. Values use the same units as the axes.
 
 Desktop reserves a permanent 360px right sidebar plus gutters. Device views show their three accuracy-summary charts stacked in that sidebar; Overview keeps its summary charts in the main area and shows the report's existing run statistics in the sidebar. Selecting a point replaces the sidebar content with full details, and dismissing it restores the summaries or statistics without changing the report width.
 
