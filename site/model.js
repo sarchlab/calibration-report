@@ -1539,6 +1539,7 @@ export function weightedFromPairs(pairs, groupOrder) {
 
 // Earlier MGPUSim releases stored "#N kernel" and its group as parameters.
 // A genuine workload parameter named launch must remain part of the case.
+export const KERNEL_LAUNCH_LIMIT = 100;
 export const launchLabels = ['launch', 'launch_group'];
 
 export function programParams(params) {
@@ -1556,13 +1557,16 @@ export function programRows(rows) {
     // Hosted rows have an exact PostgreSQL parameter-set id. Preserve it
     // even for distinct integer parameters that round to the same JS number.
     const key = JSON.stringify([row.group, row.benchmark, row.programId ?? plotKey(params), row.x]);
-    if (!cases.has(key)) cases.set(key, {first: row, params, sum: launchAccumulator()});
-    cases.get(key).sum.add(row);
+    if (!cases.has(key))
+      cases.set(key, {first: row, params, sum: launchAccumulator(), launchCount: 0});
+    const one = cases.get(key);
+    if (row.launch || params !== row.non_scaling_params) one.launchCount++;
+    one.sum.add(row);
   }
-  return Array.from(cases.values(), ({first, params, sum}) => {
+  return Array.from(cases.values(), ({first, params, sum, launchCount}) => {
     const {values, statuses} = sum.row();
     return {
-      group: first.group, benchmark: first.benchmark, x: first.x,
+      group: first.group, benchmark: first.benchmark, x: first.x, launchCount,
       non_scaling_params: params, values, ...(statuses && {statuses}),
       ...(first.plot != null && {plot: first.programId ?? first.plot, series: first.programId ?? plotKey(params)}),
     };

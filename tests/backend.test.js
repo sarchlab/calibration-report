@@ -1710,6 +1710,30 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect((await api(`/many-groups/summary?rid=${manifest.id}&scope=overview`)).body.count).toBe(2);
     });
 
+    it.each([true, false])('limits by calls per case, with historical labels %s', async (legacy) => {
+      const points = (x, penalty, count) => Array.from({length: count}, (_, i) => ({
+        benchmark: 'rodinia_nw', group: 'gpu', x, values: {hw: 1, sim: 2},
+        non_scaling_params: {penalty, ...(legacy && {launch: '#' + (1000 + i) + ' test', launch_group: String(i % 2)})},
+        ...(!legacy && {launch: {kernel: 'k' + (i % 2), index: i + 1000}}),
+      }));
+      const nw = legacy ? {...nwBenchmark, params: {...nwBenchmark.params, launch: {unit: ''}, launch_group: {unit: ''}}} : nwBenchmark;
+      const data = [...points(1, 1, 100), ...points(2, 1, 100), ...points(1, 2, 100)];
+      const name = 'bound-' + legacy;
+      const {id} = await seed(name, launchReport(data, {rodinia_nw: nw}), false);
+      const path = '/' + name + '/plots?format=4&rid=' + id + '&group=gpu&benchmark=rodinia_nw';
+      expect((await api(path + '&levels=1')).body.program_only).toBeUndefined();
+      const last = points(1, 1, 101).at(-1);
+      last.values.sim = null;
+      await put(name, [last]);
+      expect((await api(path + '&levels=1&promote=penalty')).body.program_only).toBe(true);
+      expect((await api(path + '&levels=1&locate={}')).body.program_only).toBe(true);
+      expect((await api(path)).body.plots.length).toBeGreaterThan(0);
+      const sums = (await api(path + '&levels=1&level=program')).body;
+      expect(sums.program_only).toBe(true);
+      expect(sums.plots[0].rows[0].values.hw).toBe(101);
+      expect((await api('/' + name + '/summary?rid=' + id)).body.count).toBe(300);
+    });
+
     it('folds historical launches, including an invisible sibling, using one chart id across views', async () => {
       const fixed = {penalty: 1};
       const data = [10, 20].flatMap((x) => [1, 2].map((call) => ({

@@ -527,6 +527,7 @@ function usePlotPage(runKey, manifest, group, benchmark, window, promote, onRepl
     format: PLOTS_FORMAT,
     // Completed pages are immutable. Request the cache variant with keys.
     links: '1',
+    levels: '1',
     ...(program && {level: 'program'}),
     ...(promote && {promote}),
   }).toString();
@@ -546,12 +547,17 @@ function usePlotPage(runKey, manifest, group, benchmark, window, promote, onRepl
           let after = null,
             first = null,
             total = 0,
-            mixed = false;
+            mixed = false,
+            programOnly = false;
           do {
             const body = await fetchJson(
               `${runPath(runKey)}/plots?${query}${after ? '&after=' + encodeURIComponent(after) : ''}`,
               signal,
             );
+            if (body.program_only) {
+              programOnly = true;
+              if (!program) return {programOnly};
+            }
             first ??= body.revision;
             if (body.revision !== first) {
               mixed = true;
@@ -593,7 +599,7 @@ function usePlotPage(runKey, manifest, group, benchmark, window, promote, onRepl
               plots: list,
             };
           });
-          return {charts: gathered, total};
+          return {charts: gathered, total, programOnly};
         }
         throw new Error('The run kept changing while its page loaded');
       },
@@ -616,6 +622,7 @@ function usePlotPage(runKey, manifest, group, benchmark, window, promote, onRepl
   }, [request.error, onReplaced]);
   const current = page?.query === query ? page : null;
   return {
+    programOnly: !!current?.programOnly,
     charts: current?.charts ?? null,
     total: current?.total,
     error: request.error,
@@ -638,11 +645,11 @@ function RequestError({what, error, retry, stale = false}) {
 
 // `count` is the benchmark's unpromoted chart count (the manifest's); a
 // promoted view counts its charts from its pages.
-function HostedBenchmark({runKey, manifest, group, benchmark, count, wide, promote, onReplaced, program, numbered, ...props}) {
+function HostedBenchmark({runKey, manifest, group, benchmark, count, wide, promote, onReplaced, program, numbered, lockProgram, locked, ...props}) {
   const [promotedCount, setPromotedCount] = useState(null);
   const shown = promote || program ? (promotedCount?.promote === promote ? promotedCount.total : count) : count;
   const window = pageWindow(shown, props.pagination, 6);
-  const {charts, total, error, retry} = usePlotPage(
+  const {charts, total, error, retry, programOnly} = usePlotPage(
     runKey,
     manifest,
     group,
@@ -652,6 +659,9 @@ function HostedBenchmark({runKey, manifest, group, benchmark, count, wide, promo
     onReplaced,
     program,
   );
+  useEffect(() => {
+    if (programOnly) lockProgram(manifest.id, group, benchmark);
+  }, [programOnly, lockProgram, manifest.id, group, benchmark]);
   useEffect(() => {
     if ((promote || program) && total !== undefined) setPromotedCount({promote, total});
   }, [promote, total, program]);
@@ -679,6 +689,7 @@ function HostedBenchmark({runKey, manifest, group, benchmark, count, wide, promo
         paged
         wide={wide}
         program={program}
+        programOnly={programOnly || locked}
         parameterOrder={manifest.param_keys[manifest.benchmark_keys.indexOf(benchmark)].filter(
           (key) => !numbered || !program || !launchLabels.includes(key))}
         {...props}
@@ -777,7 +788,18 @@ export function HostedReport({runKey}) {
   const [pages, setPages] = useState(() => new Map());
   // The viewer's promotion choice per benchmark ('' for none); a benchmark
   // without one uses its declared default (promotedParam).
-  const {program, setProgram, programs, select} = useLevels();
+  // Calls are append-only for a run. Keep confirmed limits across
+  // pagination, promotion and refresh, and discard them on replacement.
+  const [locks, setLocks] = useState(null);
+  const lockProgram = useCallback((id, group, name) => {
+    const key = JSON.stringify([group, name]);
+    setLocks((previous) => {
+      const keys = previous?.id === id ? previous.keys : new Set();
+      return keys.has(key) ? previous : {id, keys: new Set(keys).add(key)};
+    });
+  }, []);
+  const programOnly = locks?.id === manifest?.id ? locks?.keys : null;
+  const {program, setProgram, programs, select} = useLevels(programOnly);
   const [promotions, setPromotions] = useState(() => new Map());
   const rid = manifest?.id;
   const revision = manifest?.revision;
@@ -805,6 +827,11 @@ export function HostedReport({runKey}) {
     setPages((current) => pageContaining(current, JSON.stringify([group]), targetBenchmark, 10));
     if (kind !== 'chart' && !point) return;
 
+    if (!target.program && programOnly?.has(JSON.stringify([group, name]))) {
+      setJump(null);
+      redirect(target, {kind: 'benchmark', group, name, id: benchmarkAnchor(group, name)});
+      return;
+    }
     // A point is drawn in its unpromoted chart; a chart link names its
     // promotion, if any.
     select(JSON.stringify([group, name]), !!target.program);
@@ -812,13 +839,17 @@ export function HostedReport({runKey}) {
     setPromotions((current) =>
       (current.get(name) ?? null) === (promote ?? '') ? current : new Map(current).set(name, promote ?? ''));
     const controller = new AbortController();
-    const query = new URLSearchParams({rid, group, benchmark: name, format: PLOTS_FORMAT,
+    const query = new URLSearchParams({rid, group, benchmark: name, format: PLOTS_FORMAT, levels: 1,
       ...(promote && {promote}),
       ...(target.program && {level: 'program'}),
       ...(point ? {point: JSON.stringify([target.plot, target.x])} : {locate: parameters})});
     fetchJson(`${runPath(runKey)}/plots?${query}`, controller.signal).then(
-      ({index, chart_key: chartKey}) => {
+      ({index, chart_key: chartKey, program_only: locked}) => {
         if (controller.signal.aborted) return;
+        if (locked) {
+          lockProgram(rid, group, name);
+          return;
+        }
         setPages((current) => pageContaining(current, JSON.stringify([group, name]), index, 6));
         if (point)
           setJump({target, chartKey, anchor: chartAnchor(group, name, chartKey, target.unit, target.program)});
@@ -835,7 +866,7 @@ export function HostedReport({runKey}) {
       },
     );
     return () => controller.abort();
-  }, [target, cancelTarget, fallBack, refresh, rid, revision, completed, groupExists, targetBenchmark, runKey]);
+  }, [target, cancelTarget, redirect, fallBack, refresh, rid, revision, completed, groupExists, targetBenchmark, runKey, programOnly, lockProgram]);
   const [preferences, setPreferences] = useState(() => new Map());
   const setPreference = useCallback(
     (key, value) =>
@@ -1125,6 +1156,8 @@ export function HostedReport({runKey}) {
                         <HostedBenchmark
                           key={pageKey + summed}
                           program={summed}
+                          locked={programOnly?.has(pageKey)}
+                          lockProgram={lockProgram}
                           numbered={numbered}
                           onLevel={(value) => {
                             select(pageKey, value);

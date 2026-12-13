@@ -17,10 +17,10 @@ import {Benchmark, Summary} from './Charts.jsx';
 import {HostedReport, RunList} from './Hosted.jsx';
 import {ReportHeader, RunProgress, SiteHeader, useChartTheme} from './Layout.jsx';
 import {PointProvider} from './PointDetails.jsx';
-import {chartPromote, groupCharts, indexReport, launchLabels, programParams, programRows, promotedParam} from './model.js';
+import {KERNEL_LAUNCH_LIMIT, chartPromote, groupCharts, indexReport, launchLabels, programParams, programRows, promotedParam} from './model.js';
 import {OverviewGroups, useOverviewGroups} from './OverviewGroups.jsx';
 import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
-import {useReportTarget} from './ReportLinks.jsx';
+import {benchmarkAnchor, useReportTarget} from './ReportLinks.jsx';
 
 const emptyView = {pairs: [], benchmarks: []};
 const benchmarkPageSizes = [5, 10, 20, 50];
@@ -95,7 +95,7 @@ export function useReport() {
 export function Report({snapshot, revision = 0, waiting = false}) {
   const {report, benchmarks, data, progress} = snapshot;
   const [chosenGroup, setGroup] = useState(undefined);
-  const [target, cancelTarget] = useReportTarget();
+  const [target, cancelTarget, redirect] = useReportTarget();
   const [pages, setPages] = useState(() => new Map());
   const setPage = useCallback((key, value) => {
     cancelTarget();
@@ -112,8 +112,15 @@ export function Report({snapshot, revision = 0, waiting = false}) {
     () => indexReport(data, benchmarks),
     [data, benchmarks],
   );
-  const {program, setProgram, programs, select} = useLevels();
-  const totals = useMemo(() => indexReport(programRows(data), benchmarks), [data, benchmarks]);
+  const {totals, programOnly} = useMemo(() => {
+    const sums = programRows(data);
+    const programOnly = new Set();
+    for (const row of sums)
+      if (row.launchCount > KERNEL_LAUNCH_LIMIT)
+        programOnly.add(JSON.stringify([row.group, row.benchmark]));
+    return {totals: indexReport(sums, benchmarks), programOnly};
+  }, [data, benchmarks]);
+  const {program, setProgram, programs, select} = useLevels(programOnly);
   const summaries = program ? totals : index;
   const {pairs} = summaries;
   const curve = (group, benchmark) =>
@@ -190,6 +197,10 @@ export function Report({snapshot, revision = 0, waiting = false}) {
       return;
     }
     setGroup(group);
+    if (kind === 'chart' && !target.program && programOnly.has(JSON.stringify([group, name]))) {
+      redirect(target, {kind: 'benchmark', group, name, id: benchmarkAnchor(group, name)});
+      return;
+    }
     // A chart link names its promotion, if any.
     const promote = kind === 'chart' ? chartPromote(parameters) : null;
     if (kind === 'chart')
@@ -207,7 +218,7 @@ export function Report({snapshot, revision = 0, waiting = false}) {
       const next = pageContaining(current, JSON.stringify([group]), i, 10);
       return j < 0 ? next : pageContaining(next, JSON.stringify([group, name]), j, 6);
     });
-  }, [target, cancelTarget, index, pairs, report.live]);
+  }, [target, cancelTarget, redirect, index, totals, programOnly, pairs, report.live]);
   const view = index.groups.get(group) ?? emptyView;
   const declaredGroups = useMemo(
     () => Object.entries(report.groups ?? {}).map(([key, {name, headline}]) => ({key, name, headline})),
@@ -325,6 +336,7 @@ export function Report({snapshot, revision = 0, waiting = false}) {
                           meta={benchmarks[benchmark.id]}
                           pairs={curve(group, benchmark).pairs}
                           program={programs.has(pageKey)}
+                          programOnly={programOnly.has(pageKey)}
                           onLevel={(value) => {
                             select(pageKey, value);
                             setPage(pageKey, {page: 1, size: pages.get(pageKey)?.size ?? 6});

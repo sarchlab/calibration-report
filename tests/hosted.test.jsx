@@ -302,6 +302,10 @@ function stubApi(state) {
       if (state.pairsTooLarge)
         return {ok: false, status: 413, json: async () => ({error: 'Full data too large; the summary keeps its sample'})};
     }
+    else if (path.includes('/plots') && query.has('levels') && state.programOnly &&
+      !query.has('level')) {
+      body = {revision: state.revision, program_only: true};
+    }
     else if (path.includes('/plots') && query.has('point')) {
       // The chart of a point's plot: its index on the benchmark's only page.
       if (state.locateMissing)
@@ -325,6 +329,7 @@ function stubApi(state) {
     }
     else if (path.includes('/plots')) {
       body = plotPage(query.get('group'), state.bump, state.pageParams === 'same');
+      if (state.programOnly && query.has('levels')) body.program_only = true;
       // Promoted, the plots differ only in the promoted parameter: one chart.
       const promote = query.get('promote');
       if (promote) body = {...body, total: 1, plots: body.plots.map((plot) => {
@@ -806,6 +811,18 @@ test('a hosted run shows the server summary and server-paged series', async () =
     expect(heading.textContent).toMatch(/^launch=\d · {3}proto {2}=a · constructor=b · 10=c · 2=d$/);
   expect(calls).toContain(`api/v1/runs/demo/summary?rid=7&scope=group%3A3&format=${SUMMARY_FORMAT}&level=program`);
   expect(calls.some((c) => c.includes('/plots?rid=7&group=a&benchmark=gemm&offset=0&limit=6&format=4'))).toBe(true);
+});
+
+test.each([true, false])('a hosted link respects the launch limit (program %s)', async (program) => {
+  const chart = plotPage('b').plots[1];
+  const hash = chartAnchor('b', 'gemm', chart.chart_key, 'ns', program);
+  window.history.replaceState(null, '', '#' + hash);
+  const calls = stubApi({revision: 1, deepLink: true, computedAt: new Date().toISOString(), programOnly: true});
+  mount(<HostedReport runKey="demo" />);
+  const selector = await screen.findByRole('group', {name: 'gemm curve level'});
+  expect(within(selector).getByRole('button', {name: 'Kernel'}).disabled).toBe(true);
+  expect(within(selector).getByRole('button', {name: 'Program'}).getAttribute('aria-pressed')).toBe('true');
+  expect(calls.some((url) => url.includes('/plots?') && url.includes('level=program'))).toBe(true);
 });
 
 test('a hosted chart stays in Program when the summary switches to Kernel', async () => {

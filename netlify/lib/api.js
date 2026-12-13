@@ -3,6 +3,7 @@
 // tests pass their own.
 import {
   API_VERSION,
+  KERNEL_LAUNCH_LIMIT,
   MAX_SELECTABLE_GROUPS,
   PAIRS_FORMAT,
   PLOTS_FORMAT,
@@ -415,6 +416,25 @@ async function plotPage(pool, key, query, env = {}) {
         [run.id, groupKey, benchmarkKey],
       );
       if (!ids) throw new HttpError(404, 'Unknown group or benchmark');
+      // Inspect only a requested benchmark, never every point on every
+      // manifest poll. The viewer opts in with levels=1. Existing clients
+      // and raw CSV pages keep their original per-kernel access.
+      let programOnly = false;
+      if (!raw && !cursor && query.get('levels') === '1') {
+        const [large] = await rows(
+          client,
+          `SELECT 1 FROM (
+             SELECT id, min(id) OVER (PARTITION BY ${programParamsSQL}) AS configuration
+             FROM cr.plots WHERE group_id = $1 AND benchmark_id = $2
+               AND (kernel IS NOT NULL OR ${numberedLaunch})
+           ) source JOIN cr.points p ON p.plot_id = source.id
+           GROUP BY source.configuration, p.x HAVING count(*) > $3 LIMIT 1`,
+          [ids.group_id, ids.benchmark_id, KERNEL_LAUNCH_LIMIT],
+        );
+        programOnly = Boolean(large);
+        if (programOnly && !program)
+          return json({revision: run.revision, program_only: true});
+      }
       if (promote) {
         const [declared] = await rows(
           client,
@@ -502,6 +522,7 @@ async function plotPage(pool, key, query, env = {}) {
       const envelope = encoder.encode(
         JSON.stringify({
           revision: run.revision,
+          ...(programOnly && {program_only: true}),
           total,
           plots: [],
           next: '9'.repeat(20) + ':' + '-1.0000000000000000e+308' + (raw ? ':' + '9'.repeat(10) : ''),
@@ -655,6 +676,7 @@ async function plotPage(pool, key, query, env = {}) {
       return json(
         {
           revision: run.revision,
+          ...(programOnly && {program_only: true}),
           total,
           plots: [...byPlot].map(([id, {rows: pageRows, totals}]) =>
             plotEntry(plotOf.get(id), pageRows, raw ? null : totals),

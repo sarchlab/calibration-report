@@ -317,6 +317,30 @@ function disclose(summary) {
 }
 
 describe('file viewer', () => {
+  test.each([true, false])('live 100→101 calls locks only the affected benchmark (legacy %s)', (legacy) => {
+    const make = (count) => {
+      const data = Array.from({length: count}, (_, i) => ({
+        group: 'gpu', benchmark: 'rodinia_nw', x: 1, values: {hw: 2, sim: 3},
+        non_scaling_params: {penalty: 1, ...(legacy && {launch: '#' + (101 + i) + ' k', launch_group: String(i % 2)})},
+        ...(!legacy && {launch: {kernel: 'k' + (i % 2), index: 101 + i}}),
+      }));
+      const nw = legacy ? {...nwBenchmark, params: {...nwBenchmark.params, launch: {unit: ''}, launch_group: {unit: ''}}} : nwBenchmark;
+      return launchReport([...data, ...gaussianPoints()], {rodinia_nw: nw});
+    };
+    const view = mount(make(100));
+    fireEvent.click(screen.getByRole('tab', {name: 'GPU'}));
+    const kernel = (index) => within(articles()[index]).getByRole('button', {name: 'Kernel'});
+    expect(kernel(0).disabled).toBe(false);
+    view.rerender(<MantineProvider><Report snapshot={make(101)} revision={1} /></MantineProvider>);
+    expect(kernel(0).disabled).toBe(true);
+    expect(kernel(1).disabled).toBe(false);
+    expect(headings(articles()[0])).toEqual(['penalty=1']);
+    expect(within(articles()[0]).queryByRole('navigation')).toBeNull();
+    fireEvent.click(within(screen.getByRole('group', {name: 'Summary level'})).getByRole('button', {name: 'Kernel'}));
+    expect(kernel(0).disabled).toBe(true);
+    expect(screen.getByText((101 + gaussianPoints().length) + ' paired measurements')).toBeTruthy();
+  });
+
   test('summary defaults to program while each chart stays independently on kernel', () => {
     mount(launchReport(nwPoints()));
     expect(screen.getByText('6 paired measurements')).toBeTruthy();
