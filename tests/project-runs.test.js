@@ -15,7 +15,8 @@ const summary = {
       pearson: [0.94891, 0.99887],
     },
   },
-  point_progress: {total: 10, completed: 7, running: 1, failed: 0, queued: 2},
+  point_progress: {total: 40, completed: 12, running: 0, failed: 0, queued: 28},
+  program_progress: {total: 10, completed: 7, running: 1, failed: 0, queued: 2},
   computed_at: '2026-11-29T12:00:00Z',
 };
 
@@ -35,8 +36,14 @@ describe('runStats', () => {
     });
   });
 
-  it('keeps the points of a run without comparisons', () => {
-    const stats = runStats({count: 0, stats: [], percentiles: [], scatter: {}, point_progress: summary.point_progress});
+  it('never presents launch counts as configurations in the trend', () => {
+    const stats = new Map([['a', runStats(summary)], ['b', runStats({...summary, program_progress: undefined})]]);
+    const runs = trendRuns([{key: 'b'}, {key: 'a'}], stats);
+    expect(runs.map((r) => r.points)).toEqual([summary.program_progress, null]);
+  });
+
+  it('keeps the configurations of a run without comparisons', () => {
+    const stats = runStats({count: 0, stats: [], percentiles: [], scatter: {}, program_progress: summary.program_progress});
     expect(stats.count).toBe(0);
     expect(stats.points.total).toBe(10);
     expect(stats.units).toEqual([]);
@@ -49,7 +56,7 @@ describe('runStats', () => {
     // The summary may be older or newer than the manifest.
     const stats = runStats(covering('b', 'c'), ['a', 'b']);
     expect(stats.covers).toBe('B, C');
-    expect(stats.points).toEqual(summary.point_progress);
+    expect(stats.points).toEqual(summary.program_progress);
     expect(runStats(covering('a', 'b', 'c'), ['a', 'b']).covers).toBeNull();
   });
 

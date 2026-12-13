@@ -1361,6 +1361,7 @@ export function projectStats(summary) {
     ),
     groups: summary.groups,
     point_progress: summary.point_progress,
+    program_progress: summary.program_progress,
   };
 }
 

@@ -17,7 +17,7 @@ const summary = (pearson) => ({
       ...(pearson && {pearson}),
     },
   },
-  point_progress: {total: 10, completed: 7, running: 0, failed: 0, queued: 3},
+  program_progress: {total: 10, completed: 7, running: 0, failed: 0, queued: 3},
   computed_at: '2026-11-29T12:00:00Z',
 });
 const run = (key, started) => ({
@@ -88,7 +88,7 @@ test('dense trends keep version labels and reveal exact completion on tap', () =
   }));
   mount(<RunTrend runs={runs} />);
   expect(screen.getAllByText('v5.6.10')).toHaveLength(3);
-  const bars = screen.getByRole('img', {name: /^Completed points by run/});
+  const bars = screen.getByRole('img', {name: /^Completed configurations by run/});
   expect(bars.querySelector('.run-trend-bar-value').textContent).toBe('104K');
   fireEvent.click(bars.querySelector('rect[fill="transparent"]'));
   expect(screen.getByRole('status').textContent).toContain('104,267');

@@ -1083,6 +1083,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
           ),
           groups: summary.groups,
           point_progress: summary.point_progress,
+          program_progress: summary.program_progress,
         },
       });
       expect(Object.keys(answer.body.summary.scatter).length).toBeGreaterThan(1);

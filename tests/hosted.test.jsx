@@ -253,6 +253,7 @@ function stubApi(state) {
         const full = summary('overview', state.summaryRevision ?? state.revision, state.computedAt,
           state.limits, false, state.headline);
         if (state.pointProgress) full.point_progress = state.pointProgress;
+        if (state.programProgress) full.program_progress = state.programProgress;
         body.summary = projectStats(full);
       }
     } else if (path.includes('/summary')) {
@@ -1876,12 +1877,16 @@ describe('Overview group toggles', () => {
 
   test('the project page shows the overview statistics and which groups they cover', async () => {
     const pointProgress = {total: 24, completed: 12, running: 0, failed: 0, queued: 12};
-    const calls = stubApi(live({headline: ['b'], pointProgress}));
+    const programProgress = {total: 8, completed: 2, running: 0, failed: 0, queued: 6};
+    const calls = stubApi(live({headline: ['b'], pointProgress, programProgress}));
     mount(<RunList projectKey="mgpusim" />);
     expect(await screen.findByText('Error and ranking cover Device B only.')).toBeTruthy();
     expect(calls.filter((path) => path.includes('/stats'))).toEqual(['api/v1/runs/demo/stats?level=program']);
-    // The points bar stays the whole run's.
-    expect(screen.getByText('/ 24')).toBeTruthy();
+    // Progress spans the entire run, even when the headline covers one group.
+    const card = screen.getByRole('heading', {name: 'Configurations'}).parentElement;
+    expect(within(card).getByText('/ 8')).toBeTruthy();
+    expect(within(card).getByText('25.0%')).toBeTruthy();
+    expect(screen.queryByText('/ 24')).toBeNull();
     // Launch 1 of x=1 is 20% off and launch 0 10%, and so on by 1/x.
     expect(screen.getAllByText('8.75%').length).toBeGreaterThan(0);
   });
