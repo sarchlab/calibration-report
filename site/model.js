@@ -840,10 +840,10 @@ export const withRunStatus = (run, now = Date.now()) =>
 // is over launches, with their count; 9: `weighted_top` and each
 // benchmark's counts beyond the trimmed axis; 10: each unit's `pearson`
 // and its sample's `measured_rank` and `simulated_rank`; 11: per-benchmark
-// statistics for the alternate level);
+// statistics for the alternate level; 12: program_progress);
 // part of the summary URL (`format=`) and of its cache key, so cached
 // old-format summaries are never served.
-export const SUMMARY_FORMAT = 11;
+export const SUMMARY_FORMAT = 12;
 // Version of the plots response within API_VERSION (2: pages charts, plots
 // carry `chart`; 3: launch-ordinal charts; 4: plots carry `kernel` and
 // error totals, rows are launch sums unless `raw=1`, charts may be

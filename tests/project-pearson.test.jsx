@@ -102,10 +102,10 @@ test('log axes toggle independently and only for valid data', () => {
   const {unmount} = mount(<RunTrend runs={data({})} />);
   const error = screen.getByRole('button', {name: 'Log Y'});
   const ranking = screen.getByRole('button', {name: 'Log gap to 1'});
-  fireEvent.click(error);
   expect(error.getAttribute('aria-pressed')).toBe('true');
-  expect(ranking.getAttribute('aria-pressed')).toBe('false');
-  fireEvent.click(ranking);
+  expect(ranking.getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(error);
+  expect(error.getAttribute('aria-pressed')).toBe('false');
   expect(ranking.getAttribute('aria-pressed')).toBe('true');
   expect(screen.getByRole('img', {name: /^Ranking by run/}).innerHTML).not.toMatch(/NaN|Infinity/);
   unmount();

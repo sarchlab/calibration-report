@@ -810,37 +810,55 @@ async function launchPage(pool, key, query, plot, x) {
 // counted totals. Every
 // scope's summary carries the whole run's progress, so the progress card
 // does not change with tabs.
-async function runPointProgress(client, run, groups) {
-  const progress = {total: 0, completed: 0, running: 0, failed: 0, queued: 0};
-  for (const {status, n} of await rows(
+async function runProgress(client, run, groups) {
+  const empty = () => ({total: 0, completed: 0, running: 0, failed: 0, queued: 0});
+  const point_progress = empty();
+  const program_progress = empty();
+  // Use the same program identity as readScope. Grouping sets share the
+  // observation scan and apply the same state precedence at both levels.
+  const counts = await rows(
     client,
-    `SELECT status, count(*)::int AS n FROM (
-       SELECT CASE
+    `WITH layout AS (
+       SELECT id, min(id) OVER (
+         PARTITION BY group_id, benchmark_id, ${programParamsSQL}) AS program_id
+       FROM cr.plots WHERE group_id = ANY ($1::bigint[])
+     )
+     SELECT program, status, count(*)::int AS n FROM (
+       SELECT grouping(p.id) AS program, CASE
          WHEN bool_or(o.state NOT IN ('queued', 'running')) THEN 'failed'
          WHEN bool_or(o.state = 'running') THEN 'running'
          WHEN bool_and(o.value IS NOT NULL AND o.state IS NULL) THEN 'completed'
          ELSE 'queued' END AS status
        FROM cr.points p
+       JOIN layout l ON l.id = p.plot_id
        JOIN cr.series s ON s.benchmark_id = p.benchmark_id AND s.role = 'simulator_output'
        LEFT JOIN cr.observations o ON o.point_id = p.id AND o.series_id = s.id
        WHERE p.group_id = ANY ($1::bigint[])
-       GROUP BY p.id) per_point
-     GROUP BY status`,
+       GROUP BY GROUPING SETS ((p.id), (l.program_id, p.x))) per_unit
+     GROUP BY program, status`,
     [groups.map(({id}) => id)],
-  )) {
+  );
+  for (const {program, status, n} of counts) {
+    const progress = program ? program_progress : point_progress;
     progress[status] = n;
     progress.total += n;
   }
-  const [{points}] = await rows(
+  const [{points, total}] = await rows(
     client,
-    "SELECT progress -> 'points' AS points FROM cr.runs WHERE id = $1",
+    "SELECT progress -> 'points' AS points, progress -> 'total' AS total FROM cr.runs WHERE id = $1",
     [run.id],
   );
-  if (Number.isSafeInteger(points) && points > progress.total) {
-    progress.queued += points - progress.total;
-    progress.total = points;
+  // A producer declaring separate point and configuration totals may
+  // publish only finished cases. Older producers can use arbitrary work units.
+  if (Number.isSafeInteger(points)) {
+    for (const [progress, expected] of [[point_progress, points], [program_progress, total]]) {
+      if (Number.isSafeInteger(expected) && expected > progress.total) {
+        progress.queued += expected - progress.total;
+        progress.total = expected;
+      }
+    }
   }
-  return progress;
+  return {point_progress, program_progress};
 }
 
 const halve = (limits) =>
@@ -994,14 +1012,14 @@ async function computeSummary(pool, key, rid, requested, resolved, envelope, pro
         }
       }
       input.rows = program ? sums : launches;
-      const pointProgress = await runPointProgress(client, run, scoped.all);
+      const progress = await runProgress(client, run, scoped.all);
       const sample = buildSummary(scoped.input);
       const plotParams = new Map();
       for (let limits = {...summaryLimits}; ; limits = halve(limits)) {
         const summary = sample(limits);
         if (!program) await fillPlotParams(client, summary.plots, plotParams);
         const body = envelope(run, {
-          ...summary, point_progress: pointProgress,
+          ...summary, ...progress,
           ...(!input.overview && {alternate_stats: alternate}),
         });
         const exactOnly = !Object.values(limits).some(Boolean);

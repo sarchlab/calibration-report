@@ -1299,6 +1299,34 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect(manifest.progress).toEqual({total: 99, completed: 0, running: 0});
     });
 
+    it('counts each configuration once across launches and scopes, including unwritten cases', async () => {
+      const key = 'program-progress';
+      const groups = {a: {name: 'A'}, b: {name: 'B'}};
+      const benchmarks = {b: {scaling_param: 'n', params: {n: {unit: ''}},
+        values: {sim: {name: 'Sim', unit: 'ns', role: 'simulator_output'}}}};
+      await open(key, {title: 'Programs', description: '', live: true, groups}, benchmarks,
+        {total: 7, points: 15, completed: 0, running: 0});
+      const launch = (x, index, state, group = 'a') => ({
+        group, benchmark: 'b', x, non_scaling_params: {}, launch: {kernel: 'k' + index, index},
+        values: {sim: state ? null : 1}, ...(state && {statuses: {sim: {state}}}),
+      });
+      await put(key, [
+        launch(1, 1), launch(1, 2), launch(1, 1, null, 'b'),
+        launch(2, 1), launch(2, 2, 'queued'),
+        launch(3, 1), launch(3, 2, 'running'),
+        launch(4, 1, 'running'), launch(4, 2, 'failed'),
+      ]);
+      const store = memoryStore();
+      const get = async (path) =>
+        (await handleApi(new Request('http://localhost/api/v1/runs/' + key + path), {pool, store})).json();
+      const manifest = await get('');
+      for (const query of ['overview&level=program', 'group:' + manifest.group_ids.b]) {
+        const result = await get('/summary?rid=' + manifest.id + '&scope=' + query);
+        expect(result.program_progress).toEqual({total: 7, completed: 2, running: 1, failed: 1, queued: 3});
+        expect(result.point_progress).toEqual({total: 15, completed: 5, running: 2, failed: 1, queued: 7});
+      }
+    });
+
     it('counts declared points not yet written as queued', async () => {
       const benchmarks = {
         b: {
@@ -1731,7 +1759,9 @@ describe.skipIf(!dsn)('hosted backend', () => {
       const sums = (await api(path + '&levels=1&level=program')).body;
       expect(sums.program_only).toBe(true);
       expect(sums.plots[0].rows[0].values.hw).toBe(101);
-      expect((await api('/' + name + '/summary?rid=' + id)).body.count).toBe(300);
+      const summary = (await api('/' + name + '/summary?rid=' + id)).body;
+      expect(summary.count).toBe(300);
+      expect(summary.program_progress).toEqual({total: 3, completed: 2, queued: 1, running: 0, failed: 0});
     });
 
     it('folds historical launches, including an invisible sibling, using one chart id across views', async () => {

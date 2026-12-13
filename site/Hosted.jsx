@@ -997,12 +997,10 @@ export function HostedReport({runKey}) {
   const run = withRunStatus(manifest);
   const live = run.status === 'running';
   const {report, progress} = manifest;
-  // Derived from the run's points (§5) once a summary has it. The stored
-  // progress, which counts configurations, is never shown as counts.
-  const derived =
-    pointProgress.current?.rid === manifest.id
-      ? pointProgress.current.point_progress
-      : null;
+  // Both counts come from one run-wide snapshot, even during a level switch.
+  const snapshot = pointProgress.current?.rid === manifest.id ? pointProgress.current : null;
+  const configurations = program && snapshot?.program_progress;
+  const derived = configurations || snapshot?.point_progress;
   const views = [
     {id: null, name: 'Overview'},
     ...manifest.group_order.map((id) => ({id, name: report.groups[id].name})),
@@ -1056,7 +1054,7 @@ export function HostedReport({runKey}) {
               started_at: progress?.started_at,
             }}
             live={live}
-            unit="points"
+            unit={configurations ? 'configurations' : 'points'}
           />
         ) : (
           <PendingProgress
