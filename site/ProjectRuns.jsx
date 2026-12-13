@@ -261,6 +261,7 @@ export function RunTrend({runs}) {
   const panels = [
     {
       title: 'Error',
+      logLabel: 'Log Y',
       kind: 'line',
       // Percentiles share one hue, lighter for the lower ones; the average
       // stands apart in another hue with a diamond marker.
@@ -276,6 +277,7 @@ export function RunTrend({runs}) {
     },
     {
       title: 'Ranking',
+      logLabel: 'Log gap to 1',
       kind: 'line',
       series: RANKING_SERIES.map(([name], i) => ({name, color: colors[i]})),
       // Pairwise accuracy is a percentage: plot it as a share like ρ. A run
@@ -285,7 +287,7 @@ export function RunTrend({runs}) {
         return name === 'Pairwise' && n !== null ? n / 100 : n;
       },
       format: (n, name) => (name === 'Pairwise' ? (100 * n).toFixed(2) + '%' : n.toFixed(3)),
-      tick: (n) => n.toFixed(2),
+      tick: (n, step) => n.toFixed(Math.round(step * 100) === step * 100 ? 2 : 3),
       domain: rankingDomain,
     },
     {
@@ -359,11 +361,11 @@ function SeriesKey({kind, color, swatch, symbol}) {
 }
 
 const W = 400,
-  H = 190,
+  H = 220,
   LEFT = 42,
   RIGHT = 10,
   TOP = 10,
-  BOTTOM = 26;
+  BOTTOM = 56;
 
 // A tick value with only the decimals its step needs (no float noise).
 export function tickLabel(n, step) {
@@ -375,6 +377,9 @@ export function tickLabel(n, step) {
 // The tick step for an axis from 0 to `max`: a whole number for counts.
 export const axisStep = (max, integer = false) =>
   integer ? Math.max(1, Math.ceil(niceStep(max / 4))) : niceStep(max / 4);
+
+const shortCount = (n) =>
+  n < 1000 ? String(n) : new Intl.NumberFormat('en', {notation: 'compact', maximumFractionDigits: 0}).format(n);
 
 function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
   // Every panel marks the hovered run; only the panel under the pointer
@@ -388,19 +393,50 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
     : runs.flatMap((run) =>
         panel.series.map(({name}) => panel.value(run, name)).filter((n) => n !== null),
       );
+  const [useLog, setUseLog] = useState(false);
+  // A log of the distance from a perfect score separates near-ties.
+  // Keep the tick labels in the original units, with higher scores above.
+  const gap = panel.domain === rankingDomain;
+  const magnitude = (n) => gap ? 1 - n : n;
+  const canLog = values.length > 0 && values.every((n) => magnitude(n) > 0);
+  const log = useLog && canLog;
   const max = values.length ? Math.max(...values) : 0;
   const fixed = panel.domain?.(values);
   const step = fixed ? fixed[2] : axisStep(max, panel.integer);
   const [low, high] = fixed ?? [0, step * Math.max(1, Math.ceil(max / step))];
   const band = (W - LEFT - RIGHT) / runs.length;
   const x = (i) => LEFT + band * (i + 0.5);
-  // Bars carry two label lines above them.
-  const top = panel.kind === 'bar' ? TOP + 26 : TOP;
-  const y = (n) => top + (H - top - BOTTOM) * (1 - (n - low) / (high - low));
-  const ticks = Array.from({length: Math.round((high - low) / step) + 1}, (_, i) => low + step * i);
+  const top = TOP + 14;
+  let ticks = Array.from({length: Math.round((high - low) / step) + 1}, (_, i) => low + step * i);
+  let fraction = (n) => (n - low) / (high - low);
+  if (log) {
+    const powers = values.map((n) => Math.log10(magnitude(n)));
+    const lo = Math.min(...powers) - 0.1;
+    const hi = Math.max(...powers) + 0.1;
+    const candidates = [];
+    for (let power = Math.floor(lo); power <= Math.ceil(hi); power++) {
+      for (const m of [1, 2, 5]) candidates.push(m * 10 ** power);
+    }
+    const first = candidates.findLastIndex((n) => Math.log10(n) <= lo);
+    const last = candidates.findIndex((n) => Math.log10(n) >= hi);
+    const interval = Math.ceil((last - first) / 5);
+    ticks = candidates.slice(first, last + 1)
+      .filter((n, i) => i % interval === 0 && (!gap || n <= 2))
+      .map(magnitude);
+    const start = Math.log10(candidates[first]);
+    const end = Math.log10(gap ? Math.min(2, candidates[last]) : candidates[last]);
+    fraction = (n) => {
+      const f = (Math.log10(magnitude(n)) - start) / (end - start);
+      return gap ? 1 - f : f;
+    };
+  }
+  const y = (n) => top + (H - top - BOTTOM) * (1 - fraction(n));
   const barWidth = Math.min(28, band * 0.5);
-  // About 7 units per character of the 11px tick labels.
-  const maxChars = Math.max(4, Math.floor(band / 7));
+  const labelStep = Math.ceil(18 / band);
+  const angled = labels.some((label) => label.length * 7 > band - 4);
+  const maxChars = angled ? 8 : Math.floor((band - 4) / 7);
+  const exact = band >= 56;
+  const countStep = Math.ceil(30 / band);
   const shown = (run, name) => {
     const n = panel.value(run, name);
     return n === null ? '—' : panel.format(n, name);
@@ -409,6 +445,14 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
     <div className="run-trend-panel">
       <div className="run-trend-head">
         <span className="run-trend-title">{panel.title}</span>
+        {panel.logLabel && (
+          <button type="button" className="trend-log" aria-pressed={log}
+            disabled={!canLog} onClick={() => setUseLog(!log)}
+            title={canLog ? (gap ? 'Logarithmic spacing by 1 − score' : 'Logarithmic error axis')
+              : (gap ? 'Requires all scores below 1' : 'Requires positive errors')}>
+            {panel.logLabel}
+          </button>
+        )}
         <ul className="run-trend-legend">
           {panel.series.map(({name, color, swatch, symbol}) => (
             <li key={name}>
@@ -437,7 +481,7 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
             <g key={tick}>
               <line x1={LEFT} x2={W - RIGHT} y1={y(tick)} y2={y(tick)} stroke={theme.grid} />
               <text x={LEFT - 6} y={y(tick) + 3.5} textAnchor="end" className="run-trend-tick" fill={theme.label}>
-                {panel.tick(tick, step)}
+                {log ? (gap ? +tick.toFixed(4) : panel.format(tick)) : panel.tick(tick, step)}
               </text>
             </g>
           ))}
@@ -450,12 +494,13 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
               className="run-trend-hover"
             />
           )}
-          {runs.map((run, i) => (
+          {runs.map((run, i) => i % labelStep === 0 && (
             <text
               key={run.key}
               x={x(i)}
-              y={H - 8}
-              textAnchor="middle"
+              y={H - BOTTOM + (angled ? 12 : 18)}
+              transform={angled ? `rotate(-55 ${x(i)} ${H - BOTTOM + 12})` : undefined}
+              textAnchor={angled ? 'end' : 'middle'}
               className={'run-trend-tick' + (hover === i ? ' active' : '')}
               fill={theme.label}
             >
@@ -465,6 +510,7 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
           {panel.kind === 'bar'
             ? runs.map((run, i) => {
                 if (panel.total(run) === null) return null;
+                const completed = panel.value(run, 'Completed') ?? 0;
                 let base = 0;
                 const segments = panel.series
                   .map(({name, color}) => {
@@ -484,12 +530,11 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
                         <rect key={name} x={x(i) - barWidth / 2} y={y(to)} width={barWidth} height={y(from) - y(to)} fill={color} />
                       ))}
                     </g>
-                    <text x={x(i)} y={y(base) - 18} textAnchor="middle" className="run-trend-bar-value" fill="var(--text)">
-                      {(panel.value(run, 'Completed') ?? 0).toLocaleString()}
-                    </text>
-                    <text x={x(i)} y={y(base) - 6} textAnchor="middle" className="run-trend-tick" fill={theme.label}>
-                      {completedShare(panel.value(run, 'Completed') ?? 0, panel.total(run))}
-                    </text>
+                    {i % countStep === 0 && (
+                      <text x={x(i)} y={y(base) - 7} textAnchor="middle" className="run-trend-bar-value" fill="var(--text)">
+                        {exact ? panel.format(completed) : shortCount(completed)}
+                      </text>
+                    )}
                   </g>
                 );
               })
@@ -528,6 +573,7 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
               height={H}
               fill="transparent"
               onMouseEnter={() => setHover({run: i, panel: panel.title})}
+              onClick={() => setHover({run: i, panel: panel.title})}
             />
           ))}
         </svg>
@@ -539,9 +585,10 @@ function TrendPanel({panel, runs, labels, theme, hover: hovered, setHover}) {
           >
             <strong>{runs[hover].title}</strong>
             {panel.total && panel.total(runs[hover]) !== null && (
-              <span>
-                Total<b>{panel.total(runs[hover]).toLocaleString()}</b>
-              </span>
+              <>
+                <span>Total<b>{panel.total(runs[hover]).toLocaleString()}</b></span>
+                <span>Completion<b>{completedShare(panel.value(runs[hover], 'Completed'), panel.total(runs[hover]))}</b></span>
+              </>
             )}
             {panel.series
               .filter(
