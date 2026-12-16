@@ -12,7 +12,7 @@ import {correlationStats, withRunStatus} from './model.js';
 // no comparisons yet has `count` 0 and only its points to show. `covers`
 // names the groups the statistics cover (not the points, which are the whole
 // run's) when some of the manifest's `groupKeys` are not among them, else null.
-export function runStats(summary, groupKeys = []) {
+export function runStats(summary, groupKeys = [], program = true) {
   const named = new Map([...(summary.stats ?? []), ...(summary.percentiles ?? [])]);
   const units = Object.entries(summary.scatter ?? {}).map(([unit, {stats, pearson}]) => {
     const ranking = new Map(stats);
@@ -37,7 +37,7 @@ export function runStats(summary, groupKeys = []) {
   return {
     count: summary.count ?? 0,
     covers: partial ? summary.groups.map(([, , name]) => name).join(', ') : null,
-    points: summary.program_progress ?? null,
+    points: (program ? summary.program_progress : summary.point_progress) ?? null,
     computedAt: summary.computed_at ?? null,
     errors: ['P50', 'P90', 'P98', 'Average error'].map((name) => [name, named.get(name)]),
     units,
@@ -93,7 +93,7 @@ function Stat({name, value, detail, wide}) {
 
 // One run: its title, state and key, then its statistics in three groups
 // (`stats` is {loading}, {error}, or runStats' result).
-export function RunCard({run, stats}) {
+export function RunCard({run, stats, program = true}) {
   const started = run.progress?.started_at;
   const points = stats?.points;
   const ready = stats && !stats.loading && !stats.error;
@@ -102,11 +102,12 @@ export function RunCard({run, stats}) {
     <Paper withBorder radius="md" p="md" className="run-card">
       <div className="run-card-head">
         <div className="run-item">
-          <Anchor href={runHref(run.key)} className="run-title">{run.title}</Anchor>
+          <Anchor href={run.href ?? runHref(run.key)} className="run-title">{run.title}</Anchor>
           <RunStatusBadge run={withRunStatus(run)} />
         </div>
         <span className="muted run-meta">
-          {run.key} · started {started ? new Date(started).toLocaleString() : '—'} · updated{' '}
+          {run.key}{run.devices && ' · ' + run.devices.map(({key, result}) =>
+            result.state === 'completed' ? key : key + ' (partial, ' + (result.ended ?? 'running') + ')').join(', ')} · started {started ? new Date(started).toLocaleString() : '—'} · updated{' '}
           {new Date(run.updated_at).toLocaleString()}
         </span>
       </div>
@@ -114,7 +115,7 @@ export function RunCard({run, stats}) {
         <div className="run-groups">
           {points && (
             <section className="run-group">
-              <h3>Configurations</h3>
+              <h3>{program ? 'Configurations' : 'Points'}</h3>
               <p className="run-points">
                 <strong>{points.completed.toLocaleString()}</strong>
                 <span className="muted"> / {points.total.toLocaleString()}</span>
@@ -192,18 +193,19 @@ const NO_NUMBERS = {P50: null, P90: null, P98: null, Average: null, Spearman: nu
 
 // The trend chart's runs, oldest first, from a project's runs (newest
 // first) and their statistics by key (useRunStats). Only a run whose
-// summary confirms no comparisons is left out: one still loading or whose
+// summary confirms no comparisons is left out of legacy trends. Grouped
+// runs retain their progress even before any pairs exist. A run still loading or whose
 // statistics failed keeps its column, empty, so its lines break there.
 export function trendRuns(runs, stats) {
   return runs
-    .filter((run) => stats.get(run.key)?.count !== 0)
+    .filter((run) => run.devices || stats.get(run.href ?? run.key)?.count !== 0)
     .map((run) => ({
       key: run.key,
       title: run.title,
       shortLabel: run.short_label,
       started: run.progress?.started_at ?? null,
-      numbers: stats.get(run.key)?.numbers ?? NO_NUMBERS,
-      points: stats.get(run.key)?.points ?? null,
+      numbers: stats.get(run.href ?? run.key)?.numbers ?? NO_NUMBERS,
+      points: stats.get(run.href ?? run.key)?.points ?? null,
     }))
     .reverse()
     // Runs without a valid start time first, in creation order.
@@ -251,7 +253,7 @@ export function niceStep(raw) {
 // 0–1), and completed
 // points. Hovering a run shows its values in every panel. `runs` are
 // {key, title, started, numbers, points}.
-export function RunTrend({runs}) {
+export function RunTrend({runs, program = true}) {
   const {theme} = useChartTheme();
   const [hover, setHover] = useState(null);
   if (runs.length < 2) return null;
@@ -291,7 +293,7 @@ export function RunTrend({runs}) {
       domain: rankingDomain,
     },
     {
-      title: 'Completed configurations',
+      title: program ? 'Completed configurations' : 'Completed points',
       kind: 'bar',
       series: [
         {name: 'Completed', key: 'completed', color: 'var(--completed)'},

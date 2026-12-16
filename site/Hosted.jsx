@@ -3,6 +3,7 @@
 import {Anchor, Button, Paper, Tabs} from '@mantine/core';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {PendingProgress, ReportBreadcrumb, ReportHeader, RunProgress, useChartTheme} from './Layout.jsx';
+import {DeviceFilters, useDeviceQuery} from './DeviceFilters.jsx';
 import {Benchmark, Summary} from './Charts.jsx';
 import {Level, useLevels} from './Level.jsx';
 import {LaunchesChanged, PointProvider} from './PointDetails.jsx';
@@ -13,6 +14,7 @@ import {
   STALE_MS,
   SUMMARY_FORMAT,
   canonicalScope,
+  deviceStatus,
   chartPromote,
   mergeUnitTotals,
   launchLabels,
@@ -26,7 +28,7 @@ import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
 import {benchmarkAnchor, chartAnchor, pointAnchor, projectHref, runHref, useReportTarget} from './ReportLinks.jsx';
 import {RunCard, RunTrend, runStats, trendRuns} from './ProjectRuns.jsx';
 
-const POLL_MS = 10_000;
+export const POLL_MS = 10_000;
 const benchmarkPageSizes = [5, 10, 20, 50];
 // Reads of one plot page (or of all pairs pages) before giving up on a run
 // that keeps changing.
@@ -42,7 +44,7 @@ const rowPlot = new WeakMap();
 // read from the same data.
 const rowRevision = new WeakMap();
 
-async function fetchJson(path, signal, resource = 'runs') {
+export async function fetchJson(path, signal, resource = 'runs') {
   const response = await fetch(`api/${API_VERSION}/${resource}${path}`, {
     cache: 'no-cache',
     signal,
@@ -112,7 +114,7 @@ function usePairsLoader(runKey, summary, program) {
   }, [runKey, rid, revision, scope, program]);
 }
 
-const runPath = (key) => '/' + encodeURIComponent(key);
+export const runPath = (key) => '/' + encodeURIComponent(key);
 const isStale = (manifest) =>
   Date.now() - Date.parse(manifest.updated_at) > STALE_MS;
 
@@ -123,25 +125,31 @@ const isStale = (manifest) =>
 // its loading placeholder; a timer armed on the first pending answer gives
 // up after STATS_PENDING_MS, aborting a request in flight, and failed
 // requests other than 404 and 409 are retried until then), or while they
-// trail a live run's revision (the card shows them meanwhile). Polling
-// stops when they catch up or the run stops or goes quiet.
+// trail a live run's revision. On projects with live listing updates,
+// follow each active card until that run stops or goes quiet.
 const STATS_CONCURRENCY = 4;
 // A request that has not answered by then is aborted and counts as failed.
 export const STATS_REQUEST_MS = 30_000;
 export const STATS_PENDING_MS = 3 * 60_000;
-const trails = (body) =>
-  body.summary.revision < body.revision && body.state === 'running' && !isStale(body);
-function useRunStats(runs) {
+const needsStatsPoll = (body, followLive) =>
+  (followLive || body.summary.revision < body.revision) && body.state === 'running' && !isStale(body);
+function useRunStats(runs, program, followLive) {
   const [stats, setStats] = useState(() => new Map());
+  // A project poll may update the header while a costly cold computation
+  // is in flight. Restart the queue only when its jobs change.
+  const jobs = JSON.stringify(runs.map((run) => ({
+    key: run.href, path: runPath(run.key), query: run.statsQuery, id: run.id,
+  })));
   useEffect(() => {
-    if (!runs) return;
     const controller = new AbortController();
     const {signal} = controller;
     const timers = new Set();
     // One job per run: the rid of its first answer, which later requests
     // name, its pending deadline timer, its request in flight, its last
     // shown answer, and whether it is retired (no more requests).
-    const queue = runs.map((run) => ({key: run.key, rid: null, deadline: null, request: null, shown: null, retired: false}));
+    const queue = JSON.parse(jobs).map((job) => ({
+      ...job, rid: null, deadline: null, request: null, shown: null, retired: false,
+    }));
     let active = 0;
     const set = (key, value) => {
       if (!signal.aborted) setStats((previous) => new Map(previous).set(key, value));
@@ -180,7 +188,7 @@ function useRunStats(runs) {
       });
       try {
         const body = await fetchJson(
-          `${runPath(job.key)}/stats?level=program${job.rid === null ? '' : '&rid=' + job.rid}`,
+          `${job.path}/stats?${job.query}${job.rid === null ? '' : '&rid=' + job.rid}`,
           request.signal,
         );
         if (job.retired) return;
@@ -197,8 +205,8 @@ function useRunStats(runs) {
         }
         settle(job);
         job.shown = body;
-        set(job.key, runStats(body.summary, body.group_keys));
-        if (trails(body)) again(job);
+        set(job.key, runStats(body.summary, body.group_keys, program));
+        if (needsStatsPoll(body, followLive)) again(job);
       } catch (caught) {
         if (signal.aborted || job.retired) return;
         const e = timedOut ? new Error('request timed out') : caught;
@@ -219,7 +227,7 @@ function useRunStats(runs) {
         // A failed poll keeps the statistics shown, and polls on while the
         // run is live.
         if (job.shown) {
-          if (trails(job.shown)) again(job);
+          if (needsStatsPoll(job.shown, followLive)) again(job);
         } else set(job.key, {error: e.message || 'request failed'});
       } finally {
         cancel(timeout);
@@ -243,27 +251,97 @@ function useRunStats(runs) {
       controller.abort();
       for (const timer of timers) clearTimeout(timer);
     };
-  }, [runs]);
+  }, [jobs, program, followLive]);
   return stats;
+}
+
+function ProjectRuns({page, filters}) {
+  const {program, query} = filters;
+  const runs = useMemo(() => {
+    const devices = query.getAll('device');
+    const groups = query.getAll('group');
+    const includes = (key) => !devices.length || devices.includes(key);
+    const listed = [];
+    for (const run of page.project_runs ?? page.runs) {
+      const params = new URLSearchParams({level: program ? 'program' : 'kernel'});
+      let href = runHref(run.key);
+      let selected;
+      if (run.devices) {
+        selected = run.devices.filter((d) => includes(d.key));
+        if (!selected.length) continue;
+        params.set('project', page.project.key);
+        if (devices.length)
+          for (const {key} of selected) params.append('device', key);
+        if (groups.length) {
+          const available = new Set(selected.flatMap((d) => d.result.groups.map((g) => g.key)));
+          const chosen = groups.filter((key) => available.has(key));
+          if (!chosen.length) continue;
+          for (const key of chosen) params.append('group', key);
+        }
+        const link = new URLSearchParams(params);
+        link.set('run', run.key);
+        // The run Overview includes every group by default.
+        if (program) link.delete('level');
+        href = '?' + link;
+      } else {
+        if (!includes('')) continue;
+        if (groups.length && run.groups) {
+          const chosen = run.groups.filter((g) => groups.includes(g.key));
+          if (!chosen.length) continue;
+          for (const group of chosen) params.append('group', group.key);
+        }
+      }
+      // Physical and project-local keys have separate namespaces.
+      listed.push({...run, ...(selected && deviceStatus(selected)),
+        devices: selected, href, statsQuery: params.toString()});
+    }
+    return listed;
+  }, [page, program, query]);
+  const stats = useRunStats(runs, program, !!page.project_runs);
+  const trend = useMemo(() => trendRuns(runs, stats), [runs, stats]);
+  return (
+    <>
+      {!runs.length && <p>No runs match this selection.</p>}
+      <RunTrend runs={trend} program={program} />
+      <ul className="run-list">
+        {runs.map((run) => (
+          <li key={run.href}>
+            <RunCard run={run} program={program} stats={stats.get(run.href) ?? {loading: true}} />
+          </li>
+        ))}
+      </ul>
+    </>
+  );
 }
 
 export function RunList({projectKey}) {
   const [page, setPage] = useState(null);
   const [error, setError] = useState(null);
+  const filters = useDeviceQuery();
   useEffect(() => {
     const controller = new AbortController();
     const query = projectKey ? '?' + new URLSearchParams({project: projectKey}) : '';
-    fetchJson(query, controller.signal, projectKey ? 'runs' : 'projects').then(
-      setPage,
-      (e) => {
+    let timer;
+    let live = false;
+    async function load() {
+      try {
+        const next = await fetchJson(query, controller.signal, projectKey ? 'runs' : 'projects');
+        if (controller.signal.aborted) return;
+        live = next.project_runs?.some((r) => r.status === 'running' && !isStale(r));
+        setPage((old) => JSON.stringify(old) === JSON.stringify(next) ? old : next);
+        setError(null);
+      } catch (e) {
         if (e.name !== 'AbortError') setError(e.message);
-      },
-    );
-    return () => controller.abort();
+      }
+      if (live && !controller.signal.aborted) timer = setTimeout(load, POLL_MS);
+    }
+    load();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
   }, [projectKey]);
   const project = page?.project;
-  const stats = useRunStats(project ? page.runs : null);
-  const trend = useMemo(() => trendRuns(project ? page.runs : [], stats), [project, page, stats]);
   const title = project?.name ?? (projectKey ? 'Project' : 'Projects');
   useEffect(() => {
     document.title = title + ' · Calibration Report';
@@ -276,22 +354,24 @@ export function RunList({projectKey}) {
       {!page && !error && <p role="status">Loading {projectKey ? 'runs' : 'projects'}</p>}
       {project && page.runs.length === 0 && <p>No runs yet.</p>}
       {Array.isArray(page) && page.length === 0 && <p>No projects yet.</p>}
-      {project && <p className="muted">Program level · one comparison per complete configuration</p>}
-      {project && <RunTrend runs={trend} />}
-      <ul className="run-list">
-        {project ? page.runs.map((run) => (
-          <li key={run.key}>
-            <RunCard run={run} stats={stats.get(run.key) ?? {loading: true}} />
-          </li>
-        )) : Array.isArray(page) && page.map((item) => (
-          <li key={item.key}>
-            <Paper withBorder radius="md" p="md" className="run-item project-item">
-              <Anchor href={projectHref(item.key)}>{item.name}</Anchor>
-              <span className="muted">{item.runs.toLocaleString()} {item.runs === 1 ? 'run' : 'runs'}</span>
-            </Paper>
-          </li>
-        ))}
-      </ul>
+      {project && page.runs.length > 0 && (
+        <>
+          <DeviceFilters runs={page.project_runs ?? page.runs} project filters={filters} />
+          <ProjectRuns key={filters.query.toString()} page={page} filters={filters} />
+        </>
+      )}
+      {Array.isArray(page) && (
+        <ul className="run-list">
+          {page.map((item) => (
+            <li key={item.key}>
+              <Paper withBorder radius="md" p="md" className="run-item project-item">
+                <Anchor href={projectHref(item.key)}>{item.name}</Anchor>
+                <span className="muted">{item.runs.toLocaleString()} {item.runs === 1 ? 'run' : 'runs'}</span>
+              </Paper>
+            </li>
+          ))}
+        </ul>
+      )}
     </main>
   );
 }
@@ -1043,6 +1123,13 @@ export function HostedReport({runKey}) {
             </Button>
           )}
         </ReportHeader>
+        {manifest.logical_run && (
+          <p className="muted">
+            Device {manifest.device_key} · <a href={'?' + new URLSearchParams({
+              project: manifest.project.key, run: manifest.logical_run,
+            })}>Run overview</a>
+          </p>
+        )}
         {derived ? (
           <RunProgress
             progress={{

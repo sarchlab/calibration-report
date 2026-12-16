@@ -14,6 +14,7 @@ import {
   useState,
 } from 'react';
 import {Benchmark, Summary} from './Charts.jsx';
+import {DeviceReport} from './DeviceReport.jsx';
 import {HostedReport, RunList} from './Hosted.jsx';
 import {ReportHeader, RunProgress, SiteHeader, useChartTheme} from './Layout.jsx';
 import {PointProvider} from './PointDetails.jsx';
@@ -393,7 +394,9 @@ function LoadedReport() {
   return (
     <>
       <SiteHeader />
-      {run ? (
+      {run && project ? (
+        <DeviceReport projectKey={project} runKey={run} />
+      ) : run ? (
         <HostedReport runKey={run} />
       ) : project || import.meta.env.VITE_HOSTED === '1' ? (
         <RunList projectKey={project} />

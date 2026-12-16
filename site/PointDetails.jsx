@@ -236,7 +236,7 @@ function SlopeDetails({row, meta}) {
 // launch sum (API source).
 export function PointDescription({description, benchmarks, groups, loadLaunches = null}) {
   const {point, comparisons = [], extra = {}, selectedSeries} = description;
-  const meta = benchmarks[point.benchmark];
+  const meta = point.meta ?? benchmarks[point.benchmark];
   const {promoted} = point;
   const load = useCallback(
     (after, signal) => loadLaunches(point, after, signal),
@@ -254,7 +254,7 @@ export function PointDescription({description, benchmarks, groups, loadLaunches 
     <div className="point-content">
       <div className="point-header">
         <strong className="point-title">{title}</strong>
-        <span className="point-group">{groups[point.group].name}</span>
+        <span className="point-group">{groups[point.group]?.name ?? point.device}</span>
       </div>
       {point.launch && (
         <div className="point-kernel">
@@ -658,7 +658,7 @@ export function PointProvider({
             href={href}
             onClick={(event) => {
               // A modified click opens the link elsewhere: this tab stays.
-              if (event.defaultPrevented || event.button !== 0 || event.metaKey ||
+              if (!href.startsWith('#') || event.defaultPrevented || event.button !== 0 || event.metaKey ||
                   event.ctrlKey || event.shiftKey || event.altKey)
                 return;
               event.preventDefault();

@@ -1008,25 +1008,26 @@ export function drawChart(
       .join(', ');
     const suffix = axisUnit ? ' (' + axisUnit + ')' : '';
     const chart = summaryAxes(
+      spec.speedup ? 'Measured versus simulated speedup, logarithmic X and Y axes, dashed identity line' :
       'Measured versus predicted values, ' +
         (log ? 'logarithmic' : 'linear') +
         ' X and Y axes, with 100%, 200%, and 300% error bands',
-      'Measured' + suffix,
-      'Simulated' + suffix,
+      (spec.speedup ? 'Measured speedup' : 'Measured') + suffix,
+      (spec.speedup ? 'Simulated speedup' : 'Simulated') + suffix,
       range,
       range,
       {log, unit},
       {log, unit},
     );
-    drawScatterErrorBands(chart);
+    if (!spec.speedup) drawScatterErrorBands(chart);
     referenceLine(chart, range[0], range[0], range[1], range[1]);
     for (const pair of shown) {
       summaryPoint(
         chart,
         pair.actual,
         pair.prediction,
-        (colors.get(pair.id)?.color ?? chartTheme.palette[0]),
-        pairDescription(pair),
+        (colors.get(spec.speedup ? pair.point.device : pair.id)?.color ?? chartTheme.palette[0]),
+        spec.speedup ? pairDescription({...pair, speedup: true}, {Baseline: spec.baseline}) : pairDescription(pair),
       );
     }
     return finish(chart);

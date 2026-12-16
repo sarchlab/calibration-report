@@ -62,6 +62,16 @@ class WriterTest(unittest.TestCase):
         options.setdefault("heartbeat_seconds", 0)
         return writer_module.Writer("dsn", "run", connection=connection, **options)
 
+    def test_device_open_is_opt_in_and_attempt_key_owns_writes(self):
+        log = []
+        with self.writer(log, project="sample", logical_run="trial", device="board") as w:
+            w.open({}, {}, {})
+            w.add({"x": 1})
+        self.assertEqual(log[0][1], ["run", {}, {}, {}, "sample", "trial", "board"])
+        self.assertEqual(log[1][1][0], "run")
+        with self.assertRaises(ValueError):
+            self.writer([], project="sample", logical_run="trial")
+
     def test_batches_in_order_and_flushes_on_exit(self):
         log = []
         with self.writer(log, batch_points=2) as w:
