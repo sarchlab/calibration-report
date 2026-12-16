@@ -1557,40 +1557,49 @@ async function cachedProjection({pool, store, env, now, waitUntil, owner, resour
   const interval = Number(env.SUMMARY_MIN_INTERVAL ?? 60) * 1000;
   const stats = resource === 'stats';
   const pairs = resource === 'pairs';
+  const snapshot = await read(pool, select, 'REPEATABLE READ');
+  const {status, revision, identity} = snapshot;
+  const key = digest(identity);
+  const target = API_VERSION + '/projections/' + namespace + '/' + key.slice(0, 2);
+  const cached = await store.getWithMetadata(target, {type: 'json'});
+  const matches = cached?.metadata.key === key;
+  const answer = (value) => ({snapshot, value});
+  if (matches && cached.metadata.revision === revision) return answer(cached.data);
+
+  // A new successful attempt, a different selection, and completion
+  // always bypass the interval. Zoom requires an exact revision.
+  const polled = status.status === 'running' &&
+    now() - Date.parse(status.updated_at) <= STALE_MS - POLL_MARGIN_MS;
+  const reusable = !pairs && matches && polled;
+  if (reusable && now() - Date.parse(cached.metadata.computed_at) < interval)
+    return answer(cached.data);
+
+  const build = async (connection, current) => {
+    const computed_at = new Date(now()).toISOString();
+    return {...await compute(connection, current), computed_at, revision: current.revision,
+      state: current.status.state};
+  };
+  if (waitUntil && (stats || reusable)) {
+    waitUntil(refreshScope(store, key, target, cached, () =>
+      read(pool, async (connection) => {
+        const current = await select(connection);
+        if (digest(current.identity) !== key) return null;
+        return build(connection, current);
+      }, 'REPEATABLE READ'), now));
+    return answer(reusable ? cached.data : null);
+  }
+
+  // The identity lookup above predates the slot read. Compute only in
+  // a snapshot taken after observing the ETag, just like a background
+  // refresh. If membership changed, answer without writing the old slot.
   return read(pool, async (client) => {
-    const snapshot = await select(client);
-    const {status, revision, identity} = snapshot;
-    const key = digest(identity);
-    const target = API_VERSION + '/projections/' + namespace + '/' + key.slice(0, 2);
-    const cached = await store.getWithMetadata(target, {type: 'json'});
-    const matches = cached?.metadata.key === key;
-    const answer = (value) => ({snapshot, value});
-    if (matches && cached.metadata.revision === revision) return answer(cached.data);
-
-    // A new successful attempt, a different selection, and completion
-    // always bypass the interval. Zoom requires an exact revision.
-    const polled = status.status === 'running' &&
-      now() - Date.parse(status.updated_at) <= STALE_MS - POLL_MARGIN_MS;
-    const reusable = !pairs && matches && polled;
-    if (reusable && now() - Date.parse(cached.metadata.computed_at) < interval)
-      return answer(cached.data);
-
-    const build = async (connection, current) => {
-      const computed_at = new Date(now()).toISOString();
-      return {...await compute(connection, current), computed_at, revision: current.revision,
-        state: current.status.state};
-    };
-    if (waitUntil && (stats || reusable)) {
-      waitUntil(refreshScope(store, key, target, cached, () =>
-        read(pool, async (connection) => {
-          const current = await select(connection);
-          if (digest(current.identity) !== key) return null;
-          return build(connection, current);
-        }, 'REPEATABLE READ'), now));
-      return answer(reusable ? cached.data : null);
-    }
-    const value = await build(client, snapshot);
-    return answer(await storeScope(store, key, target, value, cached));
+    const current = await select(client);
+    const same = digest(current.identity) === key;
+    if (same && matches && cached.metadata.revision === current.revision)
+      return {snapshot: current, value: cached.data};
+    const value = await build(client, current);
+    if (same) await storeScope(store, key, target, value, cached);
+    return {snapshot: current, value};
   }, 'REPEATABLE READ');
 }
 

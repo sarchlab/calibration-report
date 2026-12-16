@@ -294,7 +294,7 @@ Because the functions accept only `data.json` shapes and the role has only `EXEC
 
 ### Device attempts
 
-Netlify automatically applies `netlify/database/migrations/0007_device_attempts.sql` after 0006 on the production deploy triggered by merging to the production branch. No data mapping runs as part of that deploy. This adds a nullable pair of columns on `cr.runs` and an optional overload for `cr_ingest`.
+The production deploy triggered by a merge automatically applies `0007_device_attempts.sql` followed by `0008_validate_device_attempts.sql`. Neither migration maps historical data. Migration 0007 adds nullable columns on `cr.runs` and an optional overload for `cr_ingest`. Migration 0008 validates report, progress and identity before insertion and keeps device attempts in their original project, even when that project is `unassigned`. The five-argument writer may still assign an untagged legacy row to a project. Keep previously applied migrations unchanged and add subsequent changes in a new file, as described in [Netlify’s migration guidance](https://docs.netlify.com/build/data-and-storage/netlify-database/troubleshooting/#migration-modified-after-being-applied).
 
 ```sql
 SELECT cr.open_run(attempt_key, report, benchmarks, progress, project, logical_run, device);

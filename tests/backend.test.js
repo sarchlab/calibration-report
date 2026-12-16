@@ -242,10 +242,41 @@ describe.skipIf(!dsn)('hosted backend', () => {
     await put('mgpusim.pre-launch', example.data.slice(0, 3));
     await sql(launchMigration);
     await sql(readFileSync(new URL('../netlify/database/migrations/0007_device_attempts.sql', import.meta.url), 'utf8'));
+    await call('open_run', 'before-0008', example.report, example.benchmarks,
+      example.progress, 'unassigned', 'study', 'Atlas');
+    await sql(readFileSync(new URL('../netlify/database/migrations/0008_validate_device_attempts.sql', import.meta.url), 'utf8'));
   });
   afterAll(() => pool?.end());
 
   describe('project catalog', () => {
+    it('preserves 0007 identities and both writer grants while allowing legacy assignment', async () => {
+      const client = await pool.connect();
+      const args = [example.report, example.benchmarks, example.progress].map((v) => JSON.stringify(v));
+      await open('unassigned-legacy');
+      const before = await runOf('before-0008');
+      try {
+        await client.query('SET ROLE cr_ingest');
+        const query = (key, rest) => client.query(
+          `SELECT cr.open_run($1, $2, $3, $4, ${rest})`, [key, ...args],
+        );
+        await query('before-0008', "'unassigned', 'study', 'Atlas'");
+        await expect(query('before-0008', "'mgpusim'")).rejects.toThrow(/belongs to another project/);
+        await query('unassigned-legacy', "'mgpusim'");
+      } finally {
+        await client.query('RESET ROLE');
+        client.release();
+      }
+      expect(await runOf('before-0008')).toEqual(before);
+      expect((await runOf('unassigned-legacy')).project_key).toBe('mgpusim');
+      const functions = await sql(`SELECT pronargs, proacl::text AS grants FROM pg_proc
+        WHERE pronamespace = 'cr'::regnamespace AND proname = 'open_run' AND pronargs IN (5,7)`);
+      expect(functions.rows).toHaveLength(2);
+      for (const {grants} of functions.rows) {
+        expect(grants).toContain('cr_ingest=X');
+        expect(grants).not.toMatch(/[{,]=X/);
+      }
+    });
+
     it('backfills known runs, keeps four-argument clients working and enforces project ownership', async () => {
       expect((await runOf('mgpusim.pre-migration')).project_key).toBe('mgpusim');
       await open('old-project-client');
@@ -400,12 +431,99 @@ describe.skipIf(!dsn)('hosted backend', () => {
       }
     });
 
+    it('rejects malformed device identities with field-specific ingest errors', async () => {
+      for (const [project, logical, device, message] of [
+        ['unknown', 'valid', 'Atlas', 'unknown project'],
+        ['devices', 'valid', null, 'logical_run and device'],
+        ['devices', null, 'Atlas', 'logical_run and device'],
+        ['devices', '../invalid', 'Atlas', 'logical_run must'],
+        ['devices', 'x'.repeat(201), 'Atlas', 'logical_run must'],
+        ['devices', 'valid', '  ', 'device must'],
+        ['devices', 'valid', 'é'.repeat(101), 'device must'],
+        ['devices', 'valid', 'A\nB', 'device must'],
+      ]) {
+        const opened = call('open_run', 'invalid-identity', report, {work: nwBenchmark},
+          example.progress, project, logical, device);
+        await expect(opened).rejects.toMatchObject({code: '22023', message: expect.stringContaining(message)});
+      }
+      expect(await runOf('invalid-identity')).toBeUndefined();
+    });
+
     it('validates before binding an attempt with malformed report or progress', async () => {
       const open = (metadata, progress) => call('open_run', 'invalid-attempt', metadata,
         {work: nwBenchmark}, progress, 'devices', 'invalid', 'A');
       await expect(open({...report, title: undefined}, {})).rejects.toMatchObject({code: '22023'});
       await expect(open(report, [])).rejects.toMatchObject({code: '22023'});
       expect(await runOf('invalid-attempt')).toBeUndefined();
+    });
+
+    it('does not publish an older snapshot over a newer synchronous projection', async () => {
+      await openAttempt('racing-A', 'A', 'racing');
+      await put('racing-A', [point(10, 12)]);
+      const blobs = memoryStore();
+      const load = async (store) => {
+        const request = new Request('http://localhost/api/v1/runs/racing/summary?project=devices');
+        const res = await handleApi(request, {pool, store, env: {SUMMARY_MIN_INTERVAL: 0}});
+        expect(res.status).toBe(200);
+        return (await res.json()).summary;
+      };
+      // Interleave a second write and read between the original reader's
+      // membership lookup and its first Blob read.
+      const interleaved = {
+        ...blobs,
+        async getWithMetadata(...args) {
+          await put('racing-A', [{...point(25, 27), x: 101}]);
+          expect((await load(blobs)).count).toBe(2);
+          return blobs.getWithMetadata(...args);
+        },
+      };
+      const result = await load(interleaved);
+      expect(Array.from(blobs.entries.values())[0].data.count).toBe(2);
+      expect(result.count).toBe(2);
+    });
+
+    it('drops a queued projection when its device membership changes before the lease', async () => {
+      await openAttempt('queued-A', 'A', 'queued');
+      await put('queued-A', [point(10, 12)]);
+      const blobs = memoryStore();
+      const store = {
+        ...blobs,
+        async getWithMetadata(key, options) {
+          if (key.includes('/lease/')) await openAttempt('queued-B', 'B', 'queued');
+          return blobs.getWithMetadata(key, options);
+        },
+      };
+      const work = [];
+      const request = new Request('http://localhost/api/v1/runs/queued/stats?project=devices');
+      const res = await handleApi(request, {pool, store, waitUntil: (p) => work.push(p)});
+      expect((await res.json()).pending).toBe(true);
+      await Promise.all(work);
+      expect(Array.from(blobs.entries.keys()).filter((key) => !key.includes('/lease/'))).toEqual([]);
+      expect((await runOf('queued-B')).device_key).toBe('B');
+    });
+
+    it('keeps one Program sum across two cursor batches and all Kernel observations', async () => {
+      const key = 'long-case';
+      await openAttempt(key, 'A', key);
+      await put(key, [point(2, 3)]);
+      const attempt = await runOf(key);
+      // Bulk-load 8,192 more calls of the same launch series.
+      await sql(`WITH added AS (
+          INSERT INTO cr.points (plot_id, group_id, benchmark_id, x, launch)
+          SELECT id, group_id, benchmark_id, 100, idx FROM cr.plots
+          CROSS JOIN generate_series(2, 8193) idx WHERE run_id = $1
+          RETURNING id, benchmark_id
+        )
+        INSERT INTO cr.observations (point_id, benchmark_id, series_id, in_values, value)
+        SELECT added.id, added.benchmark_id, s.id, true, CASE WHEN s.key = 'hw' THEN 2 ELSE 3 END
+        FROM added JOIN cr.series s ON s.benchmark_id = added.benchmark_id`, [attempt.id]);
+      await finish(key);
+      const {summary} = await read('', 'summary', key);
+      const physical = await get('runs/' + key + '/summary?level=program&rid=' + attempt.id);
+      expect(summary.count).toBe(1);
+      expect(summary.stats).toEqual(physical.stats);
+      expect(decodeSamples(summary).pairs[0]).toMatchObject({actual: 8193 * 2, prediction: 8193 * 3});
+      expect((await get('runs/' + key + '/stats?project=devices')).summary.count).toBe(8193);
     });
 
     it('leases cold cards, throttles active snapshots, and bypasses the throttle at completion', async () => {

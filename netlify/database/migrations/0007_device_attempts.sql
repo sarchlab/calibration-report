@@ -22,8 +22,6 @@ BEGIN
   IF logical_run IS NULL OR device IS NULL THEN
     PERFORM cr.fail('logical_run and device are required together');
   END IF;
-  PERFORM cr.check_report(report);
-  PERFORM cr.check_progress(progress);
   -- Bind only on insertion. A replay or a concurrent opener must present
   -- the same identity, and a legacy run cannot be claimed by a new writer.
   INSERT INTO cr.runs (key, title, description, progress, project_key, logical_run, device_key)
