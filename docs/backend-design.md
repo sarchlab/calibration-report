@@ -4,7 +4,7 @@ Status: partially implemented. A vertical slice is built:
 - the migration (`netlify/database/migrations/0001_calibration_reports.sql`) with the `cr` schema, the four ingest functions, and the `cr_ingest` role;
 - the Python writer and importer (`clients/python/calibration_report_writer.py`);
 - the read Functions (`netlify/functions/api.mjs`, `netlify/lib/api.js`) with the Blobs summary cache;
-- the hosted viewer (`site/Hosted.jsx`): a project list at `/` when built with `VITE_HOSTED=1`, `?project=KEY` for its runs, and `?run=KEY` for a run.
+- the hosted viewer (`site/Hosted.jsx`): a project list at `/` when built with `VITE_HOSTED=1`, `?project=KEY` for its runs, `?run=KEY` for a physical run, and `?project=KEY&run=LOGICAL` for a grouped run.
 - live point progress in the summary (`point_progress`) and a browser-built CSV download in the hosted viewer (`site/csv.js`).
 - `/pairs` (§5 Pairs): every comparison of a scope, paged and cached like the summary, which expanded hosted summary charts load on their first zoom or pan to draw zoomed views at full density (§6).
 - `/stats` (§5 Stats): the about 1 KB a project page's run card shows, projected from the cached overview summary, which a cold run answers as pending while it is computed in the background (§6).
@@ -291,6 +291,37 @@ The design accepts these costs of having no write API:
 Because the functions accept only `data.json` shapes and the role has only `EXECUTE`, the coupling is no wider than a write API's.
 
 ## 5. Read API
+
+### Device attempts
+
+Apply `netlify/database/migrations/0007_device_attempts.sql` after 0006. This adds a nullable pair of columns on `cr.runs` and an optional overload for `cr_ingest`.
+
+```sql
+SELECT cr.open_run(attempt_key, report, benchmarks, progress, project, logical_run, device);
+```
+
+The first four arguments retain their existing types. The last three are text. The project must exist. The logical key follows the physical key’s URL grammar within the project. Device names are case sensitive, nonblank and at most 200 bytes. A device attempt can reopen with its original identity while writable. A different tuple for the same key is rejected. Each retry that must remain distinct gets a new physical key. A success is a physical row finalized with `cr.finish_run(..., 'completed', ...)`. The greatest such row id wins, even if an older job finishes later.
+
+No mapping is inferred from names, dates or groups. A database owner who has verified the project, physical key and intended identity can opt in one historical row as follows. Inspect the returned row before committing. This changes only membership. It leaves the original key, measurements, state, revision and physical links intact.
+
+```sql
+BEGIN;
+UPDATE cr.runs SET logical_run = 'study-4', device_key = 'Atlas'
+ WHERE project_key = 'example' AND key = 'existing-physical-key'
+   AND logical_run IS NULL AND device_key IS NULL
+ RETURNING id, key, project_key, logical_run, device_key, state;
+-- After checking the intended row, COMMIT. Otherwise ROLLBACK.
+```
+
+`GET /api/v1/runs?project=KEY` retains the flat `runs` list and adds `project_runs`. Each grouped entry exposes its `devices` with the latest attempt, the result used for measurements and the attempt used for progress. The homepage counts grouped runs once. Legacy project cards can request explicit groups via repeated `group` on the physical `/stats` endpoint. These projections bypass the physical cache so arbitrary subsets work even above six groups. The physical manifest adds `logical_run` and `device_key` for mapped attempts. Plot, launch, CSV and point URLs continue to use physical keys and ids.
+
+Use `/api/v1/runs/{logical_run}/{stats|summary|pairs}?project=KEY` for the grouped view. Repeat `device` and `group` to select keys. Supply `level=program` for configuration totals, or `level=kernel` for launches. The viewer defaults to Program. Statistics default to the headline groups for each device and include whole-run progress. Summary and pairs default to all groups. An explicit group filter counts the selected devices’ reported work in those groups. Declared but unwritten work can only be counted when all groups of an attempt are included.
+
+A summary returns `{project, run, summary}`. Device groups carry the source device, original group key and physical attempt key as a fourth entry. Plot tuples include the source axis metadata for point details. With multiple devices, `summary.speedup` holds a scatter sample, the baseline and exact statistics as defined in the [viewer guide](../README.md#device-attempts-in-hosted-reports). Pass `baseline=DEVICE` to override the first selected device. For zoom, `pairs` pages all observations or, with `chart=speedup`, all matched ratios. Continue with the previous page’s `next` as `offset` and its opaque `revision`. A changed snapshot returns 503 so the client can restart.
+
+Grouped responses always recheck membership under repeatable read. The cache key covers the project, logical run, selected device/group identities, chart type, baseline and level. The revision covers each contributing measurement and progress attempt id and revision. A completed attempt can acquire a newer sibling, so logical URLs remain revalidated. Cold project statistics use the same comparison and ranking functions as charts and omit the chart samples and weighted distribution. Program accumulation streams launch batches through the same accumulator used for physical reports.
+
+### Physical reports
 
 Every endpoint is a Netlify Function under `/api/v1/` that returns JSON. `v1` is the format version: a constant in `site/model.js` shared by the Functions and the viewer, bumped whenever `buildSummary` or any response shape changes. A change to the summary alone bumps `SUMMARY_FORMAT` (same file; now `12`; `2` added `point_progress`, `3` chose the CDF's `log` ignoring exact matches, `4` added the samples' `launch` and the plots' kernel, `5` added `weighted`, `6` ordered its benchmarks by decreasing error, `7` replaced its series dots with a box plot per benchmark, `8` made the box over launches and added their count, `9` added `weighted_top` and each benchmark's counts beyond the trimmed axis, `10` added each unit's `pearson` and the ranks of its scatter sample, `measured_rank` and `simulated_rank`; `/pairs` likewise has `PAIRS_FORMAT`, now `2`) instead: the viewer sends it as `format=` on summary requests, so an immutable completed-run summary of an older format is never reused from the browser cache, and it is part of the summary cache key. The Function rejects another `format` with `400` and serves the current one when `format` is absent. Plot pages work the same way with `PLOTS_FORMAT` (now `4`; `2` paged charts and added `chart`, `3` added launch-ordinal charts, `4` sums launches into rows, adds `kernel`, `totals`, `promote` and `raw`, and removes launch-group and launch-ordinal charts), except that `format` is required: a request without it comes from an older viewer whose offsets count plots, so it also gets `400`. The manifest needs no marker because it is never cached (its chart counts changed meaning in the same step). Data requests carry `rid=<run id>` from the manifest (optional for `/stats`, whose answer names it). When a request reaches the database, the Function returns `409` if `rid` is not the current id of `key` (the run was deleted and imported again).
 

@@ -239,7 +239,7 @@ function layout(data, width, height, scale) {
 // `fill`, as large as the expanded overlay's plot area. Each column is one
 // link to its benchmark; `onNavigate` runs when one is followed. `anchor`
 // is the chart's own fragment, `scale` the axis (errorAxis).
-function WeightedPlot({program, data, groupName, named, theme, anchor, scale, fill = false, onNavigate = null}) {
+function WeightedPlot({program, data, benchmarkHref, groupName, named, theme, anchor, scale, fill = false, onNavigate = null}) {
   const {ref, width, height: room} = useElementSize();
   // The overlay leaves room for a sideways scrollbar.
   const height = fill ? Math.max(H, room - 16) : H;
@@ -365,14 +365,14 @@ function WeightedPlot({program, data, groupName, named, theme, anchor, scale, fi
               <a
                 key={columnKey(column)}
                 className="weighted-column"
-                href={'#' + benchmarkAnchor(column.group, column.benchmark)}
+                href={benchmarkHref?.(column) ?? '#' + benchmarkAnchor(column.group, column.benchmark)}
                 aria-label={
                   prefix(column) + displayName(column.benchmark) + ': ' + formatError(column.error) + ' over ' +
                   column.count + ' series'
                 }
                 onClick={(event) => {
                   // A modified click opens the link elsewhere: this tab stays.
-                  if (event.defaultPrevented || event.button !== 0 || event.metaKey ||
+                  if (benchmarkHref || event.defaultPrevented || event.button !== 0 || event.metaKey ||
                       event.ctrlKey || event.shiftKey || event.altKey)
                     return;
                   // As "Show in chart": the fragment first names this chart,
@@ -474,6 +474,7 @@ export function WeightedChart({
   top = null,
   count,
   groupName,
+  benchmarkHref,
   named = false,
   scope,
   theme,
@@ -569,7 +570,7 @@ export function WeightedChart({
       )}
     </ul>
   );
-  const plot = {program, data, groupName, named, theme, anchor, scale};
+  const plot = {program, data, benchmarkHref, groupName, named, theme, anchor, scale};
   return (
     <Paper component="figure" className="card report-anchor weighted-chart" id={anchor} withBorder radius="md" p="md">
       <figcaption className="linked-heading">

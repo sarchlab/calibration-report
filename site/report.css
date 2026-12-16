@@ -205,6 +205,13 @@ a { color: var(--link); text-underline-offset: 3px; }
   .progress-legend { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
+.device-filters { margin-bottom: 20px; }
+.device-filters .overview-groups { align-items: center; }
+.device-filters .overview-groups strong { min-width: 70px; font-size: 13px; }
+.device-details { display: flex; gap: 10px 18px; flex-wrap: wrap; margin-bottom: 18px; }
+.device-details > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; overflow-wrap: anywhere; }
+.baseline { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; }
+.baseline .mantine-NativeSelect-root { min-width: 0; max-width: 185px; }
 .overview-groups { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
 .report-level { gap: 10px; margin: 10px 0 12px; font-size: 13px; }
 .overview-groups button { height: auto; min-height: 30px; max-width: 100%; }

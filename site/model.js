@@ -819,6 +819,19 @@ export function runStatus({state, updated_at}, now = Date.now()) {
   const idle = now - new Date(updated_at).getTime();
   return idle < RUN_IDLE_MS ? {status: 'running', ended: null} : {status: 'finished', ended: 'stale'};
 }
+// Show the status of the selected progress attempts. A recently finished
+// device cannot make an idle sibling look live.
+export function deviceStatus(devices) {
+  const attempts = devices.map((d) => d.progress);
+  const active = attempts.filter((a) => a.status === 'running');
+  const failed = attempts.filter((a) => a.ended === 'failed');
+  const idle = attempts.filter((a) => a.ended === 'stale');
+  const relevant = [active, failed, idle, attempts].find((list) => list.length);
+  const {state, status, ended, updated_at} = relevant.reduce((a, b) =>
+    new Date(a.updated_at) > new Date(b.updated_at) ? a : b);
+  return {state, status, ended, updated_at};
+}
+
 // The tooltip of a run's status badge: how a finished run ended, or when a
 // running one last wrote; null without the fields to say.
 export function runStatusTitle({status, ended, updated_at}) {
@@ -1149,15 +1162,15 @@ function sampleSummary(pairs, units, limits) {
     if (!samples.has(pair)) samples.set(pair, samples.size);
     return samples.get(pair);
   };
-  const byError = [...pairs].sort((a, b) => a.signedError - b.signedError);
+  const byError = limits.scurve ? [...pairs].sort((a, b) => a.signedError - b.signedError) : [];
   const scurve = {sample: [], rank: []};
   for (const i of spaced(byError.length, limits.scurve)) {
     scurve.sample.push(add(byError[i]));
     scurve.rank.push(i + 1);
   }
-  const byAbsolute = [...pairs].sort(
+  const byAbsolute = limits.cdf ? [...pairs].sort(
     (a, b) => Math.abs(a.signedError) - Math.abs(b.signedError),
-  );
+  ) : [];
   const cdf = {sample: [], rank: []};
   for (const i of spaced(byAbsolute.length, limits.cdf)) {
     cdf.sample.push(add(byAbsolute[i]));
@@ -1201,16 +1214,12 @@ function sampleSummary(pairs, units, limits) {
 // (comparisonPairs, relabeled in a multi-group Overview), `pairOf(pair)` (its
 // index into `pairList.list`), and the series, benchmark and group tables.
 // buildSummary and buildPairs share it, so both define "paired" once.
-function scopePairs({rows, benchmarks, groups, overview}) {
+function scopePairs({rows, benchmarks, groups, overview, comparisons, series}) {
   const groupIndex = new Map(groups.map(([, key], i) => [key, i]));
-  const base = comparisonPairs(rows, benchmarks);
-  const pairs = relabelPairs(
-    base,
-    overview,
-    (key) => groups[groupIndex.get(key)][2],
-  );
-  const relabeled = pairs !== base;
-  const position = new Map(pairs.map((pair, i) => [pair, i]));
+  const pairs = comparisons ?? comparisonPairs(rows, benchmarks);
+  // The decoder builds the relabeled legend from this table. Keep one
+  // entry per curve instead of copying and relabeling every observation.
+  const relabeled = !!overview && pairs.some((pair) => pair.group !== pairs[0].group);
   const indexer = (make) => {
     const keys = new Map();
     const list = [];
@@ -1226,23 +1235,25 @@ function scopePairs({rows, benchmarks, groups, overview}) {
     };
   };
   const benchmarkList = indexer((key) => key);
-  const seriesList = indexer((key, benchmark) => {
-    const {name, unit} = benchmarks[benchmark].values[key];
+  // Role-tagged series keys are unique within a physical attempt. The same
+  // key on a second device may have a different unit or display name.
+  const seriesList = indexer((_, key, point) => {
+    const {name, unit} = (series ?? (point.meta ?? benchmarks[point.benchmark]).values)[key];
     return [key, name, unit];
   });
-  const pairList = indexer((key, i) => {
-    const [reference, simulated] = JSON.parse(base[i].id);
-    const benchmark = base[i].point.benchmark;
+  const pairList = indexer((key, pair) => {
+    const [reference, simulated] = JSON.parse(pair.id);
+    const point = pair.point;
+    const index = (id) => seriesList.of(JSON.stringify([point.device, id]), id, point);
     return [
-      relabeled ? groupIndex.get(base[i].group) : null,
-      seriesList.of(reference, benchmark),
-      seriesList.of(simulated, benchmark),
+      relabeled ? groupIndex.get(pair.group) : null,
+      index(reference),
+      index(simulated),
     ];
   });
-  const pairOf = (pair) => {
-    const i = position.get(pair);
-    return pairList.of(pair.id, i);
-  };
+  const pairOf = (pair) => pairList.of(
+    relabeled ? groupIndex.get(pair.group) + '/' + pair.id : pair.id, pair,
+  );
   pairs.forEach(pairOf);
   // Columns of `chosen` comparisons, with each one's plot in `plots`: its
   // group and benchmark indices, parameters and launch kernel (null for
@@ -1258,6 +1269,9 @@ function scopePairs({rows, benchmarks, groups, overview}) {
           benchmarkList.of(point.benchmark),
           point.non_scaling_params ?? null,
           point.launch?.kernel ?? null,
+          // Device summaries carry the axes of the sampled plot. Its
+          // originating attempt may use a different benchmark declaration.
+          ...(point.meta ? [{scaling_param: point.meta.scaling_param, params: point.meta.params}] : []),
         ];
       samples.plot.push(point.plot);
       samples.x.push(point.x);
@@ -1271,14 +1285,15 @@ function scopePairs({rows, benchmarks, groups, overview}) {
   return {pairs, relabeled, seriesList, benchmarkList, pairList, columns, groupIndex};
 }
 
-// Every comparison of one scope (same input as buildSummary) in the
-// summary's encoding: `samples` columns hold all of them in comparisonPairs
-// order, and `plots` every plot they name. The read API pages it as
-// `/pairs` for zoomed summary charts.
-export function buildPairs(input) {
+// Comparison columns for /pairs and, with a limit, a scatter-only sample
+// for the cross-device chart. The same encoder preserves zoom identity.
+export function buildPairs(input, scatterLimit = null) {
   const {pairs, relabeled, seriesList, benchmarkList, pairList, columns} =
     scopePairs(input);
-  const {plots, samples} = columns(pairs);
+  const chosen = scatterLimit === null ? pairs : sampleSummary(
+    pairs, Map.groupBy(pairs, (pair) => pair.unit), {scurve: 0, cdf: 0, scatter: scatterLimit},
+  ).samples;
+  const {plots, samples} = columns(chosen);
   return {
     count: pairs.length,
     relabeled,
@@ -1421,7 +1436,7 @@ export function sampleDecoder(summary) {
   });
   const pair = (i) => {
     const info = legend[samples.pair[i]];
-    const [group, benchmark, params, kernel] = plots[samples.plot[i]];
+    const [group, benchmark, params, kernel, axes] = plots[samples.plot[i]];
     const actual = samples.actual[i];
     const prediction = samples.prediction[i];
     const point = {
@@ -1432,6 +1447,14 @@ export function sampleDecoder(summary) {
       ...(kernel !== null && {launch: {kernel, index: samples.launch[i]}}),
       values: {[info.referenceKey]: actual, [info.simulatedKey]: prediction},
     };
+    if (axes) {
+      const [, reference, simulated] = summary.pairs[samples.pair[i]];
+      point.device = groups[group][3].device;
+      point.meta = {...axes, values: {
+        [info.referenceKey]: {name: series[reference][1], unit: info.unit, role: 'hardware_measurement'},
+        [info.simulatedKey]: {name: series[simulated][1], unit: info.unit, role: 'simulator_output'},
+      }};
+    }
     return {
       point,
       // The id of the point's plot, exact where decoded parameters are not.
@@ -1546,8 +1569,15 @@ export function programParams(params) {
 // Sum before pairing. A missing result invalidates only the affected series.
 // Keep one actual plot id per configuration for the hosted viewer.
 export function programRows(rows) {
+  const sums = programAccumulator();
+  for (const row of rows) sums.add(row);
+  return sums.rows();
+}
+
+// Also consumed a batch at a time by the hosted device reader.
+export function programAccumulator() {
   const cases = new Map();
-  for (const row of rows) {
+  function add(row) {
     const params = programParams(row.non_scaling_params);
     // Hosted rows have an exact PostgreSQL parameter-set id. Preserve it
     // even for distinct integer parameters that round to the same JS number.
@@ -1558,12 +1588,14 @@ export function programRows(rows) {
     if (row.launch || params !== row.non_scaling_params) one.launchCount++;
     one.sum.add(row);
   }
-  return Array.from(cases.values(), ({first, params, sum, launchCount}) => {
+  const rows = () => Array.from(cases.values(), ({first, params, sum, launchCount}) => {
     const {values, statuses} = sum.row();
     return {
       group: first.group, benchmark: first.benchmark, x: first.x, launchCount,
       non_scaling_params: params, values, ...(statuses && {statuses}),
+      ...(first.fixed !== undefined && {fixed: first.fixed}),
       ...(first.plot != null && {plot: first.programId ?? first.plot, series: first.programId ?? plotKey(params)}),
     };
   });
+  return {add, rows};
 }

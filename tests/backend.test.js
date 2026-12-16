@@ -241,6 +241,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
     await open('mgpusim.pre-launch');
     await put('mgpusim.pre-launch', example.data.slice(0, 3));
     await sql(launchMigration);
+    await sql(readFileSync(new URL('../netlify/database/migrations/0007_device_attempts.sql', import.meta.url), 'utf8'));
   });
   afterAll(() => pool?.end());
 
@@ -265,6 +266,170 @@ describe.skipIf(!dsn)('hosted backend', () => {
         project: {key: 'poros', name: 'Poros'}, runs: [{key: 'explicit-project'}],
       });
       expect(await get('runs/explicit-project')).toMatchObject({project: {key: 'poros', name: 'Poros'}});
+    });
+  });
+
+  describe('logical device runs', () => {
+    const store = memoryStore();
+    const get = async (path) => {
+      const res = await handleApi(new Request('http://localhost/api/v1/' + path), {pool, store});
+      const value = await res.json();
+      expect(res.status, value.error).toBe(200);
+      return value;
+    };
+    const report = {
+      title: 'Trial', description: '', live: true,
+      groups: {core: {name: 'Core', headline: true}, extra: {name: 'Extra'}},
+    };
+    const openAttempt = (key, device, logical = 'trial', bench = nwBenchmark) =>
+      call('open_run', key, report, {work: bench}, {total: 1, completed: 0, running: 1},
+        'devices', logical, device);
+    const finish = (key, state = 'completed') => call('finish_run', key, state, null);
+    const point = (hw, sim, index = 1, group = 'core') => ({
+      group, benchmark: 'work', x: 100, non_scaling_params: {penalty: 2},
+      launch: {kernel: 'main', index}, values: {hw, sim},
+    });
+    const read = (options = '', endpoint = 'summary', key = 'trial') =>
+      get('runs/' + key + '/' + endpoint + '?project=devices&level=program' + options);
+
+    beforeAll(async () => {
+      await sql("INSERT INTO cr.projects VALUES ('devices', 'Devices')");
+      for (const [device, hw, sim] of [['A', 6, 8], ['B', 3, 2], ['C', 6, 4]]) {
+        const key = 'attempt-' + device;
+        await openAttempt(key, device);
+        await openAttempt(key, device);
+        await expect(openAttempt(key, 'wrong')).rejects.toThrow(/different project/);
+        await expect(openAttempt(key, device, 'wrong')).rejects.toThrow(/different project/);
+        await put(key, [point(hw, sim), point(hw, sim, 2), point(hw, sim, 1, 'extra')]);
+        await finish(key);
+      }
+    });
+
+    it('keeps physical URLs, resolves one project run, and aggregates all selected observations', async () => {
+      expect(await get('projects')).toContainEqual({key: 'devices', name: 'Devices', runs: 1});
+      const page = await get('runs?project=devices');
+      expect(page.runs).toHaveLength(3);
+      expect(page.project_runs.map((r) => r.key)).toEqual(['trial']);
+      expect(await get('runs/attempt-A')).toMatchObject({logical_run: 'trial', device_key: 'A'});
+      expect((await read('', 'stats')).summary).toMatchObject({
+        count: 3, program_progress: {completed: 6}, point_progress: {completed: 9},
+      });
+      const {summary} = await read();
+      expect(summary.count).toBe(6);
+      expect(summary.speedup.count).toBe(4);
+      expect(decodeSamples(summary).pairs.map((p) => p.point.device)).toEqual(
+        expect.arrayContaining(['A', 'B', 'C']));
+      const selected = (await read('&device=A&group=core')).summary;
+      expect(selected.count).toBe(1);
+      expect(selected.speedup).toBeUndefined();
+      expect(selected.program_progress.completed).toBe(1);
+      expect(decodeSamples(selected).pairs[0]).toMatchObject({actual: 12, prediction: 16});
+    });
+
+    it('matches complete workloads, reverses ratios, and keeps full zoom data at the same revision', async () => {
+      const {summary} = await read('&group=core');
+      expect(summary.speedup.stats).toEqual([
+        ['Mean symmetric error', '100.00%'], ['Max symmetric error', '100.00%'], ['Direction accuracy', '50.00% (1/2)'],
+      ]);
+      expect(decodeSamples(summary.speedup).pairs).toMatchObject([
+        {actual: 2, prediction: 4, point: {device: 'B'}},
+        {actual: 1, prediction: 2, point: {device: 'C'}},
+      ]);
+      const zoom = await read('&group=core&chart=speedup', 'pairs');
+      expect(zoom.revision).toBe(summary.revision);
+      expect(decodeSamples(zoom)).toEqual(decodeSamples(summary.speedup));
+      const reversed = (await read('&device=A&device=B&baseline=B&group=core')).summary.speedup;
+      expect(decodeSamples(reversed).pairs[0]).toMatchObject({actual: 0.5, prediction: 0.25});
+      const kernel = await get('runs/trial/summary?project=devices&group=core');
+      expect(kernel.summary).toMatchObject({count: 6, speedup: {count: 4}});
+    });
+
+    it('keeps a successful result through a new live, stale and failed attempt, then replaces it on success', async () => {
+      const current = async () => (await read('&device=A&group=core')).summary;
+      await openAttempt('retry', 'A');
+      await put('retry', [point(30, null)]);
+      const live = await current();
+      expect(live.count).toBe(1);
+      expect(live.program_progress.queued).toBe(1);
+      await sql("UPDATE cr.runs SET updated_at = now() - interval '25 hours' WHERE key = 'retry'");
+      expect((await current()).program_progress.completed).toBe(1);
+      await finish('retry', 'failed');
+      expect((await current()).count).toBe(1);
+      await openAttempt('retry-old', 'A');
+      await openAttempt('retry-new', 'A');
+      await put('retry-old', [point(100, 400)]);
+      await put('retry-new', [point(50, 60)]);
+      await finish('retry-new');
+      await finish('retry-old');
+      expect(decodeSamples(await current()).pairs[0]).toMatchObject({actual: 50, prediction: 60});
+      expect((await get('runs/attempt-A')).state).toBe('completed');
+    });
+
+    it('projects explicit legacy group subsets without growing the physical summary cache', async () => {
+      const key = 'legacy-filtered';
+      const groups = Object.fromEntries(['core', 'extra', 'a', 'b', 'c', 'd', 'e']
+        .map((name) => [name, {name}]));
+      await call('open_run', key, {...report, groups}, {work: nwBenchmark},
+        {total: 2, completed: 0, running: 1}, 'devices');
+      await put(key, [point(12, 14), point(18, 40, 1, 'extra')]);
+      const before = store.entries.size;
+      const stats = await get('runs/' + key + '/stats?level=program&group=core&group=a');
+      expect(stats.summary).toMatchObject({count: 1, program_progress: {completed: 1}});
+      expect(store.entries.size).toBe(before);
+    });
+
+    it('opts in legacy keys only through explicit owner mapping while preserving old clients', async () => {
+      const key = 'legacy-attempt';
+      const openLegacy = () => call('open_run', key, report, {work: nwBenchmark},
+        {total: 1, completed: 0, running: 1}, 'devices');
+      await openLegacy();
+      const before = await get('runs/' + key);
+      await expect(openAttempt(key, 'board', 'mapped')).rejects.toThrow(/different project/);
+      await sql(`UPDATE cr.runs SET logical_run = 'mapped', device_key = 'board'
+        WHERE project_key = 'devices' AND key = $1 AND logical_run IS NULL`, [key]);
+      await openLegacy();
+      await put(key, [point(10, 20)]);
+      await finish(key);
+      await expect(openLegacy()).rejects.toThrow(/completed/);
+      expect((await get('runs/' + key)).id).toBe(before.id);
+      expect((await read('', 'summary', 'mapped')).summary.count).toBe(1);
+    });
+
+    it('matches group keys across labels, but separates units, kernel names and launch indices', async () => {
+      for (const device of ['A', 'B', 'C', 'D', 'E']) {
+        const key = 'identity-' + device;
+        const metadata = structuredClone(report);
+        metadata.groups.core.name = device + ' workload';
+        const work = structuredClone(nwBenchmark);
+        if (device === 'C') work.values.hw.unit = work.values.sim.unit = 'ms';
+        await call('open_run', key, metadata, {work}, {total: 1, completed: 0, running: 1},
+          'devices', 'identity', device);
+        const row = point(20, 30, device === 'D' ? 2 : 1);
+        if (device === 'E') row.launch.kernel = 'other';
+        await put(key, [row]);
+        await finish(key);
+      }
+      const {summary} = await get('runs/identity/summary?project=devices');
+      expect(summary.count).toBe(5);
+      expect(summary.speedup.count).toBe(1);
+      expect(decodeSamples(summary.speedup).pairs[0].point.device).toBe('B');
+      expect((await read('', 'summary', 'identity')).summary.speedup.count).toBe(3);
+    });
+
+    it('excludes incomplete programs, distinct exact fixed values and different axis units', async () => {
+      for (const device of ['A', 'B', 'C', 'D']) {
+        const key = 'match-' + device;
+        const benchmark = structuredClone(nwBenchmark);
+        if (device === 'C') benchmark.params.n.unit = 'bytes';
+        await openAttempt(key, device, 'match', benchmark);
+        const points = [point(20, 30), point(20, device === 'D' ? null : 30, 2)];
+        await call('put_points', key, JSON.stringify(points).replaceAll('"penalty":2',
+          device === 'B' ? '"penalty":9007199254740993' : '"penalty":9007199254740992'), null);
+        await finish(key);
+      }
+      expect((await read('', 'summary', 'match')).summary).toMatchObject({count: 3, speedup: {count: 0}});
+      const kernel = await get('runs/match/summary?project=devices');
+      expect(kernel.summary).toMatchObject({count: 7, speedup: {count: 1}});
     });
   });
 

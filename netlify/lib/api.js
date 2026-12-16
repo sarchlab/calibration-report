@@ -1,6 +1,8 @@
 // Read API of hosted reports (docs/backend-design.md §5). Platform-free: the
 // Netlify Function passes a pg-compatible pool and a Netlify Blobs store, and
 // tests pass their own.
+import {createHash} from 'node:crypto';
+import {appendDevice, deviceRun, deviceStats, projectRuns, selectedGroups, speedups} from './devices.js';
 import {
   API_VERSION,
   KERNEL_LAUNCH_LIMIT,
@@ -11,6 +13,7 @@ import {
   SUMMARY_FORMAT,
   runStatus,
   buildPairs,
+  programAccumulator,
   programRows,
   totalStats,
   mergeErrorTotals,
@@ -18,6 +21,7 @@ import {
   addPointErrors,
   canonicalScope,
   defaultGroups,
+  deviceStatus,
   isVisibleRow,
   launchAccumulator,
   mergeUnitTotals,
@@ -132,7 +136,8 @@ async function runGroups(client, runId) {
 
 async function listProjects(pool) {
   const projects = await read(pool, (client) =>
-    rows(client, `SELECT p.key, p.name, count(r.id)::int AS runs
+    rows(client, `SELECT p.key, p.name, (count(DISTINCT r.logical_run) +
+             count(r.id) FILTER (WHERE r.logical_run IS NULL))::int AS runs
       FROM cr.projects p LEFT JOIN cr.runs r ON r.project_key = p.key
       GROUP BY p.key, p.name
       HAVING p.key <> 'unassigned' OR count(r.id) > 0
@@ -141,21 +146,34 @@ async function listProjects(pool) {
   return json(projects);
 }
 
+// The flat list remains available to old API consumers and to physical
+// attempt links. A project also exposes the corresponding logical runs.
+async function attemptRows(client, project, now, logical = null) {
+  const attempts = await rows(client,
+    `SELECT r.id, r.key, r.title, r.short_label, r.logical_run, r.device_key,
+            r.state, r.progress, r.updated_at, r.revision,
+            (SELECT json_agg(json_build_object('id', g.id, 'key', g.key,
+                'name', g.name, 'headline', g.headline) ORDER BY g.id)
+             FROM cr.groups g WHERE g.run_id = r.id) AS groups
+     FROM cr.runs r WHERE ($1::text IS NULL OR r.project_key = $1)
+       AND ($2::text IS NULL OR r.logical_run = $2)
+     ORDER BY r.created_at DESC, r.id DESC`, [project, logical]);
+  return attempts.map((run) => ({
+    ...run, id: Number(run.id), revision: Number(run.revision),
+    groups: run.groups ?? [], ...runStatus(run, now),
+  }));
+}
+
 async function listRuns(pool, project, now) {
   return read(pool, async (client) => {
     const [item] = project === null ? [] : await rows(
       client, 'SELECT key, name FROM cr.projects WHERE key = $1', [project],
     );
     if (project !== null && !item) throw new HttpError(404, 'Unknown project');
-    const runs = await rows(
-      client,
-      `SELECT key, title, short_label, state, progress, updated_at FROM cr.runs
-       WHERE ($1::text IS NULL OR project_key = $1)
-       ORDER BY created_at DESC, id DESC`,
-      [project],
-    );
-    const shown = runs.map((run) => ({...run, ...runStatus(run, now())}));
-    return json(item ? {project: item, runs: shown} : shown);
+    const timestamp = now();
+    const runs = await attemptRows(client, project, timestamp);
+    if (!item) return json(runs);
+    return json({project: item, runs, project_runs: projectRuns(runs)});
   });
 }
 
@@ -166,6 +184,7 @@ async function manifest(pool, key, now) {
       const [run] = await rows(
         client,
         `SELECT r.id, r.title, r.description, r.state, r.progress, r.revision, r.updated_at,
+                r.logical_run, r.device_key,
                 p.key AS project_key, p.name AS project_name
          FROM cr.runs r JOIN cr.projects p ON p.key = r.project_key WHERE r.key = $1`,
         [key],
@@ -255,6 +274,7 @@ async function manifest(pool, key, now) {
         ...shown,
         updated_at: run.updated_at,
         project: {key: run.project_key, name: run.project_name},
+        ...(run.logical_run && {logical_run: run.logical_run, device_key: run.device_key}),
         report: {
           title: run.title,
           description: run.description,
@@ -336,16 +356,16 @@ function nonNegativeInteger(value, fallback, name) {
 // [parameters without it, kernel, parameter]. Numbers drop their scale,
 // since JSONB equality ignores it, so equivalent charts have one text
 // whichever plot supplies it.
-function chartToken(promote) {
-  const exact = (params) => `coalesce((
+const exactParams = (params) => `coalesce((
     SELECT jsonb_object_agg(key, CASE WHEN jsonb_typeof(value) = 'number'
       THEN to_jsonb(trim_scale(value::numeric)) ELSE value END)
     FROM jsonb_each(${params})
   ), '{}'::jsonb)`;
+function chartToken(promote) {
   return promote
-    ? `jsonb_build_array(${exact('params - $3::text')}, kernel, $3::text)`
-    : `CASE WHEN kernel IS NULL THEN ${exact('params')}
-       ELSE jsonb_build_array(${exact('params')}, kernel) END`;
+    ? `jsonb_build_array(${exactParams('params - $3::text')}, kernel, $3::text)`
+    : `CASE WHEN kernel IS NULL THEN ${exactParams('params')}
+       ELSE jsonb_build_array(${exactParams('params')}, kernel) END`;
 }
 
 // A `point` token: [plot id, x], a non-negative safe integer and a finite
@@ -810,7 +830,7 @@ async function launchPage(pool, key, query, plot, x) {
 // counted totals. Every
 // scope's summary carries the whole run's progress, so the progress card
 // does not change with tabs.
-async function runProgress(client, run, groups) {
+async function runProgress(client, run, groups, includeUnwritten = true) {
   const empty = () => ({total: 0, completed: 0, running: 0, failed: 0, queued: 0});
   const point_progress = empty();
   const program_progress = empty();
@@ -843,6 +863,7 @@ async function runProgress(client, run, groups) {
     progress[status] = n;
     progress.total += n;
   }
+  if (!includeUnwritten) return {point_progress, program_progress};
   const [{points, total}] = await rows(
     client,
     "SELECT progress -> 'points' AS points, progress -> 'total' AS total FROM cr.runs WHERE id = $1",
@@ -898,6 +919,13 @@ async function readScope(client, run, requested, scope, program, includeAlternat
   const groups = all
     .filter(({id}) => current.ids.has(id))
     .map(({id, key, name}) => [id, key, name]);
+  const needPrograms = program || (includeAlternate && groups.length === 1);
+  return {all, input: await readInput(client, run, groups, needPrograms)};
+}
+
+// Physical attempts own their declarations and launch sums. Device comparisons
+// also need the axis units and exact fixed values, before JS rounds numbers.
+async function readInput(client, run, groups, needPrograms, device = false) {
   const series = await rows(
     client,
     `SELECT b.id AS benchmark_id, b.key AS benchmark, s.key, s.name, s.unit, s.role
@@ -912,8 +940,15 @@ async function readScope(client, run, requested, scope, program, includeAlternat
     benchmarks[benchmark] ??= {values: Object.create(null)};
     benchmarks[benchmark].values[key] = role ? {name, unit, role} : {name, unit};
   }
+  if (device) {
+    for (const {benchmark, scaling_param, params} of await rows(client,
+      `SELECT b.key AS benchmark, b.scaling_param,
+              jsonb_object_agg(p.key, jsonb_build_object('unit', p.unit)) AS params
+       FROM cr.benchmarks b JOIN cr.params p ON p.benchmark_id = b.id
+       WHERE b.run_id = $1 GROUP BY b.id`, [run.id]))
+      Object.assign(benchmarks[benchmark], {scaling_param, params});
+  }
   const groupKey = new Map(groups.map(([id, key]) => [String(id), key]));
-  const needPrograms = program || (includeAlternate && groups.length === 1);
   // The kernel of each plot of the scope, and its parameter set: the
   // lowest id among the plots of its group and benchmark with the same
   // parameters, whatever their kernel (a series of weightedAccuracy).
@@ -923,52 +958,64 @@ async function readScope(client, run, requested, scope, program, includeAlternat
         client,
         `SELECT id, kernel,
                 min(id) OVER (PARTITION BY group_id, benchmark_id, params) AS series
+                ${device ? `, ${exactParams(needPrograms ? programParamsSQL : 'params')}::text AS fixed` : ''}
+                ${device && !needPrograms ? ', params' : ''}
                 ${needPrograms ? `, params, min(id) OVER (
                   PARTITION BY group_id, benchmark_id, ${programParamsSQL}) AS program_id` : ''}
          FROM cr.plots WHERE group_id = ANY ($1::bigint[])`,
         [groups.map(([id]) => id)],
       )
-    ).map(({id, kernel, params, series, program_id}) => [
-      String(id), {kernel, params, series: Number(series), programId: Number(program_id)},
+    ).map(({id, kernel, params, series, program_id, fixed}) => [
+      String(id), {kernel, params, series: Number(series), programId: Number(program_id), fixed},
     ]),
   );
   // One row per point: the values of its role-tagged series.
-  const points = await rows(
-    client,
-    `SELECT p.group_id, p.benchmark_id, p.plot_id, p.x, p.launch,
+  const sql = `SELECT p.group_id, p.benchmark_id, p.plot_id, p.x, p.launch,
             array_agg(s.key ORDER BY s.id) FILTER (WHERE s.role IS NOT NULL) AS keys,
-            array_agg(o.value ORDER BY s.id) FILTER (WHERE s.role IS NOT NULL) AS vals
+            array_agg(${device ? 'CASE WHEN o.state IS NULL THEN o.value END' : 'o.value'}
+              ORDER BY s.id) FILTER (WHERE s.role IS NOT NULL) AS vals
      FROM cr.points p
      LEFT JOIN cr.observations o ON o.point_id = p.id
      LEFT JOIN cr.series s ON s.id = o.series_id
      WHERE p.group_id = ANY ($1::bigint[])
        ${needPrograms ? '' : 'AND s.role IS NOT NULL AND o.value IS NOT NULL'}
-     GROUP BY p.id ORDER BY p.id`,
-    [groups.map(([id]) => id)],
-  );
-  return {
-    all,
-    input: {
-      rows: points.map((point) => ({
-        ...(needPrograms && {
-          non_scaling_params: plots.get(String(point.plot_id)).params,
-          programId: plots.get(String(point.plot_id)).programId,
-        }),
-        group: groupKey.get(String(point.group_id)),
-        benchmark: benchmarkKey.get(String(point.benchmark_id)),
-        plot: Number(point.plot_id),
-        series: plots.get(String(point.plot_id)).series,
-        x: point.x,
-        ...(point.launch !== null && {
-          launch: {kernel: plots.get(String(point.plot_id)).kernel, index: point.launch},
-        }),
-        values: Object.fromEntries((point.keys ?? []).map((k, i) => [k, point.vals[i]])),
-      })),
-      benchmarks,
-      groups,
-      overview: groups.length > 1,
-    },
+     GROUP BY p.id ORDER BY p.id`;
+  const ids = [groups.map(([id]) => id)];
+  const decode = (point) => {
+    const plot = plots.get(String(point.plot_id));
+    return {
+      ...(device && {fixed: plot.fixed}),
+      ...((needPrograms || device) && {non_scaling_params: plot.params, programId: plot.programId}),
+      group: groupKey.get(String(point.group_id)),
+      benchmark: benchmarkKey.get(String(point.benchmark_id)),
+      plot: Number(point.plot_id),
+      series: plot.series,
+      x: point.x,
+      ...(point.launch !== null && {launch: {kernel: plot.kernel, index: point.launch}}),
+      values: Object.fromEntries((point.keys ?? []).map((k, i) => [k, point.vals[i]])),
+    };
   };
+  const input = {benchmarks, groups, overview: groups.length > 1};
+  if (!device) return {...input, rows: (await rows(client, sql, ids)).map(decode)};
+
+  return {...input, batches: deviceBatches(client, sql, ids, decode, needPrograms)};
+}
+
+// Bound the raw points retained while pooling large attempts. Each
+// Kernel batch can be paired immediately. Program waits for every call
+// of this device. The transaction closes the cursor on any exception.
+async function* deviceBatches(client, sql, ids, decode, program) {
+  const programs = program ? programAccumulator() : null;
+  await client.query('DECLARE device_points NO SCROLL CURSOR FOR ' + sql, ids);
+  for (;;) {
+    const batch = await rows(client, 'FETCH 8192 FROM device_points');
+    if (!batch.length) break;
+    if (programs) {
+      for (const point of batch) programs.add(decode(point));
+    } else yield batch.map(decode);
+  }
+  await client.query('CLOSE device_points');
+  if (programs) yield programs.rows();
 }
 
 // Fills `plots[id][2]` with each plot's non_scaling_params, reading only the
@@ -1395,6 +1442,26 @@ async function statsResponse(pool, store, key, query, env, now, waitUntil) {
   };
   const run = await runRow(given);
   const rid = String(run.id);
+  // Legacy project filters may select more groups than a physical run
+  // can cache. Project just the requested statistics without creating an
+  // unbounded set of physical summary cache entries.
+  if (query.has('group')) return read(pool, async (client) => {
+    const current = await currentRun(client, key, rid);
+    const all = await runGroups(client, current.id);
+    const selected = query.getAll('group');
+    const groups = all.filter((group) => selected.includes(group.key));
+    if (!groups.length) throw new HttpError(404, 'Unknown group');
+    const data = await readInput(client, current, groups.map((g) => [g.id, g.key, g.name]),
+      query.get('level') === 'program', true);
+    const input = {groups: [], comparisons: []};
+    await appendDevice(input, {key}, data, true);
+    const progress = await runProgress(client, current, groups, groups.length === all.length);
+    return json({
+      rid: current.id, key, revision: current.revision, state: current.state,
+      ...runStatus(current, now()), updated_at: current.updated_at, group_keys: all.map((g) => g.key),
+      summary: {...deviceStats(input), ...progress, revision: current.revision, computed_at: new Date(now()).toISOString()},
+    });
+  }, 'REPEATABLE READ');
   const {value: summary, run: judged, groups} = await cachedScope({
     ...summaryCache({pool, store, key, rid, requested: 'overview', env, now, waitUntil, program: query.get('level') === 'program'}),
     pending: true,
@@ -1470,6 +1537,109 @@ async function pairsResponse(pool, store, key, query, env, now) {
   return json(page, {immutable: page.state === 'completed'});
 }
 
+const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+async function deviceProgress(client, devices, selected) {
+  const result = {};
+  for (const {progress} of devices) {
+    const groups = selectedGroups(progress, selected, false);
+    const counts = await runProgress(client, progress, groups, groups.length === progress.groups.length);
+    for (const [level, totals] of Object.entries(counts)) {
+      result[level] ??= {};
+      for (const [state, n] of Object.entries(totals))
+        result[level][state] = (result[level][state] ?? 0) + n;
+    }
+  }
+  return result;
+}
+
+function deviceSummary(input, speed, envelope) {
+  const sample = buildSummary(input);
+  for (let limits = summaryLimits; ; limits = halve(limits)) {
+    const summary = {...sample(limits), ...envelope};
+    if (speed) summary.speedup = {
+      ...buildPairs(speed, limits.scatter), baseline: speed.baseline, stats: speed.stats,
+    };
+    if (byteLength(summary) <= SUMMARY_MAX_BYTES) return summary;
+    if (!Object.values(limits).some(Boolean)) throw new HttpError(500, 'Summary over budget');
+  }
+}
+
+// Resolve retries, measurements, and progress in one repeatable snapshot.
+// Physical records can be immutable. A logical URL can gain a new attempt
+// even after every device completed, so always re-resolve its membership.
+async function deviceResponse(pool, store, key, resource, query, env, now) {
+  const project = query.get('project');
+  const stats = resource === 'stats';
+  const pairs = resource === 'pairs';
+  const program = query.get('level') === 'program';
+  const requested = query.getAll('device');
+  const selected = query.getAll('group');
+  const offset = nonNegativeInteger(query.get('offset'), 0, 'offset');
+  const timestamp = now();
+  return read(pool, async (client) => {
+    const attempts = await attemptRows(client, project, timestamp, key);
+    if (!attempts.length) throw new HttpError(404, 'Unknown logical run');
+    const run = deviceRun(attempts);
+    const devices = run.devices.filter((d) => !requested.length || requested.includes(d.key));
+    if (!devices.length) throw new HttpError(404, 'Unknown device');
+    const baseline = !stats && devices.length > 1 && (!pairs || query.get('chart') === 'speedup')
+      ? (devices.find((d) => d.key === query.get('baseline')) ?? devices[0]).key : null;
+    const sources = devices.filter((d) => d.result).map(({key: device, result}) => ({
+      device, result, key: result.key,
+      groups: selectedGroups(result, selected, stats).map(({id, key, name}) => [id, key, name]),
+    }));
+    // Only actual members enter cache keys. The revision covers both the
+    // successful results and any newer progress being shown. One record
+    // per selection is replaced as the devices advance.
+    const revision = digest(devices.map(({result, progress}) =>
+      [result?.id, result?.revision, progress.id, progress.revision]));
+    const selection = [project, key, resource, program, baseline,
+      sources.map(({device, groups}) => [device, groups.map(([id]) => id)]),
+      devices.map(({progress}) => selectedGroups(progress, selected, false).map((g) => g.id))];
+    const cacheKey = API_VERSION + '/devices/' + digest([SUMMARY_FORMAT, PAIRS_FORMAT, ...selection]);
+    const cached = await store.getWithMetadata(cacheKey, {type: 'json'});
+    let value = cached?.metadata.revision === revision ? cached.data : null;
+    if (pairs && offset && query.get('revision') !== revision)
+      throw new HttpError(503, 'The run changed; start over');
+    if (!value) {
+      const input = {overview: true, groups: [], comparisons: []};
+      for (const source of sources) {
+        const data = await readInput(client, source.result, source.groups, program, true);
+        await appendDevice(input, source, data, stats);
+      }
+      const speed = baseline && speedups(input, baseline);
+      if (pairs) {
+        const pages = pairPages(buildPairs(speed || input), {revision, key}, PAGE_BYTES,
+          Number(env.PAIRS_MAX_BYTES ?? PAIRS_MAX_BYTES));
+        value = pages ? {pages} : {too_large: true};
+      } else {
+        const progress = await deviceProgress(client, devices, selected);
+        const envelope = {revision, computed_at: new Date(timestamp).toISOString(), ...progress};
+        value = stats ? {...deviceStats(input), ...envelope}
+          : deviceSummary(input, speed, envelope);
+      }
+      await store.setJSON(cacheKey, value, {
+        metadata: {revision}, ...(cached ? {onlyIfMatch: cached.etag} : {onlyIfNew: true}),
+      });
+    }
+    if (pairs) {
+      if (value.too_large) throw new HttpError(413, 'Full data too large; the summary keeps its sample');
+      const page = value.pages.find((page) => page.offset === offset);
+      if (!page) throw new HttpError(400, 'Invalid offset');
+      return json(page);
+    }
+    if (stats) return json({
+      key, rid: run.id, revision, poll: true, ...deviceStatus(devices),
+      group_keys: sources.flatMap(({device, result}) =>
+        result.groups.map((g) => JSON.stringify([device, g.key]))),
+      summary: value,
+    });
+    const [item] = await rows(client, 'SELECT key, name FROM cr.projects WHERE key = $1', [project]);
+    return json({project: item, run, summary: value});
+  }, 'REPEATABLE READ');
+}
+
 export async function handleApi(
   request,
   {pool, store, env = {}, now = () => Date.now(), waitUntil = null},
@@ -1496,6 +1666,8 @@ export async function handleApi(
     if (parts.length === 0) return await listRuns(pool, query.get('project'), now);
     const [key, resource, ...rest] = parts;
     if (resource === undefined) return await manifest(pool, key, now);
+    if (query.has('project') && !rest.length && ['summary', 'stats', 'pairs'].includes(resource))
+      return await deviceResponse(pool, store, key, resource, query, env, now);
     if (resource === 'summary' && rest.length === 0)
       return await summaryResponse(pool, store, key, query, env, now, waitUntil);
     if (resource === 'stats' && rest.length === 0)

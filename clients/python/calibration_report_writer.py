@@ -92,6 +92,8 @@ class Writer:
         run_key,
         *,
         project=None,
+        logical_run=None,
+        device=None,
         batch_points=BATCH_POINTS,
         flush_seconds=FLUSH_SECONDS,
         heartbeat_seconds=HEARTBEAT_SECONDS,
@@ -100,6 +102,10 @@ class Writer:
     ):
         self.run_key = run_key
         self.project = project
+        self.logical_run = logical_run
+        self.device = device
+        if (logical_run is not None or device is not None) and None in (project, logical_run, device):
+            raise ValueError("a device attempt requires project, logical_run and device")
         self._connection = connection or _Connection(dsn)
         self._batch_points = batch_points
         self._flush_seconds = flush_seconds
@@ -134,7 +140,12 @@ class Writer:
     def open(self, report, benchmarks, progress):
         with self._lock:
             args = (self.run_key, Json(report), Json(benchmarks), Json(progress))
-            if self.project is None:
+            if self.device is not None:
+                self._connection.call(
+                    "SELECT cr.open_run(%s, %s, %s, %s, %s, %s, %s)",
+                    (*args, self.project, self.logical_run, self.device),
+                )
+            elif self.project is None:
                 self._connection.call("SELECT cr.open_run(%s, %s, %s, %s)", args)
             else:
                 self._connection.call(
@@ -251,12 +262,14 @@ def _check_envelope(data):
         raise ReportFileError("data must be an array")
 
 
-def import_report(dsn, path, run_key, live=False, batch_points=BATCH_POINTS, *, project=None):
+def import_report(dsn, path, run_key, live=False, batch_points=BATCH_POINTS, *,
+                  project=None, logical_run=None, device=None):
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
     _check_envelope(data)  # before open_run creates the run
     writer = Writer(
-        dsn, run_key, project=project, batch_points=batch_points,
+        dsn, run_key, project=project, logical_run=logical_run, device=device,
+        batch_points=batch_points,
         flush_seconds=0, heartbeat_seconds=0,
     )
     with writer:
@@ -274,6 +287,8 @@ def main(argv=None):
     importer.add_argument("file")
     importer.add_argument("--run", required=True, help="run key")
     importer.add_argument("--project", help="project key, for example mgpusim")
+    importer.add_argument("--logical-run", help="project-local run shared by device attempts")
+    importer.add_argument("--device", help="stable device name within the project")
     importer.add_argument("--live", action="store_true", help="leave the run running")
     importer.add_argument(
         "--dsn",
@@ -284,7 +299,8 @@ def main(argv=None):
     if not args.dsn:
         parser.error("--dsn or CALIBRATION_REPORT_DSN is required")
     try:
-        import_report(args.dsn, args.file, args.run, live=args.live, project=args.project)
+        import_report(args.dsn, args.file, args.run, live=args.live, project=args.project,
+                      logical_run=args.logical_run, device=args.device)
     except psycopg.Error as error:
         parser.exit(1, "import failed: %s\n" % (error.diag.message_primary or error))
     except (ValueError, OSError) as error:  # file envelope and JSON syntax errors

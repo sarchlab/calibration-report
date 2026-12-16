@@ -7,6 +7,7 @@ import {panView, pinchView, wheelFactor, zoomView} from './zoom.js';
 import {visibleCDF, visibleRank, visibleRanked, visibleScatter} from './resample.js';
 import {
   correlationStats,
+  decodeSamples,
   displayName,
   displayUnit,
   errorPercentiles,
@@ -1263,6 +1264,53 @@ function RankScatter({scope, pairs, unit, colors, theme, exact, legend, loadPair
     </div>
   );
 }
+const curveColor = (theme, index) =>
+  theme.palette[index] ?? `hsl(${(index * 137.508) % 360} 62% 48%)`;
+
+function Speedup({chart, theme, devices, select, loadPairs, revision}) {
+  const anchor = summaryAnchor(null, 'speedup');
+  const {close} = usePoints();
+  const colors = useMemo(() => new Map(
+    devices.filter((key) => key !== chart.baseline).map((key, i) => [key, {
+      name: key, color: curveColor(theme, i),
+    }]),
+  ), [devices, chart.baseline, theme]);
+  const spec = useMemo(() => ({
+    kind: 'scatter', speedup: true, baseline: chart.baseline, colors, unit: '×', log: true,
+    pairs: decodeSamples(chart).pairs,
+  }), [chart, colors]);
+  const full = useFullData(loadPairs, revision, spec, scatterShown);
+  const legend = <Legend curves={[...colors.values()]} />;
+  const controls = (
+    <label className="baseline">Baseline
+      <NativeSelect size="xs" value={chart.baseline} data={devices}
+        onChange={(event) => {close(); select(event.currentTarget.value);}} />
+    </label>
+  );
+  return (
+    <Paper component="figure" className="card report-anchor" id={anchor} withBorder radius="md" p="md">
+      <figcaption>Cross-device speedup</figcaption>
+      {chart.count ? (
+        <>
+          <SummaryChart spec={spec} theme={theme} anchor={anchor} title="Cross-device speedup"
+            legend={legend} controls={controls} fullData={full} />
+          {legend}
+          <SampleNote shown={spec.pairs.length} count={chart.count} />
+          <PlotDetails entries={chart.stats} count={chart.count}>
+            <p>{chart.count.toLocaleString()} matched comparisons · baseline / target on both axes.</p>
+            <p>The dashed line marks equal speedups. A tie at 1× agrees only with another tie.</p>
+          </PlotDetails>
+        </>
+      ) : (
+        <>
+          {controls}
+          <p className="muted">No shared, complete measurements for this baseline.</p>
+        </>
+      )}
+    </Paper>
+  );
+}
+
 function SampleNote({shown, count}) {
   if (shown >= count) return null;
   return (
@@ -1312,6 +1360,8 @@ export function Summary({
   program = false,
   pairs: sourcePairs,
   summary,
+  speedup,
+  benchmarkHref,
   loadPairs,
   scope,
   groups,
@@ -1326,7 +1376,7 @@ export function Summary({
       for (const curve of curves)
         if (!colors.has(curve.id))
           colors.set(curve.id, {
-            color: theme.palette[colors.size % theme.palette.length],
+            color: curveColor(theme, colors.size),
             name: curve.name,
           });
       return colors;
@@ -1427,7 +1477,10 @@ export function Summary({
   const cdfFull = useFullData(loadPairs, summary?.revision, cdfSpec, cdfShown);
   const {close} = usePoints();
   const groupName = useCallback((key) => groups[key]?.name ?? key, [groups]);
-  if (!count) return null;
+  const speedupChart = speedup && summary?.speedup && (
+    <Speedup {...speedup} chart={summary.speedup} theme={theme} revision={summary.revision} />
+  );
+  if (!count) return speedupChart || null;
   const legend = <Legend curves={[...colors.values()]} />;
   const rankedAnchor = summaryAnchor(scope, 'scurve');
   const cdfAnchor = summaryAnchor(scope, 'cdf');
@@ -1573,8 +1626,9 @@ export function Summary({
             />
           ))}
         </Paper>
+        {speedupChart}
         {model.weighted.groups.length > 0 && (
-          <WeightedChart program={program}
+          <WeightedChart program={program} benchmarkHref={benchmarkHref}
             data={model.weighted.groups}
             top={model.weighted.top}
             preferences={preferences}
