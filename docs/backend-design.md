@@ -294,7 +294,7 @@ Because the functions accept only `data.json` shapes and the role has only `EXEC
 
 ### Device attempts
 
-Apply `netlify/database/migrations/0007_device_attempts.sql` after 0006. This adds a nullable pair of columns on `cr.runs` and an optional overload for `cr_ingest`.
+Netlify automatically applies `netlify/database/migrations/0007_device_attempts.sql` after 0006 on the production deploy triggered by merging to the production branch. No data mapping runs as part of that deploy. This adds a nullable pair of columns on `cr.runs` and an optional overload for `cr_ingest`.
 
 ```sql
 SELECT cr.open_run(attempt_key, report, benchmarks, progress, project, logical_run, device);
@@ -313,13 +313,15 @@ UPDATE cr.runs SET logical_run = 'study-4', device_key = 'Atlas'
 -- After checking the intended row, COMMIT. Otherwise ROLLBACK.
 ```
 
-`GET /api/v1/runs?project=KEY` retains the flat `runs` list and adds `project_runs`. Each grouped entry exposes its `devices` with the latest attempt, the result used for measurements and the attempt used for progress. The homepage counts grouped runs once. Legacy project cards can request explicit groups via repeated `group` on the physical `/stats` endpoint. These projections bypass the physical cache so arbitrary subsets work even above six groups. The physical manifest adds `logical_run` and `device_key` for mapped attempts. Plot, launch, CSV and point URLs continue to use physical keys and ids.
+`GET /api/v1/runs?project=KEY` retains the flat `runs` list and adds `project_runs`. Each grouped entry exposes its `devices` with the latest attempt, the result used for measurements and the attempt used for progress. The homepage counts grouped runs once. Legacy project cards can request explicit groups via repeated `group` on the physical `/stats` endpoint. These projections use the bounded projection cache so arbitrary subsets work even above six groups. The physical manifest adds `logical_run` and `device_key` for mapped attempts. Plot, launch, CSV and point URLs continue to use physical keys and ids.
 
 Use `/api/v1/runs/{logical_run}/{stats|summary|pairs}?project=KEY` for the grouped view. Repeat `device` and `group` to select keys. Supply `level=program` for configuration totals, or `level=kernel` for launches. The viewer defaults to Program. Statistics default to the headline groups for each device and include whole-run progress. Summary and pairs default to all groups. An explicit group filter counts the selected devices’ reported work in those groups. Declared but unwritten work can only be counted when all groups of an attempt are included.
 
 A summary returns `{project, run, summary}`. Device groups carry the source device, original group key and physical attempt key as a fourth entry. Plot tuples include the source axis metadata for point details. With multiple devices, `summary.speedup` holds a scatter sample, the baseline and exact statistics as defined in the [viewer guide](../README.md#device-attempts-in-hosted-reports). Pass `baseline=DEVICE` to override the first selected device. For zoom, `pairs` pages all observations or, with `chart=speedup`, all matched ratios. Continue with the previous page’s `next` as `offset` and its opaque `revision`. A changed snapshot returns 503 so the client can restart.
 
-Grouped responses always recheck membership under repeatable read. The cache key covers the project, logical run, selected device/group identities, chart type, baseline and level. The revision covers each contributing measurement and progress attempt id and revision. A completed attempt can acquire a newer sibling, so logical URLs remain revalidated. Cold project statistics use the same comparison and ranking functions as charts and omit the chart samples and weighted distribution. Program accumulation streams launch batches through the same accumulator used for physical reports.
+Grouped responses always recheck membership under repeatable read. The latest attempt is labeled partial until the first completed attempt, including when it fails or goes idle. Numeric observations retain the physical viewer’s pairing semantics. Status controls progress separately. The cache key covers the project, logical run, selected device/group identities, chart type, baseline and level. The revision covers each contributing measurement and progress attempt id and revision. A completed attempt can acquire a newer sibling, so logical URLs remain revalidated.
+
+Each run, resource and level has at most 256 cache slots. The first byte of the selection hash chooses a slot. Only a full digest match can serve data, so collisions cause misses. While actively polling the same attempts, summaries and card projections may trail by the summary refresh interval. With platform background execution, cold cards answer pending and due updates share the existing lease. Attempt changes, completion, and zoom pages require current data. Cold project statistics use the same comparison and ranking functions as charts and omit the chart samples and weighted distribution. Program accumulation streams launch batches through the same accumulator used for physical reports.
 
 ### Physical reports
 

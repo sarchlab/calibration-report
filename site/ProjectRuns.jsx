@@ -106,7 +106,8 @@ export function RunCard({run, stats, program = true}) {
           <RunStatusBadge run={withRunStatus(run)} />
         </div>
         <span className="muted run-meta">
-          {run.key}{run.devices && ' · ' + run.devices.map((d) => d.key).join(', ')} · started {started ? new Date(started).toLocaleString() : '—'} · updated{' '}
+          {run.key}{run.devices && ' · ' + run.devices.map(({key, result}) =>
+            result.state === 'completed' ? key : key + ' (partial, ' + (result.ended ?? 'running') + ')').join(', ')} · started {started ? new Date(started).toLocaleString() : '—'} · updated{' '}
           {new Date(run.updated_at).toLocaleString()}
         </span>
       </div>

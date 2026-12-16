@@ -125,21 +125,20 @@ const isStale = (manifest) =>
 // its loading placeholder; a timer armed on the first pending answer gives
 // up after STATS_PENDING_MS, aborting a request in flight, and failed
 // requests other than 404 and 409 are retried until then), or while they
-// trail a live run's revision (the card shows them meanwhile). Polling
-// stops when they catch up or the run stops or goes quiet.
+// trail a live run's revision. On projects with live listing updates,
+// follow each active card until that run stops or goes quiet.
 const STATS_CONCURRENCY = 4;
 // A request that has not answered by then is aborted and counts as failed.
 export const STATS_REQUEST_MS = 30_000;
 export const STATS_PENDING_MS = 3 * 60_000;
-const trails = (body) =>
-  (body.poll || body.summary.revision < body.revision) && body.state === 'running' && !isStale(body);
-function useRunStats(runs, program) {
+const needsStatsPoll = (body, followLive) =>
+  (followLive || body.summary.revision < body.revision) && body.state === 'running' && !isStale(body);
+function useRunStats(runs, program, followLive) {
   const [stats, setStats] = useState(() => new Map());
   // A project poll may update the header while a costly cold computation
   // is in flight. Restart the queue only when its jobs change.
   const jobs = JSON.stringify(runs.map((run) => ({
     key: run.href, path: runPath(run.key), query: run.statsQuery, id: run.id,
-    ...(!run.devices && {revision: run.revision}),
   })));
   useEffect(() => {
     const controller = new AbortController();
@@ -207,7 +206,7 @@ function useRunStats(runs, program) {
         settle(job);
         job.shown = body;
         set(job.key, runStats(body.summary, body.group_keys, program));
-        if (trails(body)) again(job);
+        if (needsStatsPoll(body, followLive)) again(job);
       } catch (caught) {
         if (signal.aborted || job.retired) return;
         const e = timedOut ? new Error('request timed out') : caught;
@@ -228,7 +227,7 @@ function useRunStats(runs, program) {
         // A failed poll keeps the statistics shown, and polls on while the
         // run is live.
         if (job.shown) {
-          if (trails(job.shown)) again(job);
+          if (needsStatsPoll(job.shown, followLive)) again(job);
         } else set(job.key, {error: e.message || 'request failed'});
       } finally {
         cancel(timeout);
@@ -252,7 +251,7 @@ function useRunStats(runs, program) {
       controller.abort();
       for (const timer of timers) clearTimeout(timer);
     };
-  }, [jobs, program]);
+  }, [jobs, program, followLive]);
   return stats;
 }
 
@@ -274,7 +273,7 @@ function ProjectRuns({page, filters}) {
         if (devices.length)
           for (const {key} of selected) params.append('device', key);
         if (groups.length) {
-          const available = new Set(selected.flatMap((d) => (d.result ?? d.progress).groups.map((g) => g.key)));
+          const available = new Set(selected.flatMap((d) => d.result.groups.map((g) => g.key)));
           const chosen = groups.filter((key) => available.has(key));
           if (!chosen.length) continue;
           for (const key of chosen) params.append('group', key);
@@ -298,7 +297,7 @@ function ProjectRuns({page, filters}) {
     }
     return listed;
   }, [page, program, query]);
-  const stats = useRunStats(runs, program);
+  const stats = useRunStats(runs, program, !!page.project_runs);
   const trend = useMemo(() => trendRuns(runs, stats), [runs, stats]);
   return (
     <>

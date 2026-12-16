@@ -1,5 +1,5 @@
 import {MantineProvider} from '@mantine/core';
-import {fireEvent, render, screen, waitFor, within} from '@testing-library/react';
+import {act, fireEvent, render, screen, waitFor, within} from '@testing-library/react';
 import {afterEach, expect, test, vi} from 'vitest';
 import {DeviceReport} from '../site/DeviceReport.jsx';
 import {RunList} from '../site/Hosted.jsx';
@@ -15,7 +15,7 @@ const attempts = ['First', 'Second', 'Third'].map((name, i) => ({
   updated_at: new Date(now).toISOString(), progress: {started_at: null},
   groups: [{id: i + 1, key: 'core', name: 'Core', headline: true}, {id: 10 + i, key: 'extra', name: 'Extended'}],
 }));
-const run = deviceRun(attempts, now);
+const run = deviceRun(attempts);
 const legacy = {...attempts[0], title: 'Legacy', key: 'old', logical_run: null, device_key: null};
 
 async function fixture(url) {
@@ -87,8 +87,14 @@ test('device filters remove stale details, change exact totals, expose physical 
   const baseline = screen.getByRole('combobox', {name: 'Baseline'});
   expect(baseline.value).toBe('First');
   expect(screen.getByText('Mean symmetric error')).toBeTruthy();
+  const links = Array.from(document.querySelectorAll('.weighted-column'), (link) => link.getAttribute('href'));
+  expect(links).toHaveLength(3);
+  for (const link of links) expect(link).toMatch(/^\?run=attempt-[0-2]#report-/);
+  const scatter = screen.getByRole('img', {name: /Measured versus predicted values/});
   fireEvent.change(baseline, {target: {value: 'Third'}});
-  expect((await screen.findByRole('combobox', {name: 'Baseline'})).value).toBe('Third');
+  expect(scatter.isConnected).toBe(true);
+  await waitFor(() => expect(baseline.value).toBe('Third'));
+  expect(scatter.isConnected).toBe(true);
   expect(window.location.search).toContain('baseline=Third');
   const chart = screen.getByRole('img', {name: /Measured versus simulated speedup/});
   fireEvent.keyDown(chart, {key: 'Home'});
@@ -111,4 +117,40 @@ test('device filters remove stale details, change exact totals, expose physical 
   click('First');
   await screen.findByText('4 paired measurements');
   expect(screen.getByText('Cross-device speedup')).toBeTruthy();
+});
+
+test('partial and retry links identify the correct attempts without replacing successful measurements', async () => {
+  const partial = {...attempts[0], state: 'failed', ended: 'failed'};
+  const retry = {...attempts[1], id: 5, key: 'retry', state: 'running', status: 'running', ended: null};
+  const updated = deviceRun([partial, attempts[1], retry, attempts[2]]);
+  const payload = await fixture(new URL('http://localhost/?level=program'));
+  vi.stubGlobal('fetch', async () => ({ok: true, json: async () => ({...payload, run: updated})}));
+  render(<MantineProvider env="test"><DeviceReport projectKey="demo" runKey="experiment" /></MantineProvider>);
+  expect(await screen.findByText('Partial results · failed')).toBeTruthy();
+  expect(screen.getByText('Latest attempt · running').getAttribute('href')).toBe('?run=retry');
+  expect(screen.getAllByText('Benchmarks and CSV').map((link) => link.getAttribute('href')))
+    .toEqual(['?run=attempt-0', '?run=attempt-1', '?run=attempt-2']);
+});
+
+test('advancing one physical revision does not restart unrelated card requests', async () => {
+  vi.useFakeTimers({shouldAdvanceTime: true});
+  let revision = 0;
+  const live = {...legacy, id: 10, state: 'running', status: 'running', ended: null};
+  const body = await fixture(new URL('http://localhost/?level=program'));
+  const api = vi.fn(async (path) => {
+    const url = new URL(path, 'http://localhost/');
+    if (url.pathname.endsWith('/runs')) return {ok: true, json: async () => ({
+      project, runs: [live, ...attempts], project_runs: [{...live, revision: ++revision}, run],
+    })};
+    const state = url.pathname.includes('/old/') ? live : run;
+    return {ok: true, json: async () => ({...body, ...state, rid: state.id})};
+  });
+  vi.stubGlobal('fetch', api);
+  render(<MantineProvider env="test"><RunList projectKey="demo" /></MantineProvider>);
+  await screen.findByText('Three devices');
+  await act(async () => vi.advanceTimersByTimeAsync(10_500));
+  const calls = api.mock.calls.map(([path]) => path);
+  expect(revision).toBe(2);
+  expect(calls.filter((path) => path.includes('/old/stats'))).toHaveLength(2);
+  expect(calls.filter((path) => path.includes('/experiment/stats'))).toHaveLength(1);
 });

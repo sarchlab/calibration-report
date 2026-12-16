@@ -1267,7 +1267,7 @@ function RankScatter({scope, pairs, unit, colors, theme, exact, legend, loadPair
 const curveColor = (theme, index) =>
   theme.palette[index] ?? `hsl(${(index * 137.508) % 360} 62% 48%)`;
 
-function Speedup({chart, theme, devices, select, loadPairs, revision}) {
+function Speedup({chart, theme, devices, select, loadPairs, revision, updating}) {
   const anchor = summaryAnchor(null, 'speedup');
   const {close} = usePoints();
   const colors = useMemo(() => new Map(
@@ -1282,8 +1282,8 @@ function Speedup({chart, theme, devices, select, loadPairs, revision}) {
   const full = useFullData(loadPairs, revision, spec, scatterShown);
   const legend = <Legend curves={[...colors.values()]} />;
   const controls = (
-    <label className="baseline">Baseline
-      <NativeSelect size="xs" value={chart.baseline} data={devices}
+    <label className="baseline">{updating ? 'Updating…' : 'Baseline'}
+      <NativeSelect aria-label="Baseline" size="xs" value={chart.baseline} data={devices}
         onChange={(event) => {close(); select(event.currentTarget.value);}} />
     </label>
   );

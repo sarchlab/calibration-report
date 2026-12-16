@@ -57,9 +57,9 @@ export function DeviceFilters({runs, filters, project = false}) {
   };
   for (const run of runs) {
     if (run.devices) {
-      for (const {key, result, progress} of run.devices) {
+      for (const {key, result} of run.devices) {
         devices.set(key, {key, name: key});
-        include((result ?? progress).groups);
+        include(result.groups);
       }
     } else {
       devices.set('', {key: '', name: 'Unspecified'});

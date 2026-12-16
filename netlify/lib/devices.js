@@ -13,7 +13,7 @@ export function deviceRun(attempts) {
     const latest = all[0];
     const success = all.find((a) => a.state === 'completed');
     const active = latest.status === 'running';
-    const result = success ?? (active ? latest : null);
+    const result = success ?? latest;
     const progress = active ? latest : success ?? latest;
     return {key, latest, result, progress};
   }).sort((a, b) => a.key.localeCompare(b.key));
@@ -38,26 +38,27 @@ export function projectRuns(attempts) {
   return runs;
 }
 
+// A projected card only needs these four fields per observation. Both
+// physical and logical cards use this projection on their streamed batches.
+export async function appendStats(comparisons, input) {
+  for await (const batch of input.batches) {
+    for (const {actual, prediction, signedError, unit} of comparisonPairs(batch, input.benchmarks))
+      comparisons.push({actual, prediction, signedError, unit});
+  }
+}
+
 // Reuse the existing chart encoding. Each device/group is a distinct
 // series and weighted column, retaining the physical route for drill-down.
 export async function appendDevice(target, {device, key}, input, statsOnly = false) {
   const groupIds = new Map();
   for (const [id, group, name] of input.groups) {
-    if (device == null) {
-      target.groups.push([id, group, name]);
-      continue;
-    }
     const qualified = JSON.stringify([device, group]);
     groupIds.set(group, qualified);
     target.groups.push([id, qualified, device + ' · ' + name, {device, group, key}]);
   }
+  if (statsOnly) return appendStats(target.comparisons, input);
   for await (const batch of input.batches) {
     for (const pair of comparisonPairs(batch, input.benchmarks)) {
-      if (statsOnly) {
-        const {actual, prediction, signedError, unit} = pair;
-        target.comparisons.push({actual, prediction, signedError, unit});
-        continue;
-      }
       const {group, benchmark, fixed, x, plot, series, launch, non_scaling_params} = pair.point;
       pair.group = groupIds.get(group);
       pair.point = {device, sourceGroup: group, group: pair.group, meta: input.benchmarks[benchmark],

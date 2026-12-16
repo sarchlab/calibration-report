@@ -2,7 +2,7 @@
 // Netlify Function passes a pg-compatible pool and a Netlify Blobs store, and
 // tests pass their own.
 import {createHash} from 'node:crypto';
-import {appendDevice, deviceRun, deviceStats, projectRuns, selectedGroups, speedups} from './devices.js';
+import {appendDevice, appendStats, deviceRun, deviceStats, projectRuns, selectedGroups, speedups} from './devices.js';
 import {
   API_VERSION,
   KERNEL_LAUNCH_LIMIT,
@@ -925,7 +925,8 @@ async function readScope(client, run, requested, scope, program, includeAlternat
 
 // Physical attempts own their declarations and launch sums. Device comparisons
 // also need the axis units and exact fixed values, before JS rounds numbers.
-async function readInput(client, run, groups, needPrograms, device = false) {
+async function readInput(client, run, groups, needPrograms, mode = 'physical') {
+  const device = mode === 'device';
   const series = await rows(
     client,
     `SELECT b.id AS benchmark_id, b.key AS benchmark, s.key, s.name, s.unit, s.role
@@ -972,8 +973,7 @@ async function readInput(client, run, groups, needPrograms, device = false) {
   // One row per point: the values of its role-tagged series.
   const sql = `SELECT p.group_id, p.benchmark_id, p.plot_id, p.x, p.launch,
             array_agg(s.key ORDER BY s.id) FILTER (WHERE s.role IS NOT NULL) AS keys,
-            array_agg(${device ? 'CASE WHEN o.state IS NULL THEN o.value END' : 'o.value'}
-              ORDER BY s.id) FILTER (WHERE s.role IS NOT NULL) AS vals
+            array_agg(o.value ORDER BY s.id) FILTER (WHERE s.role IS NOT NULL) AS vals
      FROM cr.points p
      LEFT JOIN cr.observations o ON o.point_id = p.id
      LEFT JOIN cr.series s ON s.id = o.series_id
@@ -996,15 +996,15 @@ async function readInput(client, run, groups, needPrograms, device = false) {
     };
   };
   const input = {benchmarks, groups, overview: groups.length > 1};
-  if (!device) return {...input, rows: (await rows(client, sql, ids)).map(decode)};
+  if (mode === 'physical') return {...input, rows: (await rows(client, sql, ids)).map(decode)};
 
-  return {...input, batches: deviceBatches(client, sql, ids, decode, needPrograms)};
+  return {...input, batches: comparisonBatches(client, sql, ids, decode, needPrograms)};
 }
 
 // Bound the raw points retained while pooling large attempts. Each
 // Kernel batch can be paired immediately. Program waits for every call
 // of this device. The transaction closes the cursor on any exception.
-async function* deviceBatches(client, sql, ids, decode, program) {
+async function* comparisonBatches(client, sql, ids, decode, program) {
   const programs = program ? programAccumulator() : null;
   await client.query('DECLARE device_points NO SCROLL CURSOR FOR ' + sql, ids);
   for (;;) {
@@ -1231,12 +1231,12 @@ async function storeScope(store, key, target, value, cached) {
     metadata,
     ...(cached ? {onlyIfMatch: cached.etag} : {onlyIfNew: true}),
   });
-  if (!write.modified && value.state === 'completed') {
+  if (!write.modified && value.state === 'completed' && typeof value.revision === 'number') {
     // Another request wrote first: keep a final result, never an older one.
     const stored = await store.getWithMetadata(target, {type: 'json'});
     if (final(stored) && Number(stored.metadata.revision) === value.revision)
       return stored.data;
-    if (stored && Number(stored.metadata.revision) < value.revision)
+    if (stored?.metadata.key === key && Number(stored.metadata.revision) < value.revision)
       await store.setJSON(target, value, {metadata, onlyIfMatch: stored.etag});
   }
   return value;
@@ -1442,26 +1442,8 @@ async function statsResponse(pool, store, key, query, env, now, waitUntil) {
   };
   const run = await runRow(given);
   const rid = String(run.id);
-  // Legacy project filters may select more groups than a physical run
-  // can cache. Project just the requested statistics without creating an
-  // unbounded set of physical summary cache entries.
-  if (query.has('group')) return read(pool, async (client) => {
-    const current = await currentRun(client, key, rid);
-    const all = await runGroups(client, current.id);
-    const selected = query.getAll('group');
-    const groups = all.filter((group) => selected.includes(group.key));
-    if (!groups.length) throw new HttpError(404, 'Unknown group');
-    const data = await readInput(client, current, groups.map((g) => [g.id, g.key, g.name]),
-      query.get('level') === 'program', true);
-    const input = {groups: [], comparisons: []};
-    await appendDevice(input, {key}, data, true);
-    const progress = await runProgress(client, current, groups, groups.length === all.length);
-    return json({
-      rid: current.id, key, revision: current.revision, state: current.state,
-      ...runStatus(current, now()), updated_at: current.updated_at, group_keys: all.map((g) => g.key),
-      summary: {...deviceStats(input), ...progress, revision: current.revision, computed_at: new Date(now()).toISOString()},
-    });
-  }, 'REPEATABLE READ');
+  if (query.has('group'))
+    return filteredStats({pool, store, key, rid, query, env, now, waitUntil});
   const {value: summary, run: judged, groups} = await cachedScope({
     ...summaryCache({pool, store, key, rid, requested: 'overview', env, now, waitUntil, program: query.get('level') === 'program'}),
     pending: true,
@@ -1565,10 +1547,90 @@ function deviceSummary(input, speed, envelope) {
   }
 }
 
-// Resolve retries, measurements, and progress in one repeatable snapshot.
+// Use a fixed set of slots per run, resource and level so arbitrary device
+// and group combinations never create a power set of Blobs. The complete
+// digest is verified on every read. A collision is just a cache miss.
+// Resolve again inside any background transaction; never compute from a
+// stale set of attempts or store it under a different selection.
+async function cachedProjection({pool, store, env, now, waitUntil, owner, resource, select, compute}) {
+  const namespace = digest([SUMMARY_FORMAT, PAIRS_FORMAT, owner, resource]);
+  const interval = Number(env.SUMMARY_MIN_INTERVAL ?? 60) * 1000;
+  const stats = resource === 'stats';
+  const pairs = resource === 'pairs';
+  return read(pool, async (client) => {
+    const snapshot = await select(client);
+    const {status, revision, identity} = snapshot;
+    const key = digest(identity);
+    const target = API_VERSION + '/projections/' + namespace + '/' + key.slice(0, 2);
+    const cached = await store.getWithMetadata(target, {type: 'json'});
+    const matches = cached?.metadata.key === key;
+    const answer = (value) => ({snapshot, value});
+    if (matches && cached.metadata.revision === revision) return answer(cached.data);
+
+    // A new successful attempt, a different selection, and completion
+    // always bypass the interval. Zoom requires an exact revision.
+    const polled = status.status === 'running' &&
+      now() - Date.parse(status.updated_at) <= STALE_MS - POLL_MARGIN_MS;
+    const reusable = !pairs && matches && polled;
+    if (reusable && now() - Date.parse(cached.metadata.computed_at) < interval)
+      return answer(cached.data);
+
+    const build = async (connection, current) => {
+      const computed_at = new Date(now()).toISOString();
+      return {...await compute(connection, current), computed_at, revision: current.revision,
+        state: current.status.state};
+    };
+    if (waitUntil && (stats || reusable)) {
+      waitUntil(refreshScope(store, key, target, cached, () =>
+        read(pool, async (connection) => {
+          const current = await select(connection);
+          if (digest(current.identity) !== key) return null;
+          return build(connection, current);
+        }, 'REPEATABLE READ'), now));
+      return answer(reusable ? cached.data : null);
+    }
+    const value = await build(client, snapshot);
+    return answer(await storeScope(store, key, target, value, cached));
+  }, 'REPEATABLE READ');
+}
+
+// Explicit project filters can exceed the physical summary's subset
+// limit. Read only the card statistics and use the bounded projection
+// cache, leaving the physical summary and pairs cache untouched.
+async function filteredStats({pool, store, key, rid, query, env, now, waitUntil}) {
+  const selected = query.getAll('group');
+  const program = query.get('level') === 'program';
+  const {snapshot, value} = await cachedProjection({
+    pool, store, env, now, waitUntil, owner: ['physical', rid, program], resource: 'stats',
+    async select(client) {
+      const current = await currentRun(client, key, rid);
+      const all = await runGroups(client, current.id);
+      const groups = all.filter((group) => selected.includes(group.key));
+      if (!groups.length) throw new HttpError(404, 'Unknown group');
+      const status = {...current, ...runStatus(current, now())};
+      return {
+        all, groups, status, revision: current.revision,
+        identity: [key, status.state, groups.map((g) => g.id), all.length],
+      };
+    },
+    async compute(client, {status, groups, all}) {
+      const input = await readInput(client, status, groups.map((g) => [g.id, g.key, g.name]),
+        program, 'stats');
+      const comparisons = [];
+      await appendStats(comparisons, input);
+      const progress = await runProgress(client, status, groups, groups.length === all.length);
+      return {...deviceStats({groups: input.groups, comparisons}), ...progress};
+    },
+  });
+  return json({
+    rid: snapshot.status.id, ...snapshot.status, group_keys: snapshot.all.map((g) => g.key),
+    ...(value ? {summary: value} : {pending: true}),
+  });
+}
+
 // Physical records can be immutable. A logical URL can gain a new attempt
 // even after every device completed, so always re-resolve its membership.
-async function deviceResponse(pool, store, key, resource, query, env, now) {
+async function deviceResponse(pool, store, key, resource, query, env, now, waitUntil) {
   const project = query.get('project');
   const stats = resource === 'stats';
   const pairs = resource === 'pairs';
@@ -1576,68 +1638,61 @@ async function deviceResponse(pool, store, key, resource, query, env, now) {
   const requested = query.getAll('device');
   const selected = query.getAll('group');
   const offset = nonNegativeInteger(query.get('offset'), 0, 'offset');
-  const timestamp = now();
-  return read(pool, async (client) => {
-    const attempts = await attemptRows(client, project, timestamp, key);
+  async function select(client) {
+    const attempts = await attemptRows(client, project, now(), key);
     if (!attempts.length) throw new HttpError(404, 'Unknown logical run');
     const run = deviceRun(attempts);
     const devices = run.devices.filter((d) => !requested.length || requested.includes(d.key));
     if (!devices.length) throw new HttpError(404, 'Unknown device');
     const baseline = !stats && devices.length > 1 && (!pairs || query.get('chart') === 'speedup')
       ? (devices.find((d) => d.key === query.get('baseline')) ?? devices[0]).key : null;
-    const sources = devices.filter((d) => d.result).map(({key: device, result}) => ({
+    const sources = devices.map(({key: device, result}) => ({
       device, result, key: result.key,
       groups: selectedGroups(result, selected, stats).map(({id, key, name}) => [id, key, name]),
     }));
-    // Only actual members enter cache keys. The revision covers both the
-    // successful results and any newer progress being shown. One record
-    // per selection is replaced as the devices advance.
     const revision = digest(devices.map(({result, progress}) =>
-      [result?.id, result?.revision, progress.id, progress.revision]));
-    const selection = [project, key, resource, program, baseline,
-      sources.map(({device, groups}) => [device, groups.map(([id]) => id)]),
-      devices.map(({progress}) => selectedGroups(progress, selected, false).map((g) => g.id))];
-    const cacheKey = API_VERSION + '/devices/' + digest([SUMMARY_FORMAT, PAIRS_FORMAT, ...selection]);
-    const cached = await store.getWithMetadata(cacheKey, {type: 'json'});
-    let value = cached?.metadata.revision === revision ? cached.data : null;
+      [result.id, result.revision, progress.id, progress.revision]));
     if (pairs && offset && query.get('revision') !== revision)
       throw new HttpError(503, 'The run changed; start over');
-    if (!value) {
-      const input = {overview: true, groups: [], comparisons: []};
-      for (const source of sources) {
-        const data = await readInput(client, source.result, source.groups, program, true);
-        await appendDevice(input, source, data, stats);
-      }
-      const speed = baseline && speedups(input, baseline);
-      if (pairs) {
-        const pages = pairPages(buildPairs(speed || input), {revision, key}, PAGE_BYTES,
-          Number(env.PAIRS_MAX_BYTES ?? PAIRS_MAX_BYTES));
-        value = pages ? {pages} : {too_large: true};
-      } else {
-        const progress = await deviceProgress(client, devices, selected);
-        const envelope = {revision, computed_at: new Date(timestamp).toISOString(), ...progress};
-        value = stats ? {...deviceStats(input), ...envelope}
-          : deviceSummary(input, speed, envelope);
-      }
-      await store.setJSON(cacheKey, value, {
-        metadata: {revision}, ...(cached ? {onlyIfMatch: cached.etag} : {onlyIfNew: true}),
-      });
+    const identity = [baseline,
+      sources.map(({device, result, groups}) => [device, result.id, result.state, groups.map(([id]) => id)]),
+      devices.map(({progress}) => [progress.id, progress.state, progress.ended,
+        selectedGroups(progress, selected, false).map((g) => g.id)])];
+    return {run, devices, sources, baseline, revision, identity, status: deviceStatus(devices)};
+  }
+  async function compute(client, {devices, sources, baseline, revision}) {
+    const input = {overview: true, groups: [], comparisons: []};
+    for (const source of sources) {
+      const data = await readInput(client, source.result, source.groups, program, stats ? 'stats' : 'device');
+      await appendDevice(input, source, data, stats);
     }
+    const speed = baseline && speedups(input, baseline);
     if (pairs) {
-      if (value.too_large) throw new HttpError(413, 'Full data too large; the summary keeps its sample');
-      const page = value.pages.find((page) => page.offset === offset);
-      if (!page) throw new HttpError(400, 'Invalid offset');
-      return json(page);
+      const pages = pairPages(buildPairs(speed || input), {revision, key}, PAGE_BYTES,
+        Number(env.PAIRS_MAX_BYTES ?? PAIRS_MAX_BYTES));
+      return pages ? {pages} : {too_large: true};
     }
-    if (stats) return json({
-      key, rid: run.id, revision, poll: true, ...deviceStatus(devices),
-      group_keys: sources.flatMap(({device, result}) =>
-        result.groups.map((g) => JSON.stringify([device, g.key]))),
-      summary: value,
-    });
-    const [item] = await rows(client, 'SELECT key, name FROM cr.projects WHERE key = $1', [project]);
-    return json({project: item, run, summary: value});
-  }, 'REPEATABLE READ');
+    const progress = await deviceProgress(client, devices, selected);
+    return stats ? {...deviceStats(input), ...progress} : deviceSummary(input, speed, progress);
+  }
+  const {snapshot, value} = await cachedProjection({
+    pool, store, env, now, waitUntil, owner: ['logical', project, key, program], resource, select, compute,
+  });
+  if (pairs) {
+    if (value.too_large) throw new HttpError(413, 'Full data too large; the summary keeps its sample');
+    const page = value.pages.find((page) => page.offset === offset);
+    if (!page) throw new HttpError(400, 'Invalid offset');
+    return json(page);
+  }
+  const {run, sources, status, revision} = snapshot;
+  if (stats) return json({
+    key, rid: run.id, revision, ...status,
+    group_keys: sources.flatMap(({device, result}) =>
+      result.groups.map((g) => JSON.stringify([device, g.key]))),
+    ...(value ? {summary: value} : {pending: true}),
+  });
+  const [item] = await rows(pool, 'SELECT key, name FROM cr.projects WHERE key = $1', [project]);
+  return json({project: item, run, summary: value});
 }
 
 export async function handleApi(
@@ -1667,7 +1722,7 @@ export async function handleApi(
     const [key, resource, ...rest] = parts;
     if (resource === undefined) return await manifest(pool, key, now);
     if (query.has('project') && !rest.length && ['summary', 'stats', 'pairs'].includes(resource))
-      return await deviceResponse(pool, store, key, resource, query, env, now);
+      return await deviceResponse(pool, store, key, resource, query, env, now, waitUntil);
     if (resource === 'summary' && rest.length === 0)
       return await summaryResponse(pool, store, key, query, env, now, waitUntil);
     if (resource === 'stats' && rest.length === 0)

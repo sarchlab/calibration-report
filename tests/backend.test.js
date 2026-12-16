@@ -365,6 +365,86 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect((await get('runs/attempt-A')).state).toBe('completed');
     });
 
+    it('retains the latest partial data for failed-only and stale-only devices at both levels', async () => {
+      for (const [key, device] of [['partial-failed', 'A'], ['partial-stale', 'B']]) {
+        await openAttempt(key, device, 'partial');
+        await put(key, [point(10, 20), point(15, 15, 2), point(20, null, 1, 'extra')]);
+      }
+      await finish('partial-failed', 'failed');
+      await sql("UPDATE cr.runs SET updated_at = now() - interval '25 hours' WHERE key = 'partial-stale'");
+      const {run, summary} = await read('', 'summary', 'partial');
+      expect(run.devices.map((d) => d.result.ended)).toEqual(['failed', 'stale']);
+      expect(summary).toMatchObject({count: 2, speedup: {count: 1}, program_progress: {completed: 2}});
+      expect((await read('', 'stats', 'partial')).summary.count).toBe(2);
+      const kernel = await get('runs/partial/summary?project=devices');
+      expect(kernel.summary).toMatchObject({count: 4, speedup: {count: 2}});
+      expect(decodeSamples((await read('', 'pairs', 'partial'))).pairs).toHaveLength(2);
+    });
+
+    it('pairs a reported numeric value consistently with the physical charts and counts the status in progress', async () => {
+      const key = 'status-bearing';
+      await openAttempt(key, 'A', 'status-bearing');
+      await put(key, [{...point(10, 15), statuses: {sim: {state: 'failed'}}}, point(5, 6, 2)]);
+      await finish(key);
+      const {id} = await get('runs/' + key);
+      for (const level of ['program', 'kernel']) {
+        const single = await get('runs/' + key + '/summary?rid=' + id + '&level=' + level);
+        const logical = await get('runs/' + key + '/summary?project=devices&level=' + level);
+        const filtered = await get('runs/' + key + '/stats?group=core&level=' + level);
+        expect(single.count).toBe(level === 'program' ? 1 : 2);
+        for (const view of [logical, filtered]) {
+          expect(view.summary.count).toBe(single.count);
+          expect(view.summary.stats).toEqual(single.stats);
+          expect(view.summary.point_progress.failed).toBe(1);
+        }
+      }
+    });
+
+    it('validates before binding an attempt with malformed report or progress', async () => {
+      const open = (metadata, progress) => call('open_run', 'invalid-attempt', metadata,
+        {work: nwBenchmark}, progress, 'devices', 'invalid', 'A');
+      await expect(open({...report, title: undefined}, {})).rejects.toMatchObject({code: '22023'});
+      await expect(open(report, [])).rejects.toMatchObject({code: '22023'});
+      expect(await runOf('invalid-attempt')).toBeUndefined();
+    });
+
+    it('leases cold cards, throttles active snapshots, and bypasses the throttle at completion', async () => {
+      await openAttempt('refresh-A', 'A', 'refresh');
+      await put('refresh-A', [point(10, 20)]);
+      let time = Date.now();
+      const work = [];
+      const blobs = memoryStore();
+      const load = async (resource) => {
+        const request = new Request('http://localhost/api/v1/runs/refresh/' + resource +
+          '?project=devices&level=program');
+        const res = await handleApi(request, {
+          pool, store: blobs, now: () => time, waitUntil: (p) => work.push(p),
+        });
+        expect(res.status).toBe(200);
+        return res.json();
+      };
+      expect((await load('stats')).pending).toBe(true);
+      await Promise.all(work.splice(0));
+      const card = (await load('stats')).summary;
+      const first = (await load('summary')).summary;
+      expect(card.count).toBe(1);
+      await put('refresh-A', [{...point(12, 14), x: 200}]);
+      time += 15_000;
+      expect((await load('stats')).summary.revision).toBe(card.revision);
+      expect((await load('summary')).summary.revision).toBe(first.revision);
+      expect(work).toHaveLength(0);
+      time += 60_000;
+      expect((await load('summary')).summary.count).toBe(1);
+      await Promise.all(work.splice(0));
+      expect((await load('summary')).summary.count).toBe(2);
+      await put('refresh-A', [{...point(20, 40), x: 300}]);
+      await finish('refresh-A');
+      expect((await load('summary')).summary.count).toBe(3);
+      expect((await load('stats')).pending).toBe(true);
+      await Promise.all(work.splice(0));
+      expect((await load('stats')).summary.count).toBe(3);
+    });
+
     it('projects explicit legacy group subsets without growing the physical summary cache', async () => {
       const key = 'legacy-filtered';
       const groups = Object.fromEntries(['core', 'extra', 'a', 'b', 'c', 'd', 'e']
@@ -375,7 +455,15 @@ describe.skipIf(!dsn)('hosted backend', () => {
       const before = store.entries.size;
       const stats = await get('runs/' + key + '/stats?level=program&group=core&group=a');
       expect(stats.summary).toMatchObject({count: 1, program_progress: {completed: 1}});
-      expect(store.entries.size).toBe(before);
+      expect(store.entries.size).toBe(before + 1);
+      const [slot, record] = Array.from(store.entries).at(-1);
+      expect(slot).toMatch(/^v1\/projections\/[a-f0-9]{64}\/[a-f0-9]{2}$/);
+      // Same revision but a different selection evicted this slot.
+      record.metadata.key = 'other selection';
+      record.data.count = 0;
+      const again = await get('runs/' + key + '/stats?level=program&group=core&group=a');
+      expect(again.summary.count).toBe(1);
+      expect(store.entries.size).toBe(before + 1);
     });
 
     it('opts in legacy keys only through explicit owner mapping while preserving old clients', async () => {

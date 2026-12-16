@@ -211,6 +211,7 @@ function stubApi(state) {
       if (state.headline) body.report = {...report, groups: Object.fromEntries(
         Object.entries(report.groups).map(([key, group]) =>
           [key, state.headline.includes(key) ? {...group, headline: true} : group]))};
+      if (state.logicalRun) Object.assign(body, {logical_run: state.logicalRun, device_key: 'First'});
       if (state.title) body.report = {...body.report, title: state.title};
       // What the API derives (runStatus) when the test sets it.
       if (state.status) {
@@ -416,6 +417,13 @@ test('the project links each run by key and its breadcrumb links home', async ()
   const link = await screen.findByRole('link', {name: 'Hosted fixture'});
   expect(link.getAttribute('href')).toBe('?run=demo');
   expect(screen.getByRole('link', {name: 'Projects'}).getAttribute('href')).toBe('./');
+});
+
+test('a physical attempt links back to its project-local logical run', async () => {
+  stubApi({revision: 1, logicalRun: 'study-4'});
+  mount(<HostedReport runKey="demo" />);
+  const link = await screen.findByRole('link', {name: 'Run overview'});
+  expect(link.getAttribute('href')).toBe('?project=mgpusim&run=study-4');
 });
 
 test('a failed hosted run shows finished, with how it ended, and no failure badge', async () => {

@@ -11,7 +11,8 @@ import {fullCharts} from './resample.js';
 
 // Poll only while an attempt is live. Updating the filters cancels the
 // previous request. A same-revision heartbeat keeps the chart objects.
-function useDeviceSummary(path) {
+function useDeviceSummary(scope, baseline) {
+  const path = scope + (baseline ? '&baseline=' + encodeURIComponent(baseline) : '');
   const [state, setState] = useState(null);
   const [error, setError] = useState(null);
   const [retry, setRetry] = useState(0);
@@ -29,7 +30,7 @@ function useDeviceSummary(path) {
         live = next.run.devices.some(({latest}) => latest.status === 'running' &&
           Date.now() - Date.parse(latest.updated_at) <= STALE_MS);
         setState((old) => ({
-          ...next, path,
+          ...next, path, scope,
           summary: old?.path === path && old.summary.revision === next.summary.revision
             ? old.summary : next.summary,
         }));
@@ -54,9 +55,10 @@ function useDeviceSummary(path) {
       clearTimeout(timer);
       document.removeEventListener('visibilitychange', visibility);
     };
-  }, [path, retry]);
+  }, [path, scope, retry]);
   return {
-    ...state, summary: state?.path === path ? state.summary : null,
+    ...state, summary: state?.scope === scope ? state.summary : null,
+    updating: state?.scope === scope && state.path !== path,
     error, refresh: () => setRetry((n) => n + 1),
   };
 }
@@ -88,10 +90,9 @@ function DeviceDetails({devices}) {
       {devices.map(({key, result, latest}) => (
         <div key={key}>
           <strong>{key}</strong>
-          {result ? (
-            <a href={runHref(result.key)}>Benchmarks and CSV</a>
-          ) : <span>No successful result yet</span>}
-          {latest.key !== result?.key && (
+          {result.state !== 'completed' && <span>Partial results · {result.ended ?? 'running'}</span>}
+          <a href={runHref(result.key)}>Benchmarks and CSV</a>
+          {latest.key !== result.key && (
             <a href={runHref(latest.key)}>Latest attempt · {latest.ended ?? 'running'}</a>
           )}
         </div>
@@ -105,14 +106,18 @@ export function DeviceReport({projectKey, runKey}) {
   const {program, query, change} = filters;
   const {scheme, theme} = useChartTheme();
   const params = new URLSearchParams({project: projectKey});
-  for (const key of ['device', 'group', 'baseline'])
+  for (const key of ['device', 'group'])
     for (const value of query.getAll(key)) params.append(key, value);
   params.set('level', program ? 'program' : 'kernel');
   const path = runPath(runKey);
-  const {run, project, summary, error, refresh} = useDeviceSummary(path + '/summary?' + params);
+  const {run, project, summary, updating, error, refresh} = useDeviceSummary(
+    path + '/summary?' + params, query.get('baseline'),
+  );
   const pairs = path + '/pairs?' + params;
   const loadPairs = useDevicePairs(pairs, summary?.revision);
-  const loadSpeedups = useDevicePairs(pairs + '&chart=speedup', summary?.revision);
+  const loadSpeedups = useDevicePairs(
+    pairs + '&chart=speedup&baseline=' + encodeURIComponent(summary?.speedup?.baseline ?? ''), summary?.revision,
+  );
   const [preferences, setPreferences] = useState(() => new Map());
   const [target] = useReportTarget();
   useEffect(() => {
@@ -138,7 +143,7 @@ export function DeviceReport({projectKey, runKey}) {
     runHref(groups[group].key) + '#' + benchmarkAnchor(groups[group].group, benchmark);
   return (
     <PointProvider overview groups={groups} pointHref={pointHref} dismiss={target}
-      resetKey={JSON.stringify([params.toString(), summary?.revision, scheme])}>
+      resetKey={JSON.stringify([params.toString(), summary?.speedup?.baseline, summary?.revision, scheme])}>
       <main>
         <ReportBreadcrumb project={project} title={run?.title ?? runKey} />
         {run && (
@@ -161,7 +166,7 @@ export function DeviceReport({projectKey, runKey}) {
             groups={groups} named theme={theme} preferences={preferences}
             setPreference={(key, value) => setPreferences((old) => new Map(old).set(key, value))}
             benchmarkHref={benchmarkHref}
-            speedup={{devices: devices.map((d) => d.key), loadPairs: loadSpeedups,
+            speedup={{devices: devices.map((d) => d.key), loadPairs: loadSpeedups, updating: updating && !error,
               select: (key) => change('baseline', [key])}} />
         )}
         {summary?.count === 0 && <p className="muted">No paired measurements yet.</p>}
