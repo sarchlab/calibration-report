@@ -1236,7 +1236,7 @@ export function HostedReport({runKey}) {
                       const pageKey = JSON.stringify([group, key]);
                       const summed = programs.has(pageKey);
                       const numbered = manifest.numbered_plots?.some(([g, b]) => g === group && b === key);
-                      const promotion = promotedParam(promotions.get(key), manifest.benchmarks[key]);
+                      const promotion = promotedParam(promotions.get(key), manifest.benchmarks[key], summed);
                       return (
                         <HostedBenchmark
                           key={pageKey + summed}

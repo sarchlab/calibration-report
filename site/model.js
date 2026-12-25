@@ -701,12 +701,18 @@ export function promotedRows(plots, promote, curves, axis = promotedAxis(plots, 
   return rows.sort((a, b) => a.x - b.x);
 }
 
+// Each benchmark chart has its own level, independent of the summary.
+// The level limits the declared defaults only. Explicit choices still win.
+export function usesDisplayDefaults(meta, program) {
+  return meta.display_level === undefined || meta.display_level === (program ? 'program' : 'kernel');
+}
+
 // The promoted parameter of a benchmark (`meta`): the viewer's `choice`
 // when one was made (a parameter, or '' for none), else the benchmark's
 // declared default `promote`, else none (null). Only a declared parameter
 // other than the scaling parameter can be promoted.
-export function promotedParam(choice, meta) {
-  const chosen = choice === undefined ? (meta.promote ?? '') : choice;
+export function promotedParam(choice, meta, program) {
+  const chosen = choice === undefined && usesDisplayDefaults(meta, program) ? meta.promote : choice;
   return chosen && Object.hasOwn(meta.params, chosen) && chosen !== meta.scaling_param
     ? chosen
     : null;

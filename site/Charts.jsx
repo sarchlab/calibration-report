@@ -2,7 +2,7 @@ import {Level} from './Level.jsx';
 import {ActionIcon, Button, Modal, NativeSelect, Paper, SegmentedControl, VisuallyHidden} from '@mantine/core';
 import {useElementSize} from '@mantine/hooks';
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {cdfAxis, drawChart, scatterErrorBands, scatterBandOpacity, trimmable, zoomAxes} from './drawing.js';
+import {cdfAxis, drawChart, promotedRanges, scatterErrorBands, scatterBandOpacity, trimmable, zoomAxes} from './drawing.js';
 import {panView, pinchView, wheelFactor, zoomView} from './zoom.js';
 import {visibleCDF, visibleRank, visibleRanked, visibleScatter} from './resample.js';
 import {
@@ -35,6 +35,7 @@ import {
   summedRows,
   totalStats,
   unitErrorTotals,
+  usesDisplayDefaults,
   visibleStates,
   valueBounds,
 } from './model.js';
@@ -252,7 +253,7 @@ export function sameRow(a, b) {
 // `rangeChoice` is the stored Full | Trimmed choice (undefined until the user
 // picks one), not `clip`: live data that first becomes trimmable turns `clip`
 // on without discarding the zoom.
-const scaleKey = (spec) => JSON.stringify([spec.scales, spec.log, spec.factor, spec.rangeChoice, spec.yLabel]);
+const scaleKey = (spec) => JSON.stringify([spec.scales, !!spec.ranges, spec.log, spec.factor, spec.rangeChoice, spec.yLabel]);
 const fullStatus = {
   loading: 'Loading full data…',
   failed: 'Full data unavailable; showing the sample',
@@ -840,6 +841,7 @@ function CurvePlot({
   xLabel,
   yLabel,
   categories,
+  promoteBreaks,
   unit,
   title,
   anchor,
@@ -853,8 +855,9 @@ function CurvePlot({
       .flatMap((curve) => rows.map((row) => row.values[curve.id]))
       .filter(Number.isFinite);
     const bounds = valueBounds(measures);
-    // A categorical axis is linear.
-    const canLog = {x: !categories && rows[0].x > 0, y: bounds !== null && bounds.min > 0};
+    const available = categories ? null : promotedRanges(rows, promoteBreaks);
+    const ranges = preferences?.split === false ? null : available;
+    const canLog = {x: !categories && !ranges && rows[0].x > 0, y: bounds !== null && bounds.min > 0};
     // A sparse live sweep can otherwise compress all early transitions
     // against the origin. Respect a viewer's explicit scale in either mode.
     const wideRatio = rows[0].rawRow && rows.at(-1).x >= 100 * rows[0].x;
@@ -870,14 +873,30 @@ function CurvePlot({
       xLabel,
       yLabel,
       categories,
+      canSplit: !!available,
+      ranges,
       unit,
       bounds,
       scales,
       canLog,
     };
-  }, [rows, curves, series, xLabel, yLabel, categories, unit, preferences]);
+  }, [rows, curves, series, xLabel, yLabel, categories, promoteBreaks, unit, preferences]);
   const controls = (
     <div className="scale-group" role="group" aria-label="Axis scales">
+      {spec.canSplit && (
+        <Button
+          size="compact-xs"
+          variant={spec.ranges ? 'filled' : 'default'}
+          aria-pressed={!!spec.ranges}
+          title={spec.ranges ? 'Show the continuous X axis' : 'Split X into linear ranges'}
+          onClick={() => {
+            close();
+            setPreference(plotKey, {...preferences, split: !spec.ranges});
+          }}
+        >
+          Split X
+        </Button>
+      )}
       {['x', 'y'].map((axis) => (
           <Button
             key={axis}
@@ -886,11 +905,13 @@ function CurvePlot({
             disabled={!spec.canLog[axis]}
             aria-pressed={spec.scales[axis]}
             title={
-              !spec.canLog[axis]
-                ? axis === 'x' && categories
-                  ? 'Log scale requires a numeric X axis'
-                  : 'Log scale requires positive ' + axis.toUpperCase() + ' values'
-                : undefined
+              axis === 'x' && spec.ranges && rows[0].x > 0
+                ? 'Turn off Split X to use a log scale'
+                : !spec.canLog[axis]
+                  ? axis === 'x' && categories
+                    ? 'Log scale requires a numeric X axis'
+                    : 'Log scale requires positive ' + axis.toUpperCase() + ' values'
+                  : undefined
             }
             onClick={() => {
               close();
@@ -992,7 +1013,8 @@ export function Benchmark({
   );
   const scaling = meta.scaling_param;
   const ratioKey = JSON.stringify(['divide-by-x', id]);
-  const divide = !promote && (preferences.get(ratioKey) ?? (meta.divide_by_x === true));
+  const defaultDivide = meta.divide_by_x === true && usesDisplayDefaults(meta, program);
+  const divide = !promote && (preferences.get(ratioKey) ?? defaultDivide);
   const promotable = (parameterOrder ?? Object.keys(meta.params)).filter((key) => key !== scaling);
   const charts = useMemo(() => {
     const curves = Object.entries(meta.values)
@@ -1164,6 +1186,7 @@ export function Benchmark({
                     xLabel={xLabel}
                     yLabel={yLabel(plot)}
                     categories={chart.categories}
+                    promoteBreaks={promote && promote === meta.promote ? meta.promote_breaks : undefined}
                     unit={plot.unit}
                     title={title}
                     anchor={anchor}

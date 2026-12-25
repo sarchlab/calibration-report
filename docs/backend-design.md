@@ -110,6 +110,9 @@ CREATE TABLE cr.benchmarks (
   key           text NOT NULL CHECK (key <> '' AND octet_length(key) <= 200 AND key !~ '[[:cntrl:]]'),
   scaling_param text NOT NULL,
   promote       text,  -- data.json "promote"; FOREIGN KEY (id, promote) to cr.params, deferred
+  promote_breaks double precision[],  -- requires promote and one or two increasing finite bounds
+  divide_by_x   boolean,
+  display_level text CHECK (display_level IN ('program', 'kernel')),
   UNIQUE (run_id, key),
   UNIQUE (id, run_id)
 );
@@ -355,7 +358,7 @@ HTTP caching: only data responses whose URL carries `rid` (`summary`, `pairs`, `
   "group_ids": {"mi300x": 3}, "group_order": ["mi300x"], "benchmark_keys": ["polybench_fdtd2d"],
   "progress": {"total": 450000, "completed": 212000, "running": 32},
   "benchmarks": {"polybench_fdtd2d": {
-    "scaling_param": "size", "promote": "tmax",
+    "scaling_param": "size", "promote": "tmax", "display_level": "program",
     "params": {"size": {"unit": "cells"}, "tmax": {"unit": "steps"}},
     "values": {"mi300x": {"name": "MI300X kernel time", "unit": "ns", "role": "hardware_measurement"},
                "mgpusim": {"name": "MGPUSim kernel time", "unit": "ns", "role": "simulator_output"}}}},
@@ -364,6 +367,10 @@ HTTP caching: only data responses whose URL carries `rid` (`summary`, `pairs`, `
 ```
 
 `report`, `progress`, and `benchmarks` have exactly the `data.json` shapes (the benchmark above is valid `data.json`), with `report.live` derived as `status = 'running'` (Run status, below). Because JavaScript reorders numeric-looking object keys, order travels in arrays: `group_order` lists groups with visible plots, and `plots[group]` lists `[index into benchmark_keys, visible plot count]` (the chart count without promotion; below) for each benchmark of the group, both by first appearance (minimum visible plot id; plot ids follow `data` order, because import and `put_points` insert new plots in array order). Parameters are emitted in `cr.params.ordinal` order and series in id order, both declaration order. The hosted viewer uses these arrays. The file viewer keeps `indexReport`'s current order (`site/model.js:251-275`), which differs only when a plot's first row is invisible and a later one visible. The manifest grows with groups × benchmarks, not with points; §3 bounds it.
+
+The viewer applies `promote` and `divide_by_x` defaults at the benchmark card's level when it matches `display_level`, or at both levels when the field is absent. When the selected parameter matches `promote`, optional `promote_breaks` supplies one or two inclusive upper bounds for splitting the numeric axis. These settings leave the plot API and summary calculations unchanged.
+
+Migration `20261225144500_display_level.sql` adds nullable `display_level` and `promote_breaks` columns. Writers may omit `display_level`, `promote_breaks` or `divide_by_x` when reopening a run to preserve the stored values. Each supplied value must match the original declaration.
 
 ### Run status
 
@@ -515,7 +522,7 @@ Import and export mapping:
 | `report.live` | derived on export as `status = 'running'` (Run status); ignored on import (an imported file becomes `completed` unless `--live` is passed) |
 | `report.groups.{key}.name`, `.headline` | `groups(key, name, headline)` |
 | `progress` (all fields) | `runs.progress` |
-| `benchmarks.{key}.scaling_param`, `.promote` | `benchmarks(key, scaling_param, promote)` |
+| `benchmarks.{key}.scaling_param`, `.promote`, `.promote_breaks`, `.divide_by_x`, `.display_level` | `benchmarks(key, scaling_param, promote, promote_breaks, divide_by_x, display_level)` |
 | `benchmarks.{key}.params.{p}.unit` | `params(key = p, unit)` |
 | `benchmarks.{key}.values.{s}` `{name, unit, role}` | `series(key = s, name, unit, role)` |
 | `data[i].group`, `.benchmark`, `.non_scaling_params`, `.launch.kernel` | `plots(group_id, benchmark_id, params, kernel)` |

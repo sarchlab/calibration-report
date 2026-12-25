@@ -226,6 +226,10 @@ function stubApi(state) {
         body.benchmarks = {gemm: {...body.benchmarks.gemm, divide_by_x: true}};
       if (state.promote)
         body.benchmarks = {gemm: {...body.benchmarks.gemm, promote: state.promote}};
+      if (state.promoteBreaks)
+        body.benchmarks = {gemm: {...body.benchmarks.gemm, promote_breaks: state.promoteBreaks}};
+      if (state.displayLevel)
+        body.benchmarks = {gemm: {...body.benchmarks.gemm, display_level: state.displayLevel}};
       // A second unit, whose plots have no rows.
       if (state.twoUnits) body.benchmarks = {gemm: {...body.benchmarks.gemm, values: {
         ...body.benchmarks.gemm.values,
@@ -856,6 +860,55 @@ test('a hosted chart stays in Program when the summary switches to Kernel', asyn
   expect(chart().getByRole('button', {name: 'Program'}).getAttribute('aria-pressed')).toBe('true');
   expect(calls.filter((path) => path.includes('/plots?'))).toEqual(pages);
   expect(calls.filter((path) => path.includes('/summary?')).at(-1)).not.toContain('level=program');
+});
+
+test.each([true, false])('a chart link overrides the level default (program %s)', async (program) => {
+  const chart = plotPage('a').plots[0];
+  const {launch: _launch, ...rest} = chart.non_scaling_params;
+  // Link to raw Program data or to a promoted Kernel chart, both contrary to the defaults.
+  const key = program ? chart.chart_key : JSON.stringify([rest, null, 'launch']);
+  const id = chartAnchor('a', 'gemm', key, 'ns', program);
+  window.history.replaceState(null, '', '#' + id);
+  stubApi({revision: 1, computedAt: new Date().toISOString(), promote: 'launch', displayLevel: 'program'});
+  mount(<HostedReport runKey="demo" />);
+  await waitFor(() => expect(document.getElementById(id)?.hasAttribute('data-current-permalink')).toBe(true));
+  expect(screen.getByRole('combobox', {name: 'X axis of gemm'}).value).toBe(program ? '' : 'launch');
+});
+
+test('a hosted chart requests slopes only at the declared level until a manual choice', async () => {
+  const calls = stubApi({revision: 1, computedAt: new Date().toISOString(), promote: 'launch',
+    displayLevel: 'kernel', promoteBreaks: [0]});
+  mount(<HostedReport runKey="demo" />);
+  fireEvent.click(await screen.findByRole('tab', {name: 'Device A'}));
+  const page = () => calls.filter((url) => url.includes('/plots?')).at(-1);
+  const axis = () => screen.findByRole('combobox', {name: 'X axis of gemm'});
+  const level = (name) => within(screen.getByRole('group', {name: 'gemm curve level'})).getByRole('button', {name});
+  expect((await axis()).value).toBe('launch');
+  expect(page()).toContain('&promote=launch');
+  const split = await screen.findByRole('button', {name: 'Split X'});
+  const count = calls.length;
+  expect(split.getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(split);
+  expect(within(split.closest('.scale-group')).getByRole('button', {name: 'X log'}).disabled).toBe(true);
+  expect(calls.length).toBe(count);
+  fireEvent.click(level('Program'));
+  expect((await axis()).value).toBe('');
+  expect(screen.queryByRole('button', {name: 'Split X'})).toBeNull();
+  expect(page()).toContain('&level=program');
+  expect(page()).not.toContain('&promote=');
+  fireEvent.change(await axis(), {target: {value: 'launch'}});
+  await waitFor(() => expect(page()).toContain('&promote=launch'));
+  expect(page()).toContain('&level=program');
+});
+
+test('a hosted chart locked to Program uses its Program division default', async () => {
+  stubApi({revision: 1, computedAt: new Date().toISOString(), programOnly: true,
+    divideByX: true, displayLevel: 'program'});
+  mount(<HostedReport runKey="demo" />);
+  fireEvent.click(await screen.findByRole('tab', {name: 'Device A'}));
+  const selector = await screen.findByRole('group', {name: 'gemm curve level'});
+  expect(within(selector).getByRole('button', {name: 'Kernel'}).disabled).toBe(true);
+  expect(screen.getByRole('button', {name: 'Y ÷ X for gemm'}).getAttribute('aria-pressed')).toBe('true');
 });
 
 test('a hosted display default can be turned off without fetching or changing the observations', async () => {

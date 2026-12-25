@@ -9,6 +9,7 @@ import {describe, expect, test} from 'vitest';
 import {Report} from '../site/App.jsx';
 import {sameRow} from '../site/Charts.jsx';
 import {PointDescription} from '../site/PointDetails.jsx';
+import {chartAnchor} from '../site/ReportLinks.jsx';
 import * as model from '../site/model.js';
 import {
   chartPromote,
@@ -298,6 +299,11 @@ describe('removed launch groupings', () => {
     });
     expect(schema.$defs.benchmark.properties.promote.type).toBe('string');
     expect(schema.$defs.benchmark.properties.divide_by_x).toMatchObject({type: 'boolean', default: false});
+    expect(schema.$defs.benchmark.properties.display_level).toMatchObject({enum: ['program', 'kernel']});
+    expect(schema.$defs.benchmark.dependentRequired.promote_breaks).toEqual(['promote']);
+    expect(schema.$defs.benchmark.properties.promote_breaks).toMatchObject({
+      type: 'array', minItems: 1, maxItems: 2, uniqueItems: true, items: {type: 'number'},
+    });
   });
 });
 
@@ -396,6 +402,49 @@ describe('Y ÷ X', () => {
 });
 
 describe('file viewer', () => {
+  test.each([true, false])('a chart link overrides the level default (program %s)', async (program) => {
+    const meta = {...nwBenchmark, promote: 'penalty', display_level: 'program'};
+    const key = program ? plotKey({penalty: 1}) : JSON.stringify([[], 'nw_kernel1', 'penalty']);
+    const id = chartAnchor('gpu', 'rodinia_nw', key, 'ns', program);
+    window.history.replaceState(null, '', '#' + id);
+    try {
+      mount(launchReport(nwPoints(), {rodinia_nw: meta}));
+      await waitFor(() => expect(document.getElementById(id)?.hasAttribute('data-current-permalink')).toBe(true));
+      expect(screen.getByRole('combobox', {name: /X axis/}).value).toBe(program ? '' : 'penalty');
+    } finally {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  });
+
+  test('the chart level scopes defaults while manual choices carry across levels', () => {
+    const meta = {...nwBenchmark, promote: 'penalty', divide_by_x: true, display_level: 'program'};
+    mount(launchReport(nwPoints(), {rodinia_nw: meta}));
+    fireEvent.click(screen.getByRole('tab', {name: 'GPU'}));
+    const [card] = articles();
+    const button = (name) => within(card).getByRole('button', {name});
+    const axis = within(card).getByRole('combobox', {name: /X axis/});
+    const ratio = button(/Y ÷ X for/);
+    expect(axis.value).toBe('');
+    expect(ratio.getAttribute('aria-pressed')).toBe('false');
+    expect(headings(card)).toHaveLength(4);
+    fireEvent.click(button('Program'));
+    expect(axis.value).toBe('penalty');
+    expect(ratio.disabled).toBe(true);
+    expect(headings(card)).toHaveLength(1);
+    fireEvent.change(axis, {target: {value: ''}});
+    expect(ratio.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(button('Kernel'));
+    expect(ratio.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(ratio);
+    fireEvent.click(button('Program'));
+    expect(axis.value).toBe('');
+    fireEvent.click(button('Kernel'));
+    expect(ratio.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.change(axis, {target: {value: 'penalty'}});
+    expect(headings(card)).toEqual(['nw_kernel1', 'nw_kernel2']);
+    expect(ratio.disabled).toBe(true);
+  });
+
   test.each([true, false])('live 100→101 calls locks only the affected benchmark (legacy %s)', (legacy) => {
     const make = (count) => {
       const data = Array.from({length: count}, (_, i) => ({
