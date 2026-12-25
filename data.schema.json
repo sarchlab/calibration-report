@@ -60,9 +60,15 @@
     "benchmark": {
       "type": "object",
       "required": ["scaling_param", "params", "values"],
+      "dependentRequired": {"promote_breaks": ["promote"]},
       "additionalProperties": false,
       "properties": {
         "scaling_param": {"type": "string", "minLength": 1},
+        "display_level": {
+          "description": "Apply the promote and divide_by_x defaults only at this chart level. Omit to apply them at both levels.",
+          "type": "string",
+          "enum": ["program", "kernel"]
+        },
         "divide_by_x": {
           "description": "On the scaling axis, show Y divided by X by default for this benchmark. Viewers can switch back to the original values.",
           "type": "boolean",
@@ -72,6 +78,14 @@
           "description": "The parameter promoted to the X axis of this benchmark's charts by default: a key of params other than scaling_param.",
           "type": "string",
           "minLength": 1
+        },
+        "promote_breaks": {
+          "description": "Strictly increasing, inclusive upper bounds for the numeric X ranges of the declared promotion.",
+          "type": "array",
+          "items": {"type": "number", "minimum": -1.7976931348623157e308, "maximum": 1.7976931348623157e308},
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true
         },
         "params": {
           "type": "object",

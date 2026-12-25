@@ -246,6 +246,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       example.progress, 'unassigned', 'study', 'Atlas');
     await sql(readFileSync(new URL('../netlify/database/migrations/0008_validate_device_attempts.sql', import.meta.url), 'utf8'));
     await sql(readFileSync(new URL('../netlify/database/migrations/20261225131000_divide_by_x.sql', import.meta.url), 'utf8'));
+    await sql(readFileSync(new URL('../netlify/database/migrations/20261225144500_display_level.sql', import.meta.url), 'utf8'));
   });
   afterAll(() => pool?.end());
 
@@ -2592,6 +2593,39 @@ describe.skipIf(!dsn)('hosted backend', () => {
       }
       const before = (await api('/mgpusim.pre-launch')).body;
       expect(Object.values(before.benchmarks).every((b) => !('divide_by_x' in b))).toBe(true);
+    });
+
+    it('validates the default chart level and preserves it across resumes and exports', async () => {
+      const declare = (key, extra) => open(key, {title: 'Levels', description: '', live: true,
+        groups: {gpu: {name: 'GPU'}}}, {nw: {...nwBenchmark, promote: 'penalty', divide_by_x: true, ...extra}},
+        {total: 1, completed: 0, running: 0});
+      for (const invalid of ['Program', 'both', '', true, null, ['program']])
+        await expect(declare('bad-level', {display_level: invalid})).rejects.toThrow('display_level must be program or kernel');
+      for (const invalid of [null, 1, [], [0, 1, 2], [null], ['1'], [false], [1, 1], [2, 1]])
+        await expect(declare('bad-breaks', {promote_breaks: invalid})).rejects.toThrow('promote_breaks');
+      await expect(declare('no-axis', {promote: undefined, promote_breaks: [1]})).rejects.toThrow('promote_breaks');
+      const overflow = JSON.stringify({...nwBenchmark, promote: 'penalty', promote_breaks: ['big']})
+        .replace('"big"', '1e999');
+      await expect(sql("SELECT cr.check_benchmark('nw', $1::json)", [overflow])).rejects.toThrow('promote_breaks');
+      for (const level of ['program', 'kernel']) {
+        const key = 'defaults-' + level;
+        const spec = {display_level: level, promote_breaks: level === 'program' ? [256, 32768] : [-0.5]};
+        await declare(key, spec);
+        await declare(key, spec);
+        await declare(key, {});
+        const meta = await sql('SELECT cr.declared_metadata(id) AS m FROM cr.runs WHERE key=$1', [key]);
+        expect(meta.rows[0].m.benchmarks.nw).toMatchObject(spec);
+        expect((await api('/' + key)).body.benchmarks.nw).toMatchObject({...spec, promote: 'penalty', divide_by_x: true});
+        await expect(declare(key, {display_level: level === 'kernel' ? 'program' : 'kernel'}))
+          .rejects.toThrow('display_level differs');
+        await expect(declare(key, {promote_breaks: [12]})).rejects.toThrow('promote_breaks differs');
+      }
+      await declare('both-levels', {});
+      await expect(declare('both-levels', {display_level: 'kernel'})).rejects.toThrow('display_level differs');
+      await expect(declare('both-levels', {promote_breaks: [1]})).rejects.toThrow('promote_breaks differs');
+      const before = (await api('/mgpusim.pre-launch')).body;
+      expect(Object.values(before.benchmarks).every((b) => !('display_level' in b))).toBe(true);
+      expect(Object.values(before.benchmarks).every((b) => !('promote_breaks' in b))).toBe(true);
     });
 
     it('enables division only on the existing scan and lets the old producer keep writing', async () => {

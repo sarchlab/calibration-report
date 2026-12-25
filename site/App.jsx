@@ -124,18 +124,19 @@ export function Report({snapshot, revision = 0, waiting = false}) {
   const {program, setProgram, programs, select} = useLevels(programOnly);
   const summaries = program ? totals : index;
   const {pairs} = summaries;
+  const isProgram = (group, benchmark) => programs.has(JSON.stringify([group, benchmark.id]));
   const curve = (group, benchmark) =>
-    programs.has(JSON.stringify([group, benchmark.id]))
+    isProgram(group, benchmark)
       ? totals.groups.get(group)?.benchmarks.find((b) => b.id === benchmark.id) ?? benchmark
       : benchmark;
   const groupIds = [...index.groups.keys()];
-  const collapsed = (group, benchmark) => programs.has(JSON.stringify([group, benchmark.id])) &&
+  const collapsed = (group, benchmark) => isProgram(group, benchmark) &&
     benchmark.plots.every(({params}) => programParams(params) !== params);
   // The viewer's promotion choice per benchmark ('' for none); a benchmark
   // without one uses its declared default (promotedParam).
   const [promotions, setPromotions] = useState(() => new Map());
   const promotion = (group, benchmark) => {
-    const key = promotedParam(promotions.get(benchmark.id), benchmarks[benchmark.id]);
+    const key = promotedParam(promotions.get(benchmark.id), benchmarks[benchmark.id], isProgram(group, benchmark));
     return collapsed(group, benchmark) && launchLabels.includes(key) ? null : key;
   };
   // The charts of each benchmark of each group, under its promotion.

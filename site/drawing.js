@@ -181,6 +181,62 @@ const axisScales = {
   factor: {transform: logFactor, inverse: fromLogFactor},
 };
 
+// The sorted rows span at most three populated ranges. An exact upper
+// bound stays on the left, and a lone point still gets its own range.
+export function promotedRanges(rows, breaks) {
+  if (!Array.isArray(breaks) || breaks.length < 1 || breaks.length > 2 ||
+      !breaks.every(Number.isFinite) || (breaks.length === 2 && breaks[0] >= breaks[1])) return null;
+  const ranges = [];
+  let index = 0, previous;
+  for (const {x} of rows) {
+    while (index < breaks.length && x > breaks[index]) index++;
+    if (index !== previous) ranges.push([x, x]);
+    else ranges.at(-1)[1] = x;
+    previous = index;
+  }
+  return ranges.length > 1 ? ranges : null;
+}
+
+// In transformed units each nontrivial range spans 1. Keep a short,
+// invertible interval between observed ranges, even beside a singleton.
+// Zoom and pan can then use the same mapping, including outside the frame.
+function splitScale(ranges) {
+  const data = [], space = [];
+  let offset = 0;
+  for (const [lo, hi] of ranges) {
+    data.push(lo);
+    space.push(offset);
+    if (hi > lo) {
+      data.push(hi);
+      offset += 1;
+      space.push(offset);
+    }
+    // Leave room for the tick labels on both sides of each break.
+    offset += 0.55;
+  }
+  const interpolate = (from, to) => (value) => {
+    let i = 1;
+    while (i < from.length - 1 && value > from[i]) i++;
+    if (value === from[i]) return to[i];
+    const fraction = (value - from[i - 1]) / (from[i] - from[i - 1]);
+    return to[i - 1] + fraction * (to[i] - to[i - 1]);
+  };
+  return {transform: interpolate(data, space), inverse: interpolate(space, data)};
+}
+
+// Tick each visible range independently. Keep the endpoints on compact
+// charts and add intermediate values where there is room.
+function splitTicks(ranges, min, max, position) {
+  return ranges.flatMap(([start, end]) => {
+    const lo = Math.max(min, start), hi = Math.min(max, end);
+    if (lo > hi) return [];
+    if (lo === hi) return [lo];
+    const left = position(lo), right = position(hi);
+    const ticks = linearTicks(lo, hi, Math.max(2, Math.round((right - left) / 44)));
+    return [lo, ...ticks.filter((t) => position(t) > left + 36 && position(t) < right - 36), hi];
+  });
+}
+
 // An axis from data `[min, max]` to positions `[start, end]`. The returned
 // `domain`, `range` and `transform`/`inverse` describe it to the zoom math.
 function numericAxis(
@@ -194,11 +250,12 @@ function numericAxis(
     format = formatTick,
     values: valuesOf,
     subformat,
+    ranges,
   } = {},
 ) {
   // A factor axis labels its ticks together (factorLabels); `format` is unused.
-  const scale = factor ? 'factor' : log && min > 0 ? 'log' : 'linear';
-  const {transform, inverse} = axisScales[scale];
+  const scale = ranges ? 'split' : factor ? 'factor' : log && min > 0 ? 'log' : 'linear';
+  const {transform, inverse} = ranges ? splitScale(ranges) : axisScales[scale];
   const low = transform(min),
     high = transform(max);
   const position = (value) =>
@@ -208,11 +265,13 @@ function numericAxis(
   const divisor = unit === 'ns' ? 1e6 : 1;
   // `valuesOf(min, max, count)` replaces the automatic tick values, and
   // `subformat` adds a second, smaller label line under each tick.
-  const values = valuesOf
-    ? valuesOf(min, max, count)
-    : scale === 'factor'
-      ? factorTicks(min, max, count)
-      : axisTicks(min / divisor, max / divisor, count, scale === 'log');
+  const values = ranges
+    ? splitTicks(ranges, min, max, position)
+    : valuesOf
+      ? valuesOf(min, max, count)
+      : scale === 'factor'
+        ? factorTicks(min, max, count)
+        : axisTicks(min / divisor, max / divisor, count, scale === 'log');
   const labels = scale === 'factor' ? factorLabels(values) : values.map((value) => format(value));
   const ticks = values.map((value, i) => ({
     label: labels[i],
@@ -489,12 +548,12 @@ export function drawChart(
   // Rows are sorted by x. With `categories` (a promoted chart's categorical
   // axis), each x is the index of its category, which labels the ticks.
   // `yTitle` replaces the unit as the Y axis title.
-  function drawCurve(rows, curves, xLabel, unit, bounds, scales, categories, yTitle) {
+  function drawCurve(rows, curves, xLabel, unit, bounds, scales, categories, yTitle, ranges) {
     const hitPoints = [];
     const width = Math.max(320, size?.width ?? 320);
     const height = bounds ? Math.max(159, size?.height ?? 159) : 35;
     const ctx = setup(width, height);
-    const xScale = scales.x ? 'logarithmic' : 'linear';
+    const xScale = ranges ? 'split' : scales.x ? 'logarithmic' : 'linear';
     const yScale = scales.y ? 'logarithmic' : 'linear';
     canvas.setAttribute(
       'aria-label',
@@ -508,7 +567,7 @@ export function drawChart(
             ' Y axis' + (rows[0].rawRow ? ', ' + yTitle : '')
         : 'Unavailable results by ' + xLabel,
     );
-    const frame = {left: 53, right: width - 15, top: 8, bottom: bounds ? height - 35 : 8};
+    const frame = {left: 53, right: width - (ranges ? 24 : 15), top: 8, bottom: bounds ? height - 35 : 8};
     const {left, right, top, bottom} = frame;
     ctx.font = '10px system-ui';
     ctx.fillStyle = chartTheme.label;
@@ -518,6 +577,9 @@ export function drawChart(
       : [rows[0].x, rows.at(-1).x];
     const xAxis = numericAxis(view?.x ?? xDomain, [left, right], {
       log: scales.x,
+      ranges,
+      format: (value) => ranges && Number.isInteger(value) && Math.abs(value) < 1e5
+        ? String(value) : formatTick(value),
       count: tickCount(right - left, 42, 6),
       ...(categories && {
         values: (min, max) =>
@@ -547,9 +609,32 @@ export function drawChart(
         .join(' · ');
     }
     drawAxisTicks(ctx, xAxis, yAxis, frame);
+    if (ranges) {
+      ctx.save();
+      ctx.strokeStyle = chartTheme.label;
+      for (let i = 1; i < ranges.length; i++) {
+        const middle = (xAxis.position(ranges[i - 1][1]) + xAxis.position(ranges[i][0])) / 2;
+        if (middle < left || middle > right) continue;
+        ctx.beginPath();
+        ctx.setLineDash([2, 3]);
+        ctx.globalAlpha = 0.45;
+        ctx.moveTo(middle, top);
+        ctx.lineTo(middle, bottom - 6);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+        ctx.beginPath();
+        for (const offset of [-2, 2]) {
+          ctx.moveTo(middle + offset - 2, bottom + 4);
+          ctx.lineTo(middle + offset + 2, bottom - 4);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
     drawAxisTitles(
       ctx,
-      xLabel + (scales.x ? ' · log' : ''),
+      xLabel + (ranges ? ' · split' : scales.x ? ' · log' : ''),
       yLabel,
       frame,
       bottom + (bounds ? 29 : 25),
@@ -570,7 +655,8 @@ export function drawChart(
           drawing = false;
           return;
         }
-        if (drawing && !categories) ctx.lineTo(x(i), y(value));
+        if (drawing && !categories && !ranges?.some(([start]) => rows[i - 1].x < start && row.x >= start))
+          ctx.lineTo(x(i), y(value));
         else ctx.moveTo(x(i), y(value));
         drawing = true;
       });
@@ -1085,6 +1171,7 @@ export function drawChart(
       spec.scales,
       spec.categories ?? null,
       spec.yLabel,
+      spec.ranges,
     );
   if (spec.kind === 'ranked')
     return rankedErrors(spec.pairs, spec.colors, spec.total, spec.bands, spec.factor, spec.shown, spec.clip);

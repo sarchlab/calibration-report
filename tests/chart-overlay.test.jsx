@@ -10,6 +10,7 @@ import {
   factorTicks,
   fromLogFactor,
   logFactor,
+  promotedRanges,
   zoomAxes,
 } from '../site/drawing.js';
 import {buildPairs, comparisonPairs, preferLogScale} from '../site/model.js';
@@ -57,6 +58,113 @@ function mount() {
 }
 const dialog = () => screen.getByRole('dialog');
 const pressed = (button) => button.getAttribute('aria-pressed');
+
+describe('split X on promoted curves', () => {
+  const xs = [0, 128, 256, 512, 32768, 1048576];
+  const data = xs.map((x, i) => ({...rows[i], x}));
+  const breaks = [256, 32768];
+  const ranges = promotedRanges(data, breaks);
+
+  test('inclusive upper bounds skip empty ranges and leave a single range unsplit', () => {
+    expect(ranges).toEqual([[0, 256], [512, 32768], [1048576, 1048576]]);
+    expect(promotedRanges([data[0], data.at(-1)], breaks)).toEqual([[0, 0], [1048576, 1048576]]);
+    expect(promotedRanges(data.slice(0, 3), breaks)).toBeNull();
+    expect(promotedRanges(data, [0])).toEqual([[0, 0], [128, 1048576]]);
+    for (const invalid of [null, [], [1, 2, 3], [1, 1], [2, 1], [Infinity], ['1']])
+      expect(promotedRanges(data, invalid)).toBeNull();
+  });
+
+  test('one Y scale, separate lines, reversible X and selectable points including the far singleton', () => {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    const lines = [];
+    ctx.lineTo = (x, y) => { if (ctx.strokeStyle === 'blue') lines.push([x, y]); };
+    canvas.getContext = () => ctx;
+    const spec = {kind: 'curve', rows: data, curves: [{id: 'hw', color: 'blue'}], xLabel: 'Block',
+      unit: 'ns', bounds: {min: 1e6, max: 6e6}, scales: {x: false, y: false}};
+    const drawn = drawChart(canvas, {...spec, ranges}, theme, benchmarks);
+    const {x} = drawn.axes;
+    expect(x.scale).toBe('split');
+    expect(lines.map(([px]) => px)).toEqual([128, 256, 32768].map(x.position));
+    expect(x.position(256) - x.position(0)).toBeGreaterThan(70);
+    expect(x.position(32768) - x.position(512)).toBeGreaterThan(70);
+    expect(x.position(128)).toBeCloseTo((x.position(0) + x.position(256)) / 2);
+    expect(x.position(1048576) - x.position(32768)).toBeGreaterThan(25);
+    const samples = [-5, 0, 128, 256, 350, 512, 3000, 32768, 65536, 1048576, 1100000];
+    for (const n of samples) expect(x.inverse(x.transform(n))).toBeCloseTo(n);
+    for (let i = 1; i < samples.length; i++) expect(x.transform(samples[i])).toBeGreaterThan(x.transform(samples[i - 1]));
+    expect(drawn.hitPoints.map((p) => p.x)).toEqual(xs.map(x.position));
+    const far = drawn.hitPoints.at(-1);
+    expect(nearestPoint({clientX: far.x + 10, clientY: far.y + 20}, canvas, drawn.hitPoints, 'mouse')).toBe(5);
+    const full = drawChart(canvas, spec, theme, benchmarks);
+    expect(drawn.hitPoints.map(({y, description}) => [y, description]))
+      .toEqual(full.hitPoints.map(({y, description}) => [y, description]));
+    const zoom = zoomView(null, drawn.axes, ['x'], far, 0.35);
+    const zoomed = drawChart(canvas, {...spec, ranges}, theme, benchmarks, {view: zoom});
+    expect(zoomed.hitPoints.at(-1).x).toBeCloseTo(far.x);
+    const pan = panView(zoom, zoomed.axes, ['x'], {x: -24});
+    const panned = drawChart(canvas, {...spec, ranges}, theme, benchmarks, {view: pan});
+    expect(panned.hitPoints.at(-1).x).toBeCloseTo(far.x - 24);
+  });
+
+  const load = (blocks) => {
+    const meta = {...benchmarks.fir, promote: 'block', promote_breaks: breaks};
+    const points = blocks.flatMap((block) => rows.slice(0, 3).map((row) => ({
+      ...row, non_scaling_params: {block},
+    })));
+    render(<MantineProvider env="test">
+      <Report snapshot={{report: {groups}, benchmarks: {fir: meta}, data: points}} />
+    </MantineProvider>);
+    fireEvent.click(screen.getByRole('tab', {name: 'Example GPU'}));
+  };
+
+  test('the overlay can return to the continuous axis, preserving stats and the X log choice', () => {
+    load(xs.slice(1));
+    const stats = () => screen.getByRole('group', {name: 'Benchmark-wide error'}).textContent;
+    const initial = stats();
+    fireEvent.click(screen.getByRole('button', {name: /^Expand Fir /i}));
+    const button = (name) => within(dialog()).getByRole('button', {name});
+    const canvas = within(dialog()).getByRole('img');
+    expect(canvas.getAttribute('aria-label')).toContain('split X');
+    expect(button('X log').disabled).toBe(true);
+    fireEvent.wheel(canvas, {deltaY: -200, clientX: 100, clientY: 80});
+    expect(button('Reset zoom').disabled).toBe(false);
+    fireEvent.click(button('Split X'));
+    expect(button('Reset zoom').disabled).toBe(true);
+    expect(button('X log').disabled).toBe(false);
+    fireEvent.click(button('X log'));
+    const chosen = pressed(button('X log'));
+    fireEvent.click(button('Split X'));
+    expect(pressed(button('X log'))).toBe('false');
+    fireEvent.click(button('Split X'));
+    expect(pressed(button('X log'))).toBe(chosen);
+    fireEvent.click(button('Close expanded chart'));
+    expect(pressed(screen.getByRole('button', {name: 'Split X'}))).toBe('false');
+    expect(stats()).toBe(initial);
+    fireEvent.change(screen.getByRole('combobox', {name: /X axis/}), {target: {value: ''}});
+    expect(screen.queryByRole('button', {name: 'Split X'})).toBeNull();
+    expect(stats()).toBe(initial);
+  });
+
+  test.each([[['1', '1000000']], [[0, 256]]])('no split on a categorical or single-range axis %j', (blocks) => {
+    load(blocks);
+    expect(screen.queryByRole('button', {name: 'Split X'})).toBeNull();
+  });
+
+  test('breaks are specific to the declared promotion', () => {
+    const meta = {...benchmarks.fir, params: {...benchmarks.fir.params, other: {unit: ''}},
+      promote: 'block', promote_breaks: [1]};
+    const points = [1, 2].flatMap((block) => [1, 2].flatMap((other) =>
+      rows.slice(0, 2).map((row) => ({...row, non_scaling_params: {block, other}}))));
+    render(<MantineProvider env="test">
+      <Report snapshot={{report: {groups}, benchmarks: {fir: meta}, data: points}} />
+    </MantineProvider>);
+    fireEvent.click(screen.getByRole('tab', {name: 'Example GPU'}));
+    expect(screen.getAllByRole('button', {name: 'Split X'})).toHaveLength(2);
+    fireEvent.change(screen.getByRole('combobox', {name: /X axis/}), {target: {value: 'other'}});
+    expect(screen.queryByRole('button', {name: 'Split X'})).toBeNull();
+  });
+});
 
 describe('log-factor axis', () => {
   test('a signed error maps to sign · log10(1 + |e| / 100), i.e. log10(sim / hw)', () => {
