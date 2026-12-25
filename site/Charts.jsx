@@ -253,7 +253,7 @@ export function sameRow(a, b) {
 // `rangeChoice` is the stored Full | Trimmed choice (undefined until the user
 // picks one), not `clip`: live data that first becomes trimmable turns `clip`
 // on without discarding the zoom.
-const scaleKey = (spec) => JSON.stringify([spec.scales, spec.ranges, spec.log, spec.factor, spec.rangeChoice, spec.yLabel]);
+const scaleKey = (spec) => JSON.stringify([spec.scales, !!spec.ranges, spec.log, spec.factor, spec.rangeChoice, spec.yLabel]);
 const fullStatus = {
   loading: 'Loading full data…',
   failed: 'Full data unavailable; showing the sample',

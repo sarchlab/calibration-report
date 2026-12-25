@@ -107,16 +107,33 @@ describe('split X on promoted curves', () => {
     expect(panned.hitPoints.at(-1).x).toBeCloseTo(far.x - 24);
   });
 
-  const load = (blocks) => {
+  const splitReport = (blocks, revision = 0) => {
     const meta = {...benchmarks.fir, promote: 'block', promote_breaks: breaks};
     const points = blocks.flatMap((block) => rows.slice(0, 3).map((row) => ({
       ...row, non_scaling_params: {block},
     })));
-    render(<MantineProvider env="test">
-      <Report snapshot={{report: {groups}, benchmarks: {fir: meta}, data: points}} />
-    </MantineProvider>);
-    fireEvent.click(screen.getByRole('tab', {name: 'Example GPU'}));
+    return <MantineProvider env="test">
+      <Report snapshot={{report: {groups}, benchmarks: {fir: meta}, data: points}} revision={revision} />
+    </MantineProvider>;
   };
+  const load = (blocks) => {
+    const view = render(splitReport(blocks));
+    fireEvent.click(screen.getByRole('tab', {name: 'Example GPU'}));
+    return view;
+  };
+
+  test('extending a live range keeps the overlay zoom until Split X is toggled', () => {
+    const view = load(xs);
+    fireEvent.click(screen.getByRole('button', {name: /^Expand Fir /i}));
+    const button = (name) => within(dialog()).getByRole('button', {name});
+    fireEvent.wheel(within(dialog()).getByRole('img'), {deltaY: -200, clientX: 100, clientY: 80});
+    expect(button('Reset zoom').disabled).toBe(false);
+    view.rerender(splitReport([...xs, 2097152], 1));
+    expect(pressed(button('Split X'))).toBe('true');
+    expect(button('Reset zoom').disabled).toBe(false);
+    fireEvent.click(button('Split X'));
+    expect(button('Reset zoom').disabled).toBe(true);
+  });
 
   test('the overlay can return to the continuous axis, preserving stats and the X log choice', () => {
     load(xs.slice(1));
