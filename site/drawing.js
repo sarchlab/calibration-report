@@ -505,7 +505,7 @@ export function drawChart(
             xScale +
             ' X axis, ' +
             yScale +
-            ' Y axis'
+            ' Y axis' + (rows[0].rawRow ? ', ' + yTitle : '')
         : 'Unavailable results by ' + xLabel,
     );
     const frame = {left: 53, right: width - 15, top: 8, bottom: bounds ? height - 35 : 8};
@@ -537,7 +537,9 @@ export function drawChart(
       max += span * 0.12;
       yAxis = numericAxis(view?.y ?? [inverseY(min), inverseY(max)], [bottom, top], {
         log: scales.y,
-        unit,
+        // A ratio uses the declared unit directly. The raw ns-to-ms
+        // conversion is only for durations and the existing slope view.
+        unit: rows[0].rawRow ? '' : unit,
         count: tickCount(bottom - top, 23, 5),
       });
       yLabel = [yTitle ?? displayUnit(unit), scales.y ? 'log' : '']
@@ -586,7 +588,7 @@ export function drawChart(
           y: y(value),
           description: pointDescription(
             row,
-            comparisonPairs([row], benchmarks).filter((pair) => pair.unit === unit),
+            comparisonPairs([row.rawRow ?? row], benchmarks).filter((pair) => pair.unit === unit),
             {},
             curve.id,
           ),

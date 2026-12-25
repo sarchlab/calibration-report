@@ -222,6 +222,8 @@ function stubApi(state) {
       if (state.noGroups)
         Object.assign(body, {report: {...report, groups: {}}, group_ids: {}, group_order: [], plots: {}});
       if (state.deepLink) body.plots.b = [[0, 8]];
+      if (state.divideByX)
+        body.benchmarks = {gemm: {...body.benchmarks.gemm, divide_by_x: true}};
       if (state.promote)
         body.benchmarks = {gemm: {...body.benchmarks.gemm, promote: state.promote}};
       // A second unit, whose plots have no rows.
@@ -854,6 +856,22 @@ test('a hosted chart stays in Program when the summary switches to Kernel', asyn
   expect(chart().getByRole('button', {name: 'Program'}).getAttribute('aria-pressed')).toBe('true');
   expect(calls.filter((path) => path.includes('/plots?'))).toEqual(pages);
   expect(calls.filter((path) => path.includes('/summary?')).at(-1)).not.toContain('level=program');
+});
+
+test('a hosted display default can be turned off without fetching or changing the observations', async () => {
+  const calls = stubApi({revision: 1, computedAt: new Date().toISOString(), divideByX: true});
+  mount(<HostedReport runKey="demo" />);
+  await screen.findByText('Overview · Accuracy summary');
+  fireEvent.click(screen.getByRole('tab', {name: 'Device A'}));
+  await screen.findByText('Benchmark-wide error');
+  const button = screen.getByRole('button', {name: 'Y ÷ X for gemm'});
+  const chart = () => screen.getByRole('article').querySelector('.series canvas');
+  await waitFor(() => expect(chart()?.getAttribute('aria-label')).toContain('Y ÷ X'));
+  const pages = calls.filter((p) => p.includes('/plots?'));
+  fireEvent.click(button);
+  expect(button.getAttribute('aria-pressed')).toBe('false');
+  expect(chart().getAttribute('aria-label')).not.toContain('Y ÷ X');
+  expect(calls.filter((p) => p.includes('/plots?'))).toEqual(pages);
 });
 
 test('a hosted benchmark pages its declared promotion until the selector changes it', async () => {

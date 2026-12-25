@@ -344,6 +344,27 @@ export function displayName(key) {
   return key.replaceAll('_', ' ');
 }
 
+// Divide after summing launches. Keep raw rows for signed errors and the
+// original launch breakdown. Gaps stay in the series so lines break at X=0.
+export function divideRowsByX(rows) {
+  return rows.map((row) => {
+    const values = Object.create(null);
+    for (const [id, value] of Object.entries(row.values)) {
+      if (row.x === 0 || !Number.isFinite(value)) continue;
+      const ratio = value / row.x;
+      if (Number.isFinite(ratio)) values[id] = ratio;
+    }
+    return {...row, values, rawRow: row};
+  });
+}
+
+// Use the producer's numerator unit (e.g. ns/B, not ms/B). For a count
+// without a physical unit, name the denominator explicitly.
+export function ratioUnit(unit, meta) {
+  const axis = meta.scaling_param;
+  return (unit || '1') + '/' + (meta.params[axis].unit || displayName(axis));
+}
+
 export function displayUnit(unit) {
   return unit === 'ns' ? 'ms' : unit;
 }

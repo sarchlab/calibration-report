@@ -297,6 +297,7 @@ describe('removed launch groupings', () => {
       properties: {index: {type: 'integer', minimum: 1}},
     });
     expect(schema.$defs.benchmark.properties.promote.type).toBe('string');
+    expect(schema.$defs.benchmark.properties.divide_by_x).toMatchObject({type: 'boolean', default: false});
   });
 });
 
@@ -315,6 +316,84 @@ function disclose(summary) {
   disclosure.open = true;
   fireEvent(disclosure, new Event('toggle'));
 }
+
+describe('Y ÷ X', () => {
+  test('normalizes sums without changing raw launch rows, missing values or status', () => {
+    const sum = launchSum([launch(1, {hw: 6, sim: 2}), launch(2, {hw: 2, sim: 4})]);
+    const [divided] = model.divideRowsByX([sum]);
+    expect(divided.values).toEqual({hw: 2, sim: 1.5});
+    expect(divided.rawRow).toBe(sum);
+    expect(sum.values).toEqual({hw: 8, sim: 6});
+    const status = {sim: {state: 'failed'}};
+    const special = JSON.parse('{"__proto__":12,"constructor":8}');
+    const [zero, negative, tiny] = model.divideRowsByX([0, -4, Number.MIN_VALUE].map(
+      (x) => ({x, values: special, statuses: status})));
+    expect(Object.keys(zero.values)).toHaveLength(0);
+    expect(zero.statuses).toBe(status);
+    expect(negative.values.__proto__).toBe(-3);
+    expect(negative.values.constructor).toBe(-2);
+    expect(Object.keys(tiny.values)).toHaveLength(0);
+  });
+
+  test('shows the quotient in native units plus original durations and the raw launch table', () => {
+    const meta = {scaling_param: 'array_bytes', params: {array_bytes: {unit: 'B'}, p: {unit: ''}},
+      values: {hw: {name: 'GPU', unit: 'ns', role: 'hardware_measurement'}}};
+    const sum = launchSum([launch(1, {hw: 6e6}), launch(2, {hw: 2e6})], true);
+    const [point] = model.divideRowsByX([sum]);
+    render(<MantineProvider><PointDescription description={{point}} benchmarks={{b: meta}}
+      groups={{gpu: {name: 'GPU'}}} /></MantineProvider>);
+    expect(screen.getByText('2,000,000')).toBeTruthy();
+    expect(screen.getByText('ns/B')).toBeTruthy();
+    expect(screen.getByText('Original 8 ms')).toBeTruthy();
+    disclose(document.querySelector('summary'));
+    expect(screen.getByText('8 ms')).toBeTruthy();
+    expect(screen.getByText('6 ms')).toBeTruthy();
+  });
+
+  test('a sparse positive sweep uses log X in ratio mode and remembers a manual scale', () => {
+    const points = [4096, 4194304, 67108864, 134217728, 201326592].map((x) =>
+      ({...launch(1, {hw: x * 2, sim: x * 3}), x, benchmark: 'rodinia_nw',
+        non_scaling_params: {penalty: 1}}));
+    mount(launchReport(points));
+    fireEvent.click(screen.getByRole('tab', {name: 'GPU'}));
+    const chart = within(articles()[0]);
+    const toggle = chart.getByRole('button', {name: /Y ÷ X for/});
+    const xLog = chart.getByRole('button', {name: 'X log'});
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(toggle);
+    expect(xLog.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(xLog);
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    expect(xLog.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  test('applies the file default to every chart and keeps manual overrides across promotion', () => {
+    const meta = {...nwBenchmark, divide_by_x: true};
+    const data = nwPoints().map((p) => ({...p, x: p.x === 32 ? 0 : p.x}));
+    mount(launchReport(data, {rodinia_nw: meta}));
+    fireEvent.click(screen.getByRole('tab', {name: 'GPU'}));
+    const card = articles()[0];
+    const toggle = within(card).getByRole('button', {name: /Y ÷ X for/});
+    const labels = () => [...card.querySelectorAll('.series canvas')].map((c) => c.getAttribute('aria-label'));
+    const stats = () => card.querySelector('.benchmark-error').textContent;
+    const rawStats = stats();
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(labels().length).toBeGreaterThan(0);
+    expect(labels().every((s) => s.includes('Y ÷ X'))).toBe(true);
+    expect(screen.getByText(/undefined at X = 0/)).toBeTruthy();
+    const select = within(card).getByRole('combobox', {name: /X axis/});
+    fireEvent.change(select, {target: {value: 'penalty'}});
+    expect(toggle.disabled).toBe(true);
+    expect(labels().every((s) => !s.includes('Y ÷ X'))).toBe(true);
+    fireEvent.change(select, {target: {value: ''}});
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(toggle);
+    expect(screen.queryByText(/undefined at X = 0/)).toBeNull();
+    expect(labels().every((s) => !s.includes('Y ÷ X'))).toBe(true);
+    expect(stats()).toBe(rawStats);
+  });
+});
 
 describe('file viewer', () => {
   test.each([true, false])('live 100→101 calls locks only the affected benchmark (legacy %s)', (legacy) => {

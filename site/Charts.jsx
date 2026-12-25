@@ -10,6 +10,7 @@ import {
   decodeSamples,
   displayName,
   displayUnit,
+  divideRowsByX,
   errorPercentiles,
   errorStatNames,
   errorStats,
@@ -18,6 +19,7 @@ import {
   parameterLabel,
   pearsonCorrelations,
   rankPairs,
+  ratioUnit,
   pointDescription,
   preferErrorLog,
   preferLogScale,
@@ -250,7 +252,7 @@ export function sameRow(a, b) {
 // `rangeChoice` is the stored Full | Trimmed choice (undefined until the user
 // picks one), not `clip`: live data that first becomes trimmable turns `clip`
 // on without discarding the zoom.
-const scaleKey = (spec) => JSON.stringify([spec.scales, spec.log, spec.factor, spec.rangeChoice]);
+const scaleKey = (spec) => JSON.stringify([spec.scales, spec.log, spec.factor, spec.rangeChoice, spec.yLabel]);
 const fullStatus = {
   loading: 'Loading full data…',
   failed: 'Full data unavailable; showing the sample',
@@ -853,8 +855,11 @@ function CurvePlot({
     const bounds = valueBounds(measures);
     // A categorical axis is linear.
     const canLog = {x: !categories && rows[0].x > 0, y: bounds !== null && bounds.min > 0};
+    // A sparse live sweep can otherwise compress all early transitions
+    // against the origin. Respect a viewer's explicit scale in either mode.
+    const wideRatio = rows[0].rawRow && rows.at(-1).x >= 100 * rows[0].x;
     const scales = {
-      x: canLog.x && (preferences?.x ?? preferLogScale(rows.map((row) => row.x))),
+      x: canLog.x && (preferences?.x ?? (wideRatio || preferLogScale(rows.map((row) => row.x)))),
       y: canLog.y && (preferences?.y ?? preferLogScale(measures)),
     };
     return {
@@ -986,6 +991,8 @@ export function Benchmark({
     [paged, wide, pairs],
   );
   const scaling = meta.scaling_param;
+  const ratioKey = JSON.stringify(['divide-by-x', id]);
+  const divide = !promote && (preferences.get(ratioKey) ?? (meta.divide_by_x === true));
   const promotable = (parameterOrder ?? Object.keys(meta.params)).filter((key) => key !== scaling);
   const charts = useMemo(() => {
     const curves = Object.entries(meta.values)
@@ -1015,14 +1022,15 @@ export function Benchmark({
         label: chartLabel(chart, meta, parameterOrder),
         categories: axis?.categories ?? null,
         plots: Array.from(units, ([unit, comparable]) => {
-          const rows = promote
+          const rawRows = promote
             ? promotedRows(sources, promote, comparable, axis)
             : sources[0].rows.filter((row) =>
                 comparable.some(
                   (curve) => Number.isFinite(row.values[curve.id]) || isMarked(row, curve.id),
                 ),
               );
-          // Statistics use the selected level before slope fitting.
+          const rows = divide ? divideRowsByX(rawRows) : rawRows;
+          // Statistics use the selected level before either display transform.
           const totals = mergeErrorTotals(
             sources.map(({totals}) => (Object.hasOwn(totals, unit) ? totals[unit] : [0, 0, 0])),
           );
@@ -1039,7 +1047,7 @@ export function Benchmark({
         }).filter((plot) => plot.rows.length),
       };
     });
-  }, [sourceCharts, paged, window.start, window.end, meta, theme, id, groupId, parameterOrder, promote]);
+  }, [sourceCharts, paged, window.start, window.end, meta, theme, id, groupId, parameterOrder, promote, divide]);
   // A requested point whose chart this loaded page lacks, or draws without
   // the requested unit (its plot gone): the request falls back.
   useEffect(() => {
@@ -1052,8 +1060,9 @@ export function Benchmark({
   const xLabel = promote
     ? unitLabel(promote, meta.params[promote].unit)
     : unitLabel(scaling, scalingUnit);
-  // A slope's unit: the value's per the scaling parameter's.
+  // Ratios use the native value unit. Slopes retain the existing display unit.
   const yLabel = (plot) => {
+    if (divide) return 'Y ÷ X · ' + ratioUnit(plot.unit, meta);
     if (!promote) return undefined;
     const value = displayUnit(plot.unit);
     const unit = scalingUnit ? (value || '1') + '/' + scalingUnit : value;
@@ -1099,6 +1108,21 @@ export function Benchmark({
               onPromote(choice);
             })}
           />
+          <Button
+            size="compact-xs"
+            variant={divide ? 'filled' : 'default'}
+            aria-pressed={divide}
+            aria-label={'Y ÷ X for ' + displayName(id)}
+            disabled={!!promote}
+            title={promote ? 'Select the scaling parameter to use Y ÷ X'
+              : 'Divide each value by ' + displayName(scaling) + ' before plotting'}
+            onClick={() => {
+              close();
+              setPreference(ratioKey, !divide);
+            }}
+          >
+            Y ÷ X
+          </Button>
           {count <= seriesPageSizes[0] ? (
             <span className="series-count">{count} series</span>
           ) : (
@@ -1113,6 +1137,10 @@ export function Benchmark({
           )}
         </div>
       </header>
+      {divide && charts.some((chart) => chart.plots.some((plot) =>
+        plot.rows.some((row) => row.x === 0))) && (
+        <p className="ratio-note">Y ÷ X is undefined at X = 0. Turn it off to see the original values.</p>
+      )}
       <div className="series-grid">
         {charts.map((chart) => (
           <Paper

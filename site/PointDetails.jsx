@@ -10,7 +10,7 @@ import {
 } from 'react';
 import {createPortal} from 'react-dom';
 import {useMediaQuery} from '@mantine/hooks';
-import {displayName, displayUnit} from './model.js';
+import {displayName, displayUnit, ratioUnit} from './model.js';
 
 const PointContext = createContext(null);
 export const desktopQuery =
@@ -237,15 +237,16 @@ function SlopeDetails({row, meta}) {
 export function PointDescription({description, benchmarks, groups, loadLaunches = null}) {
   const {point, comparisons = [], extra = {}, selectedSeries} = description;
   const meta = point.meta ?? benchmarks[point.benchmark];
-  const {promoted} = point;
+  const {promoted, rawRow} = point;
   const load = useCallback(
-    (after, signal) => loadLaunches(point, after, signal),
-    [loadLaunches, point],
+    (after, signal) => loadLaunches(rawRow ?? point, after, signal),
+    [loadLaunches, point, rawRow],
   );
   // A slope's unit: its series' unit per the scaling parameter's.
   const scalingUnit = meta.params[meta.scaling_param].unit;
   const unitOf = (unit) =>
-    promoted && scalingUnit ? (displayUnit(unit) || '1') + '/' + scalingUnit : displayUnit(unit);
+    rawRow ? ratioUnit(unit, meta)
+      : promoted && scalingUnit ? (displayUnit(unit) || '1') + '/' + scalingUnit : displayUnit(unit);
   const title = displayName(point.benchmark).replace(
     /\b(fp\d+|int\d+)\b/gi,
     (word) => word.toUpperCase(),
@@ -300,11 +301,11 @@ export function PointDescription({description, benchmarks, groups, loadLaunches 
               {Number.isFinite(value) ? (
                 <dd
                   className="point-measurement-value"
-                  title={String(value) + (series.unit ? ' ' + series.unit : '')}
+                  title={rawRow ? value + ' ' + unitOf(series.unit) : String(value) + (series.unit ? ' ' + series.unit : '')}
                 >
                   <strong>
                     {detailNumber.format(
-                      series.unit === 'ns' ? value / 1e6 : value,
+                      !rawRow && series.unit === 'ns' ? value / 1e6 : value,
                     )}
                   </strong>
                   {unitOf(series.unit) && (
@@ -315,6 +316,9 @@ export function PointDescription({description, benchmarks, groups, loadLaunches 
                 <dd className="point-measurement-value point-measurement-unavailable">
                   {status ? displayName(status.state) : 'Unavailable'}
                 </dd>
+              )}
+              {rawRow && Object.hasOwn(rawRow.values, id) && (
+                <dd className="point-original">Original {formatValue(rawRow.values[id], series.unit)}</dd>
               )}
               {status?.reason && !Number.isFinite(value) && (
                 <dd className="point-measurement-reason">{status.reason}</dd>
@@ -367,7 +371,7 @@ export function PointDescription({description, benchmarks, groups, loadLaunches 
         </div>
       )}
       {point.launches && (
-        <LaunchDetails row={point} meta={meta} load={loadLaunches ? load : null} />
+        <LaunchDetails row={rawRow ?? point} meta={meta} load={loadLaunches ? load : null} />
       )}
       {promoted && <SlopeDetails row={point} meta={meta} />}
       <div className="point-configuration">
