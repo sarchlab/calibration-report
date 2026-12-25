@@ -28,8 +28,8 @@ export function Scores({stats, rows, metric}) {
         ].map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}
       </dl>
       <div className="tm-foot">
-        {stats.paired > 0 && <span>{stats.over15} above 1.5× · {stats.over2} above 2×</span>}
-        {Array.from(reasons, ([reason, items]) => <span key={reason}>{reason} ({items.length.toLocaleString('en-US')})</span>)}
+        {stats.paired > 0 && <span>{stats.over15.toLocaleString('en-US')} above 1.5× · {stats.over2.toLocaleString('en-US')} above 2×</span>}
+        {Array.from(reasons, ([reason, items]) => <span key={reason}>{reason.replaceAll('_', ' ')} ({items.length.toLocaleString('en-US')})</span>)}
         {!stats.planned && metric === 'steady' && <span>No steady range declared</span>}
         <details className="tm-help">
           <summary>How are errors calculated?</summary>

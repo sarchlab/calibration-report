@@ -45,3 +45,9 @@ Open **All dispatch sums** in a hosted physical run, or `?run=KEY&timing=dispatc
 The overview includes all groups by default. Each cell represents one configuration. The scatter, rankings, error distribution and statistics use every eligible pair in the selected groups and benchmarks. Pagination affects only the table. The CSV exports all filtered rows, including unscored states. Open a configuration to read its individual dispatches in stored order, in pages pinned to its revision. The per-kernel index does not establish execution order across kernels.
 
 The data endpoint pins each request to the physical run ID. One consistent snapshot supplies all sums. Curve metadata is read separately for compactness. The explorer supports up to 100,000 configurations and 4 MiB per response. It reports an error rather than sampling when the budget is exceeded. Producer-declared work for which no rows have been written cannot be plotted. The original run page still tracks that work.
+
+### MI300X v5.8.1 complete hardware plan
+
+For this physical run, **Include v1.4 hardware for pending cases** adds the launch medians from the [public release reference](https://github.com/sarchlab/mgpusim/blob/d367d0a07b685a21bd332c6f541d39ab0b70833d/gpu_perf_scripts/calibration/release/mi300x-v1.4.json.gz). The URL flag is `&reference=v1.4`. Only this opt-in view fetches the pinned 3.9 MB gzip from GitHub. A browser worker checks its integrity and reads one series at a time. No run data is submitted to GitHub.
+
+The join checks the run, device and release commit, then matches group, canonical benchmark, scaling axis, typed fixed parameters and X. It verifies count and hardware sum for every written configuration and reconciles both declared totals. Missing simulator results stay pending. Any mismatch stops the overlay. The **Recorded cases only** view is independent of this reference and remains available. The supplementary plan does not alter the database.

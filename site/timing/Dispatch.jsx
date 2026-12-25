@@ -9,6 +9,7 @@ import {csvField} from '../csv.js';
 import {API_VERSION, comparisonPairs, displayName, signedError} from '../model.js';
 import {download, Scores} from './Scores.jsx';
 import {timingStats} from './model.js';
+import {supportsReference, readReference, withReference} from './mi300x.js';
 
 const fmt = (v) => v.toLocaleString('en-US');
 const us = (v) => Number.isFinite(v) ? Number((v / 1000).toPrecision(6)).toString() : '—';
@@ -37,11 +38,15 @@ export async function dispatchSnapshot(run, signal) {
   const base = 'api/' + API_VERSION + '/runs/' + encodeURIComponent(run);
   const manifest = await read(base, signal);
   const endpoint = base + '/dispatch?rid=' + manifest.id;
-  const points = await read(endpoint, signal);
+  const overlay = new URLSearchParams(location.search).get('reference') === 'v1.4';
+  if (overlay && !supportsReference(run, manifest))
+    throw new Error('This reference belongs to the MI300X v5.8.1 run.');
+  const [points, reference] = await Promise.all([read(endpoint, signal), overlay && readReference(signal)]);
   // A live run may append plots. Read the layout last and pin both
   // requests to the same physical run. Parameters never change in place.
   const layout = await read(endpoint + '&layout=1', signal);
-  return {manifest, endpoint, revision: points.revision, rows: unpack(points.data, layout.data)};
+  const snapshot = {manifest, endpoint, revision: points.revision, rows: unpack(points.data, layout.data)};
+  return reference ? withReference(snapshot, reference) : snapshot;
 }
 
 function exportRows(rows) {
@@ -90,7 +95,7 @@ function Coverage({rows, select, scheme}) {
   };
   return (
     <section className="tm-panel tm-map">
-      <h2>All configurations <small>Absolute error</small></h2>
+      <h2>Configuration map <small>Absolute error</small></h2>
       <div>{bands.map(([label, color], i) =>
         <span key={label}><b style={{background: 'var(' + color + ')'}}/>{label} · {fmt(totals[i])}</span>)}</div>
       <canvas ref={canvas} role="img" aria-label={fmt(rows.length) + ' configurations, one cell per case'}
@@ -110,6 +115,16 @@ function DispatchDetails({row, snapshot, close}) {
   useEffect(() => {
     const controller = new AbortController();
     async function load() {
+      if (row.reference) {
+        const counts = new Map();
+        setPoints(row.reference.times.map((hardware, i) => {
+          const kernel = snapshot.referenceNames[row.reference.kernels[i]];
+          const launch = (counts.get(kernel) ?? 0) + 1;
+          counts.set(kernel, launch);
+          return {id: i, kernel, launch, hardware};
+        }));
+        return;
+      }
       const all = [];
       const url = snapshot.endpoint + '&plot=' + row.plot + '&x=' + encodeURIComponent(row.x);
       let next = null;
@@ -133,7 +148,9 @@ function DispatchDetails({row, snapshot, close}) {
         <p>{Object.entries(row.fixed).map(([k, v]) => k + ' = ' + v).join(' · ')}</p>
         <strong>Dispatch sum · {us(row.hardware)} µs measured · {us(row.simulation)} µs simulated · {row.reason ?? pct(row.error)}</strong>
         {error ? <p role="alert">{error}</p> : !points.length ? <p role="status">Loading dispatches…</p> : <>
-          <p>{fmt(points.length)} dispatches. Index is per kernel. Rows follow stored point order.</p>
+          <p>{fmt(points.length)} dispatches. Index is per kernel. {row.reference
+            ? 'Published hardware reference in launch order. Simulation pending.'
+            : 'Rows follow stored point order.'}</p>
           <PageControls label="Dispatches" noun="dispatches" count={points.length} window={w} sizes={pageSizes} onChange={setPage}/>
           <div className="tm-scroll"><table>
             <thead><tr><th>Kernel</th><th>Index</th><th>Hardware (µs)</th><th>Simulation (µs)</th><th>Status</th></tr></thead>
@@ -203,18 +220,25 @@ export default function Dispatch({run, snapshot}) {
     document.title = 'Dispatch sums · ' + manifest.report.title;
     setPage(undefined);
   }, [group, benchmark, status, worst, manifest]);
+  const source = new URLSearchParams({run, timing: 'dispatch'});
+  if (group) source.set('group', group);
+  if (benchmark) source.set('benchmark', benchmark);
+  if (status) source.set('status', status);
+  if (!snapshot.referenceNames) source.set('reference', 'v1.4');
   const calls = included.reduce((sum, r) => sum + r.calls, 0);
   return (
     <main className="timing">
       <nav className="tm-top">
         <a href={runHref(run)}>← {manifest.report.title}</a>
+        {supportsReference(run, manifest) && <a href={'?' + source}>
+          {snapshot.referenceNames ? 'Recorded cases only' : 'Include v1.4 hardware for pending cases'}</a>}
         <Button variant="default" size="compact-sm" onClick={() =>
           download('dispatch-' + run + '.csv', 'text/csv', exportRows(included))}>Export CSV</Button>
       </nav>
       <h1>Dispatch sums</h1>
       <p className="tm-sub">{run} · Revision {revision} · {new Date(manifest.updated_at).toLocaleString()}</p>
-      <p className="tm-alert">Published dispatch durations add across kernels. This excludes host gaps and counts overlap twice.
-        First use, native elapsed time and steady cost require separate measurements.</p>
+      <p className="tm-alert">{snapshot.referenceNames && <>Hardware from the published v1.4 plan · {fmt(snapshot.written)} configurations written to this run. </>}
+        Dispatch sums exclude host gaps and count overlaps twice. Native elapsed time, first use and steady cost require separate measurements.</p>
       <div className="tm-controls">
         <div role="group" aria-label="Benchmark group">
           {[['', 'All'], ...Object.entries(manifest.report.groups).map(([k, v]) => [k, v.name])].map(([k, label]) =>
@@ -233,7 +257,7 @@ export default function Dispatch({run, snapshot}) {
       <p className="tm-sub">{fmt(included.length)} configurations · {fmt(calls)} dispatches · {stats.paired < stats.planned && 'Provisional · '}One vote per paired configuration</p>
       <Scores stats={stats} rows={included} metric="dispatch"/>
       {included.length ? <>
-        <Coverage key={filters} rows={included} select={setSelected} scheme={scheme}/>
+        <Coverage key={'coverage-' + filters} rows={included} select={setSelected} scheme={scheme}/>
         <section className="tm-panel tm-list">
           <div className="tm-heading"><h2>Configurations</h2>
             <button type="button" aria-pressed={worst} onClick={() => setWorst(!worst)}>Largest errors first</button>
@@ -250,7 +274,7 @@ export default function Dispatch({run, snapshot}) {
             ))}</tbody>
           </table></div>
         </section>
-        {!!stats.paired && <DispatchCharts key={filters} rows={included} manifest={manifest} theme={theme} run={run}/>}
+        {!!stats.paired && <DispatchCharts key={'charts-' + filters} rows={included} manifest={manifest} theme={theme} run={run}/>}
       </> : <p role="status">No matching dispatches.</p>}
       {selected && <DispatchDetails row={selected} snapshot={snapshot} close={() => setSelected(null)}/>}
     </main>

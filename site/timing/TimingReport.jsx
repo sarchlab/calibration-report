@@ -8,10 +8,9 @@ import {runHref} from '../ReportLinks.jsx';
 import {compareTimings, metrics, timingCsv, timingRows, timingStats, validateTiming} from './model.js';
 import {example} from './example.js';
 import pilot from './pilot.json';
-import './timing.css';
-
 import {download, missing, number, percent, Scores, sign} from './Scores.jsx';
 import Dispatch, {dispatchSnapshot} from './Dispatch.jsx';
+import './timing.css';
 
 const units = (doc, metric) => metric === 'steady' ? 'µs/' + doc.unit : 'µs';
 const time = (ns) => number(ns / 1000);
@@ -285,7 +284,8 @@ export default function TimingPage({source, run, rid}) {
     return () => controller.abort();
   }, [source, run, rid]);
   if (doc && source === 'dispatch') return <Dispatch run={run} snapshot={doc}/>;
+  const message = source === 'dispatch' ? 'Loading all configurations and checking dispatch sums…' : 'Loading timing data…';
   return doc ? <TimingReport doc={doc} source={source} run={source === 'run' ? run : null}/> :
-    <main><p role={error ? 'alert' : 'status'}>{error ?? 'Loading timing data…'}</p>
-      {error && <a href={run ? runHref(run) : './'}>Return to report</a>}</main>;
+    <main><p role={error ? 'alert' : 'status'}>{error ?? message}</p>
+      {error && <a href={run ? runHref(run) + (source === 'dispatch' && location.search.includes('reference=') ? '&timing=dispatch' : '') : './'}>Return to report</a>}</main>;
 }

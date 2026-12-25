@@ -3,6 +3,7 @@ import {fireEvent, render, screen, waitFor, within} from '@testing-library/react
 import {afterEach, expect, it, vi} from 'vitest';
 import App, {Report} from '../site/App.jsx';
 import {compareTimings, timingCsv, timingRows, timingStats, validateTiming} from '../site/timing/model.js';
+import {withReference, supportsReference, release} from '../site/timing/mi300x.js';
 import {example} from '../site/timing/example.js';
 import pilot from '../site/timing/pilot.json';
 import report from '../examples/data.json';
@@ -158,7 +159,35 @@ it('the dispatch explorer counts all rows, plots the paired population and pages
   fireEvent.change(screen.getByLabelText('Coverage'), {target: {value: ''}});
   fireEvent.click(screen.getByRole('button', {name: 'Micro'}));
   expect(scores.textContent).toContain('14 / 14');
+  expect(screen.getByRole('img', {name: /14 configurations/})).toBeTruthy();
+  expect(screen.queryByRole('img', {name: /16 configurations/})).toBeNull();
   fireEvent.click(screen.getAllByRole('button', {name: 'a'})[0]);
   expect((await screen.findByText('last')).tagName).toBe('TD');
   expect(screen.getByText('first')).toBeTruthy();
+});
+
+it('joins the pinned release plan by parameters, fails closed on drift and keeps pending cases unscored', () => {
+  const manifest = {
+    report: {description: 'Simulation commit ' + release}, project: {key: 'mgpusim'}, device_key: 'MI300X',
+    progress: {total: 2, points: 3},
+    benchmarks: {strided_write: {params: {n: {}, stride: {}, option: {}}, scaling_param: 'n'}},
+  };
+  expect(supportsReference('mgpusim-mi300x-v5.8.1', manifest)).toBe(true);
+  expect(supportsReference('other', manifest)).toBe(false);
+  const written = {group: 'micro', benchmark: 'strided_write', fixed: {option: '(unspecified)', stride: 32},
+    x: 16, calls: 2, hardware: 120, simulation: 108, error: -100 / 9};
+  const reference = {series: [{
+    benchmark: 'strided_store', axis: 'n', kind: 'micro', parameters: {stride: 32},
+    cases: [[1, {}, [35], [0]], [16, {}, [50, 70], [0, 1]]],
+  }], names: ['k', 'k2']};
+  const join = (rows) => withReference({manifest, rows}, reference);
+  const {rows} = join([written]);
+  expect(rows[0]).toMatchObject({hardware: 35, simulation: null, error: null, reason: 'pending'});
+  expect(rows[1]).toBe(written);
+  expect(timingStats(rows)).toMatchObject({paired: 1, planned: 2});
+  for (const change of [{hardware: 119}, {x: 2}, {calls: 8}, {fixed: {stride: 32}}])
+    expect(() => join([{...written, ...change}])).toThrow(/disagree/);
+  expect(() => join([written, written])).toThrow(/disagree/);
+  reference.series[0].cases[0][0] = 16;
+  expect(() => join([written])).toThrow(/disagree/);
 });

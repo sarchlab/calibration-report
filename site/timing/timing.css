@@ -25,11 +25,11 @@ body:has(.timing):not(.point-details-open) { --side-column: 0px; }
 .tm-controls button[aria-pressed=true], .tm-heading button[aria-pressed=true] { background: var(--accent); color: white; }
 .tm-panel { border: 1px solid var(--border); background: var(--surface); border-radius: 10px; margin: 14px 0;
   font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.tm-score dl { margin: 0; padding: 20px 0; display: grid; grid-template-columns: repeat(5, 1fr); }
+.tm-score dl { margin: 0; padding: 20px 0; display: grid; grid-template-columns: repeat(4, 1fr) 1.45fr; }
 .tm-score dl > div { padding: 0 21px; }
 .tm-score dl > div + div { border-left: 1px solid var(--divider); }
 .tm-score dt { color: var(--muted); font-weight: 550; font-size: 13px; }
-.tm-score dd { font-size: clamp(22px, 2.5vw, 29px); margin: 5px 0 0; font-weight: 650; letter-spacing: -.025em; }
+.tm-score dd { font-size: clamp(20px, 2.25vw, 28px); margin: 5px 0 0; font-weight: 650; letter-spacing: -.025em; }
 .tm-score dl > div:nth-child(-n+2) dd { color: var(--active-tab); }
 .tm-foot { font-size: 13px; padding: 12px 21px; border-top: 1px solid var(--divider); color: var(--muted); }
 .tm-help { margin-left: auto; }
@@ -116,7 +116,7 @@ body:has(.timing):not(.point-details-open) { --side-column: 0px; }
 .tm-list td button:hover { text-decoration: underline; }
 @media (max-width: 760px) {
   .tm-map, .tm-list { padding: 12px; }
-  .tm-map canvas { min-height: 100px; }
+  .tm-map canvas { min-height: 48px; }
   .tm-score dd { font-size: 19px; }
   .tm-score dl > div:last-child dd { font-size: 14px; }
 }
