@@ -193,7 +193,7 @@ async function manifest(pool, key, now) {
       const groups = await runGroups(client, run.id);
       const benchmarks = await rows(
         client,
-        `SELECT id, key, scaling_param, promote FROM cr.benchmarks
+        `SELECT id, key, scaling_param, promote, divide_by_x FROM cr.benchmarks
          WHERE run_id = $1 ORDER BY id`,
         [run.id],
       );
@@ -229,6 +229,7 @@ async function manifest(pool, key, now) {
         benchmarkMeta[benchmark.key] = {
           scaling_param: benchmark.scaling_param,
           ...(benchmark.promote !== null && {promote: benchmark.promote}),
+          ...(benchmark.divide_by_x !== null && {divide_by_x: benchmark.divide_by_x}),
           params: record(),
           values: record(),
         };

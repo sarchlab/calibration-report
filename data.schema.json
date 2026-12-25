@@ -63,6 +63,11 @@
       "additionalProperties": false,
       "properties": {
         "scaling_param": {"type": "string", "minLength": 1},
+        "divide_by_x": {
+          "description": "On the scaling axis, show Y divided by X by default for this benchmark. Viewers can switch back to the original values.",
+          "type": "boolean",
+          "default": false
+        },
         "promote": {
           "description": "The parameter promoted to the X axis of this benchmark's charts by default: a key of params other than scaling_param.",
           "type": "string",

@@ -245,6 +245,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
     await call('open_run', 'before-0008', example.report, example.benchmarks,
       example.progress, 'unassigned', 'study', 'Atlas');
     await sql(readFileSync(new URL('../netlify/database/migrations/0008_validate_device_attempts.sql', import.meta.url), 'utf8'));
+    await sql(readFileSync(new URL('../netlify/database/migrations/20261225131000_divide_by_x.sql', import.meta.url), 'utf8'));
   });
   afterAll(() => pool?.end());
 
@@ -2570,6 +2571,54 @@ describe.skipIf(!dsn)('hosted backend', () => {
       await declare('promote-ok', {promote: 'p'});
       expect((await sql(`SELECT cr.declared_metadata(id) -> 'benchmarks' -> 'b' ->> 'promote' AS promote
         FROM cr.runs WHERE key = 'promote-ok'`)).rows[0].promote).toBe('p');
+    });
+
+    it('stores optional Y ÷ X defaults and preserves old declarations on resume', async () => {
+      const spec = (value) => ({...nwBenchmark, divide_by_x: value});
+      const declare = (key, b) => open(key, {title: 'Ratios', description: '', live: true,
+        groups: {gpu: {name: 'GPU'}}}, {nw: b}, {total: 1, completed: 0, running: 0});
+      for (const invalid of ['true', 0, null, {}])
+        await expect(declare('bad-division', spec(invalid))).rejects.toThrow('divide_by_x must be a boolean');
+      for (const value of [true, false]) {
+        const key = 'divide-by-x-' + value;
+        await declare(key, spec(value));
+        await declare(key, spec(value));
+        expect((await api('/' + key)).body.benchmarks.nw.divide_by_x).toBe(value);
+        const meta = await sql('SELECT cr.declared_metadata(id) AS m FROM cr.runs WHERE key=$1', [key]);
+        expect(meta.rows[0].m.benchmarks.nw.divide_by_x).toBe(value);
+        await declare(key, nwBenchmark);
+        expect((await api('/' + key)).body.benchmarks.nw.divide_by_x).toBe(value);
+        await expect(declare(key, spec(!value))).rejects.toThrow('divide_by_x differs');
+      }
+      const before = (await api('/mgpusim.pre-launch')).body;
+      expect(Object.values(before.benchmarks).every((b) => !('divide_by_x' in b))).toBe(true);
+    });
+
+    it('enables division only on the existing scan and lets the old producer keep writing', async () => {
+      const migration = readFileSync(new URL(
+        '../netlify/database/migrations/20261225131300_scan_display.sql', import.meta.url), 'utf8');
+      const key = 'mgpusim-mi300x-v5.8.1';
+      const scan = {scaling_param: 'array_bytes', params: {array_bytes: {unit: 'B'}},
+        values: {hw: {unit: 'ns', name: 'GPU time'}}};
+      const args = [{title: 'Scan', description: '', live: true, groups: {g: {name: 'GPU'}}},
+        {sequential_memory_scan: scan, other: scan}, {total: 1, running: 0, completed: 0},
+        'mgpusim', 'v5.8.1', 'MI300X'];
+      await call('open_run', key, ...args);
+      const before = await runOf(key);
+      // The test database has its own identity sequence.
+      const scoped = migration.replace('id = 4773', 'id = ' + before.id);
+      await sql(scoped);
+      await sql(scoped);
+      const after = await runOf(key);
+      expect(Number(after.revision)).toBe(Number(before.revision) + 1);
+      expect(after.updated_at).toEqual(before.updated_at);
+      const {benchmarks} = (await api('/' + key)).body;
+      expect(benchmarks.sequential_memory_scan.divide_by_x).toBe(true);
+      expect(benchmarks.other).not.toHaveProperty('divide_by_x');
+      await call('open_run', key, ...args);
+      await put(key, [{group: 'g', benchmark: 'sequential_memory_scan', x: 4096,
+        non_scaling_params: {}, values: {hw: 1024}}]);
+      expect((await api('/' + key)).body.benchmarks.sequential_memory_scan.divide_by_x).toBe(true);
     });
 
     it('keeps a run written before launches with launch as a parameter', async () => {
