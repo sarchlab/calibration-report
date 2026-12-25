@@ -9,6 +9,7 @@ import {describe, expect, test} from 'vitest';
 import {Report} from '../site/App.jsx';
 import {sameRow} from '../site/Charts.jsx';
 import {PointDescription} from '../site/PointDetails.jsx';
+import {chartAnchor} from '../site/ReportLinks.jsx';
 import * as model from '../site/model.js';
 import {
   chartPromote,
@@ -401,6 +402,20 @@ describe('Y ÷ X', () => {
 });
 
 describe('file viewer', () => {
+  test.each([true, false])('a chart link overrides the level default (program %s)', async (program) => {
+    const meta = {...nwBenchmark, promote: 'penalty', display_level: 'program'};
+    const key = program ? plotKey({penalty: 1}) : JSON.stringify([[], 'nw_kernel1', 'penalty']);
+    const id = chartAnchor('gpu', 'rodinia_nw', key, 'ns', program);
+    window.history.replaceState(null, '', '#' + id);
+    try {
+      mount(launchReport(nwPoints(), {rodinia_nw: meta}));
+      await waitFor(() => expect(document.getElementById(id)?.hasAttribute('data-current-permalink')).toBe(true));
+      expect(screen.getByRole('combobox', {name: /X axis/}).value).toBe(program ? '' : 'penalty');
+    } finally {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  });
+
   test('the chart level scopes defaults while manual choices carry across levels', () => {
     const meta = {...nwBenchmark, promote: 'penalty', divide_by_x: true, display_level: 'program'};
     mount(launchReport(nwPoints(), {rodinia_nw: meta}));

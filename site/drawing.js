@@ -224,16 +224,20 @@ function splitScale(ranges) {
   return {transform: interpolate(data, space), inverse: interpolate(space, data)};
 }
 
-// Tick each visible range independently. Keep the endpoints on compact
-// charts and add intermediate values where there is room.
+// Reserve label space for visible range endpoints. The edges of a zoomed
+// view are only clipping bounds, so they get ordinary linear ticks.
 function splitTicks(ranges, min, max, position) {
   return ranges.flatMap(([start, end]) => {
     const lo = Math.max(min, start), hi = Math.min(max, end);
     if (lo > hi) return [];
-    if (lo === hi) return [lo];
+    if (lo === hi) return lo === start || hi === end ? [lo] : [];
     const left = position(lo), right = position(hi);
-    const ticks = linearTicks(lo, hi, Math.max(2, Math.round((right - left) / 44)));
-    return [lo, ...ticks.filter((t) => position(t) > left + 36 && position(t) < right - 36), hi];
+    const ticks = linearTicks(lo, hi, Math.max(2, Math.round((right - left) / 44)))
+      .filter((t) => (lo === start ? position(t) > left + 36 : t >= lo) &&
+        (hi === end ? position(t) < right - 36 : t <= hi));
+    if (lo === start) ticks.unshift(start);
+    if (hi === end) ticks.push(end);
+    return ticks;
   });
 }
 

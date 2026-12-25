@@ -85,6 +85,7 @@ describe('split X on promoted curves', () => {
     const drawn = drawChart(canvas, {...spec, ranges}, theme, benchmarks);
     const {x} = drawn.axes;
     expect(x.scale).toBe('split');
+    expect(x.ticks.map((tick) => tick.label)).toContain('32768');
     expect(lines.map(([px]) => px)).toEqual([128, 256, 32768].map(x.position));
     expect(x.position(256) - x.position(0)).toBeGreaterThan(70);
     expect(x.position(32768) - x.position(512)).toBeGreaterThan(70);
@@ -105,6 +106,11 @@ describe('split X on promoted curves', () => {
     const pan = panView(zoom, zoomed.axes, ['x'], {x: -24});
     const panned = drawChart(canvas, {...spec, ranges}, theme, benchmarks, {view: pan});
     expect(panned.hitPoints.at(-1).x).toBeCloseTo(far.x - 24);
+    const labels = (domain) => drawChart(canvas, {...spec, ranges}, theme, benchmarks, {view: {x: domain}})
+      .axes.x.ticks.map((tick) => tick.label);
+    expect(labels([31.25, 223.125])).toEqual(['50', '100', '150', '200']);
+    expect(labels([31.25, 400])).toContain('256');
+    expect(labels([270, 410])).toEqual([]);
   });
 
   const splitReport = (blocks, revision = 0) => {

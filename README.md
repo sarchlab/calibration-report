@@ -56,6 +56,8 @@ To make widely separated ranges of a numeric promotion readable in one chart, de
 
 **Split X** switches between this view and the continuous axis, including in expanded charts. While split, X log is disabled. Switching back restores the previous scale preference. The bounds apply only when viewing the declared promotion, including a manual selection. Other promotions, categorical axes, the original scaling axis, fitted slopes, statistics and CSV exports stay unchanged.
 
+When resuming a hosted run, omit `promote_breaks` to keep the stored bounds or supply the same bounds again.
+
 ## Pagination and large reports
 
 Device views show 10 benchmarks per page and 6 parameter series per benchmark by default. Each level has page buttons, a direct page-number field (Enter or blur to apply), and a page-size selector. Benchmark page sizes are 5, 10, 20 or 50; series page sizes are 6, 12, 24 or 48. Changing the page size keeps the first visible item on the resulting page. All benchmark and series pages remain accessible.
