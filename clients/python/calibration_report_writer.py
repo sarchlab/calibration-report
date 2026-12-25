@@ -1,7 +1,7 @@
 """Write calibration results to a hosted report database while a job runs.
 
 See docs/backend-design.md §4. The database role used here may only call
-cr.open_run, cr.put_points, cr.heartbeat, and cr.finish_run, which take
+cr.open_run, cr.put_points, cr.put_timing, cr.heartbeat, and cr.finish_run, which take
 data.json-shaped arguments. Depends only on psycopg 3.
 
     with Writer(os.environ["CALIBRATION_REPORT_DSN"], run_key) as w:
@@ -165,6 +165,16 @@ class Writer:
             if len(self._buffer) >= self._batch_points:
                 self.flush()
 
+    def put_timing(self, snapshot):
+        """Replace this run's optional timing document without adding launch points."""
+        _check_timing(snapshot)
+        with self._lock:
+            self.flush()
+            self._connection.call(
+                "SELECT cr.put_timing(%s, %s)", (self.run_key, Json(snapshot))
+            )
+            self._last_write = self._clock()
+
     def set_progress(self, progress):
         """Sent with the next batch; only the run's progress writer calls this."""
         with self._lock:
@@ -248,6 +258,17 @@ class ReportFileError(ValueError):
     """The file is not a data.json object."""
 
 
+def _check_timing(snapshot):
+    if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
+        raise ReportFileError("expected a version 1 timing document")
+    for key in ("device", "protocol", "reference", "unit", "start", "stop", "preparation"):
+        if not isinstance(snapshot.get(key), str) or not snapshot[key].strip():
+            raise ReportFileError("missing timing field " + key)
+    for key in ("cases", "counts"):
+        if not isinstance(snapshot.get(key), list) or not snapshot[key]:
+            raise ReportFileError("timing." + key + " must be a nonempty array")
+
+
 def _check_envelope(data):
     if not isinstance(data, dict):
         raise ReportFileError("the file must contain a JSON object")
@@ -255,7 +276,9 @@ def _check_envelope(data):
     missing = [k for k in members if k not in data]
     if missing:
         raise ReportFileError("missing top-level member(s): " + ", ".join(missing))
-    unknown = sorted(k for k in data if k not in members)
+    if "timing" in data:
+        _check_timing(data["timing"])
+    unknown = sorted(k for k in data if k not in members and k != "timing")
     if unknown:
         raise ReportFileError("unknown top-level member(s): " + ", ".join(unknown))
     if not isinstance(data["data"], list):
@@ -276,6 +299,8 @@ def import_report(dsn, path, run_key, live=False, batch_points=BATCH_POINTS, *,
         writer.open(data["report"], data["benchmarks"], data["progress"])
         for point in data["data"]:
             writer.add(point)
+        if "timing" in data:
+            writer.put_timing(data["timing"])
     if not live:
         finish_run(dsn, run_key, "completed", data["progress"])
 

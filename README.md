@@ -26,6 +26,10 @@ JSON Schema validates the structure. Producers and consumers also check cross-re
 
 Within a tab, the renderer makes one plot for each benchmark, non-scaling parameter combination, and launch kernel. Each value key is a curve over `x`. Each benchmark occupies a full-width card. Its series cards wrap into three, two, or one columns as the available content width narrows, with equal widths and heights within that benchmark. Different benchmarks can have different series-card heights. Series cards use the available width beside the sidebar, including when a narrow landscape view opens point details.
 
+### Timing accuracy
+
+Open **Settings → Timing preview** to compare the MI300X hardware pilot with a separate synthetic scoring example. Select **Timing accuracy** on a run that supplies the optional [timing snapshot](docs/timing.md). This view scores program elapsed time, steady cost and first use separately. Average and P50 use absolute errors over the same eligible cases. Each result counts once. Timing documents never add work to a run or change the existing Program, Kernel or project trends.
+
 ### Program and kernel views
 
 Project trends, run cards and run summaries default to **Program**. Each view can switch to **Kernel**. Each benchmark independently starts in **Kernel** and can switch to **Program**. If any one configuration has more than 100 recorded launches, its benchmark card in that group only offers Program. The limit counts calls including unavailable results across kernels and historical numbered labels. Different scaling values and fixed parameters count separately. The summary can still use Kernel. The summary selection affects the S-curve, CDF, time scatter, rank plot, weighted chart, and statistics. All complete configurations of the same unit in the selected groups rank together. Runs use their own available configurations.

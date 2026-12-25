@@ -42,12 +42,67 @@
       "propertyNames": {"minLength": 1},
       "additionalProperties": {"$ref": "#/$defs/benchmark"}
     },
+    "timing": {"$ref": "#/$defs/timing"},
     "data": {
       "type": "array",
       "items": {"$ref": "#/$defs/point"}
     }
   },
   "$defs": {
+    "timing": {
+      "description": "An independent snapshot of paired timing trials in nanoseconds. See docs/timing.md.",
+      "type": "object",
+      "required": ["version", "device", "protocol", "reference", "unit", "start", "stop", "preparation", "counts", "cases"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "device": {"$ref": "#/$defs/text"},
+        "protocol": {"$ref": "#/$defs/text"},
+        "reference": {"$ref": "#/$defs/text"},
+        "unit": {"$ref": "#/$defs/text"},
+        "start": {"$ref": "#/$defs/text"},
+        "stop": {"$ref": "#/$defs/text"},
+        "preparation": {"$ref": "#/$defs/text"},
+        "counts": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"type": "integer", "minimum": 1}
+        },
+        "range": {
+          "type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": true,
+          "items": {"type": "integer", "minimum": 1}
+        },
+        "cases": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/timingCase"}}
+      }
+    },
+    "text": {"type": "string", "minLength": 1},
+    "timingCase": {
+      "type": "object",
+      "required": ["contract", "benchmark", "label", "wait"],
+      "additionalProperties": false,
+      "properties": {
+        "contract": {"$ref": "#/$defs/text"},
+        "benchmark": {"$ref": "#/$defs/text"},
+        "label": {"$ref": "#/$defs/text"},
+        "wait": {"$ref": "#/$defs/text"},
+        "hardware": {"$ref": "#/$defs/timingSide"},
+        "simulation": {"$ref": "#/$defs/timingSide"},
+        "markerCosts": {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0}}
+      }
+    },
+    "timingSide": {
+      "type": "object", "required": ["contract"], "additionalProperties": false,
+      "properties": {
+        "contract": {"$ref": "#/$defs/text"},
+        "first": {"$ref": "#/$defs/times"},
+        "batches": {"type": "array", "items": {"$ref": "#/$defs/times"}},
+        "reason": {"$ref": "#/$defs/text"},
+        "exclusions": {
+          "type": "object", "propertyNames": {"enum": ["steady", "first", "elapsed"]},
+          "additionalProperties": {"$ref": "#/$defs/text"}
+        }
+      }
+    },
+    "times": {"type": "array", "items": {"type": ["number", "null"]}},
     "group": {
       "type": "object",
       "required": ["name"],

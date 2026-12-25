@@ -185,6 +185,7 @@ async function manifest(pool, key, now) {
         client,
         `SELECT r.id, r.title, r.description, r.state, r.progress, r.revision, r.updated_at,
                 r.logical_run, r.device_key,
+                EXISTS (SELECT FROM cr.run_timings t WHERE t.run_id = r.id) AS has_timing,
                 p.key AS project_key, p.name AS project_name
          FROM cr.runs r JOIN cr.projects p ON p.key = r.project_key WHERE r.key = $1`,
         [key],
@@ -284,6 +285,7 @@ async function manifest(pool, key, now) {
           live: shown.status === 'running',
           groups: reportGroups,
         },
+        ...(run.has_timing && {has_timing: true}),
         group_ids: groupIds,
         group_order: groupOrder,
         benchmark_keys: benchmarks.map((b) => b.key),
@@ -1707,6 +1709,82 @@ async function deviceResponse(pool, store, key, resource, query, env, now, waitU
   return json({project: item, run, summary: value});
 }
 
+// Full-resolution dispatch explorer. Keep the large per-curve parameter
+// objects out of the per-X arrays, and both out of the normal manifest.
+// Only a benchmark with one ns reference and one ns prediction qualifies.
+const timingSources = `
+  SELECT b.id AS benchmark_id, b.key AS benchmark, b.scaling_param,
+    min(s.id) FILTER (WHERE s.role = 'hardware_measurement') AS hw,
+    min(s.id) FILTER (WHERE s.role = 'simulator_output') AS sim
+  FROM cr.benchmarks b JOIN cr.series s ON b.id = s.benchmark_id
+  WHERE b.run_id = $1 AND s.unit = 'ns'
+  GROUP BY b.id
+  HAVING count(*) FILTER (WHERE s.role = 'hardware_measurement') = 1
+     AND count(*) FILTER (WHERE s.role = 'simulator_output') = 1`;
+
+async function dispatchSnapshot(pool, key, query) {
+  return read(pool, async (client) => {
+    const run = await currentRun(client, key, query.get('rid'));
+    const ids = [run.id];
+    const details = query.has('plot');
+    let data;
+    if (details) {
+      // Look up all sibling kernels of this program, including invisible
+      // sources. A matching X may contain a different subset of kernels.
+      const plot = query.get('plot'), x = query.get('x');
+      if (!/^\d{1,18}$/.test(plot) || !x || !Number.isFinite(Number(x)))
+        throw new HttpError(400, 'Invalid configuration');
+      data = await rows(client, `WITH sources AS (${timingSources}),
+        layout AS (SELECT id, group_id, benchmark_id, kernel, ${programParamsSQL} AS fixed
+          FROM cr.plots WHERE run_id = $1)
+        SELECT p.id, l.kernel, p.launch, h.value AS hardware, s.value AS simulation,
+               coalesce(s.state, h.state) AS state, coalesce(s.reason, h.reason) AS reason
+        FROM layout q JOIN layout l USING (group_id, benchmark_id, fixed)
+        JOIN sources t ON t.benchmark_id = l.benchmark_id
+        JOIN cr.points p ON p.plot_id = l.id AND p.x = $3
+        LEFT JOIN cr.observations h ON h.point_id = p.id AND h.series_id = t.hw
+        LEFT JOIN cr.observations s ON s.point_id = p.id AND s.series_id = t.sim
+        WHERE q.id = $2 AND p.id > $4
+        ORDER BY p.id LIMIT 1001`, [...ids, plot, Number(x), nonNegativeInteger(query.get('after'), 0, 'after')]);
+    } else if (query.has('layout')) {
+      data = await rows(client, `WITH sources AS (${timingSources})
+        SELECT min(pl.id) AS plot, g.key AS group_key, t.benchmark, t.scaling_param, ${programParamsSQL} AS fixed
+        FROM cr.plots pl JOIN sources t USING (benchmark_id) JOIN cr.groups g ON g.id = pl.group_id
+        WHERE pl.run_id = $1 GROUP BY g.id, t.benchmark, t.scaling_param, ${programParamsSQL}
+        LIMIT 100001`, ids);
+      data = Object.fromEntries(data.map((r) => [r.plot, [r.group_key, r.benchmark, r.scaling_param, r.fixed]]));
+    } else {
+      // Use the same normalized parameter identity as programAccumulator.
+      // Incomplete sums stay null. Keep verification failures out of scoring
+      // even if a producer preserved their numeric timing for diagnosis.
+      const configs = await rows(client, `WITH sources AS (${timingSources}),
+        layout AS (SELECT id, benchmark_id, min(id) OVER (
+          PARTITION BY group_id, benchmark_id, ${programParamsSQL}) AS program_id
+          FROM cr.plots WHERE run_id = $1)
+        SELECT l.program_id, p.x, count(*)::int AS calls,
+          CASE WHEN count(h.value) = count(*) THEN sum(h.value ORDER BY p.id) END AS hardware,
+          CASE WHEN count(s.value) = count(*) THEN sum(s.value ORDER BY p.id) END AS simulation,
+          coalesce(max(s.state) FILTER (WHERE s.state NOT IN ('queued','running')),
+                   max(h.state) FILTER (WHERE h.state NOT IN ('queued','running')),
+                   CASE WHEN bool_or(s.state = 'running' OR h.state = 'running') THEN 'running'
+                        WHEN bool_or(s.state = 'queued' OR h.state = 'queued') THEN 'queued' END) AS state
+        FROM layout l JOIN sources t USING (benchmark_id)
+        JOIN cr.points p ON p.plot_id = l.id
+        LEFT JOIN cr.observations h ON h.point_id = p.id AND h.series_id = t.hw
+        LEFT JOIN cr.observations s ON s.point_id = p.id AND s.series_id = t.sim
+        GROUP BY l.program_id, p.x ORDER BY l.program_id, p.x LIMIT 100001`, ids);
+      if (configs.length > 100000) throw new HttpError(413, 'Too many configurations for the dispatch explorer');
+      data = configs.map((r) => [Number(r.program_id), r.x, r.calls, r.hardware, r.simulation, r.state]);
+    }
+    const next = details && data.length > 1000 ? data[999].id : null;
+    if (next) data.length = 1000;
+    const body = {revision: run.revision, data, next};
+    if (encoder.encode(JSON.stringify(body)).length > PAGE_BYTES)
+      throw new HttpError(413, 'Dispatch snapshot too large');
+    return json(body);
+  }, 'REPEATABLE READ');
+}
+
 export async function handleApi(
   request,
   {pool, store, env = {}, now = () => Date.now(), waitUntil = null},
@@ -1733,6 +1811,16 @@ export async function handleApi(
     if (parts.length === 0) return await listRuns(pool, query.get('project'), now);
     const [key, resource, ...rest] = parts;
     if (resource === undefined) return await manifest(pool, key, now);
+    if (resource === 'dispatch' && rest.length === 0)
+      return await dispatchSnapshot(pool, key, query);
+    if (resource === 'timing' && rest.length === 0)
+      return await read(pool, async (client) => {
+        const run = await currentRun(client, key, query.get('rid'));
+        const [result] = await rows(client,
+          'SELECT document FROM cr.run_timings WHERE run_id = $1', [run.id]);
+        if (!result) throw new HttpError(404, 'No timing snapshot');
+        return json(result.document);
+      }, 'REPEATABLE READ');
     if (query.has('project') && !rest.length && ['summary', 'stats', 'pairs'].includes(resource))
       return await deviceResponse(pool, store, key, resource, query, env, now, waitUntil);
     if (resource === 'summary' && rest.length === 0)

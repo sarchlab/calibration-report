@@ -393,6 +393,7 @@ function mergeManifest(previous, next) {
   // which crosses the idle cutoff or comes back on a heartbeat without a
   // new revision) may have changed.
   if (
+    previous.has_timing === next.has_timing &&
     previous.updated_at === next.updated_at &&
     previous.status === next.status &&
     previous.ended === next.ended &&
@@ -401,6 +402,7 @@ function mergeManifest(previous, next) {
     return previous;
   return {
     ...previous,
+    has_timing: next.has_timing,
     updated_at: next.updated_at,
     status: next.status,
     ended: next.ended,
@@ -1108,7 +1110,16 @@ export function HostedReport({runKey}) {
         <ReportHeader
           report={report}
           run={run}
-          actions={<DownloadCsv key={manifest.id} runKey={runKey} manifest={manifest} />}
+          actions={<>
+            {Object.values(manifest.benchmarks).some((b) => {
+              const ns = Object.values(b.values).filter((s) => s.unit === 'ns');
+              return ns.filter((s) => s.role === 'hardware_measurement').length === 1 &&
+                ns.filter((s) => s.role === 'simulator_output').length === 1;
+            }) && <Anchor size="xs" href={runHref(runKey) + '&timing=dispatch'}>All dispatch sums</Anchor>}
+            {manifest.has_timing &&
+              <Anchor size="xs" href={runHref(runKey) + '&timing=run&rid=' + manifest.id}>Timing accuracy</Anchor>}
+            <DownloadCsv key={manifest.id} runKey={runKey} manifest={manifest} />
+          </>}
           status={
             error
               ? 'Update failed: ' + error

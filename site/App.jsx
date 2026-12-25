@@ -7,6 +7,8 @@ import {
   useComputedColorScheme,
 } from '@mantine/core';
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -23,6 +25,7 @@ import {OverviewGroups, useOverviewGroups} from './OverviewGroups.jsx';
 import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
 import {benchmarkAnchor, useReportTarget} from './ReportLinks.jsx';
 
+const TimingPage = lazy(() => import('./timing/TimingReport.jsx'));
 const emptyView = {pairs: [], benchmarks: []};
 const benchmarkPageSizes = [5, 10, 20, 50];
 const storageKey = 'calibration-report-theme';
@@ -264,6 +267,7 @@ export function Report({snapshot, revision = 0, waiting = false}) {
                 : ''
           }
           dataLink="./data.json"
+          actions={snapshot.timing && <a href="?timing=file">Timing accuracy</a>}
         />
         <RunProgress progress={progress} live={report.live === true} />
         <Tabs
@@ -392,10 +396,15 @@ function LoadedReport() {
   const query = new URLSearchParams(window.location.search);
   const run = query.get('run');
   const project = query.get('project');
+  const timing = query.get('timing');
   return (
     <>
       <SiteHeader />
-      {run && project ? (
+      {timing ? (
+        <Suspense fallback={<main>Loading timing data…</main>}>
+          <TimingPage source={timing} run={run} rid={query.get('rid')}/>
+        </Suspense>
+      ) : run && project ? (
         <DeviceReport projectKey={project} runKey={run} />
       ) : run ? (
         <HostedReport runKey={run} />

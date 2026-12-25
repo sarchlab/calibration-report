@@ -247,8 +247,82 @@ describe.skipIf(!dsn)('hosted backend', () => {
     await sql(readFileSync(new URL('../netlify/database/migrations/0008_validate_device_attempts.sql', import.meta.url), 'utf8'));
     await sql(readFileSync(new URL('../netlify/database/migrations/20261225131000_divide_by_x.sql', import.meta.url), 'utf8'));
     await sql(readFileSync(new URL('../netlify/database/migrations/20261225144500_display_level.sql', import.meta.url), 'utf8'));
+    await sql(readFileSync(new URL('../netlify/database/migrations/20261225171500_run_timings.sql', import.meta.url), 'utf8'));
   });
   afterAll(() => pool?.end());
+
+  it('lists every configuration and its individual launches, including incomplete sums', async () => {
+    const unavailable = (n, k) => n === 48 && k === 2 ? {state: 'timeout'} : null;
+    const input = launchReport([...nwPoints({unavailable}), ...sradPoints({sizes: [128], iterations: [501]})]);
+    const key = 'dispatch-index';
+    await open(key, input.report, input.benchmarks);
+    await put(key, input.data);
+    const run = await runOf(key);
+    const get = async (query = '') => {
+      const result = await handleApi(new Request('http://localhost/api/v1/runs/' + key +
+        '/dispatch?rid=' + run.id + query), {pool});
+      expect(result.status).toBe(200);
+      return result.json();
+    };
+    const {data: layout} = await get('&layout=1');
+    const {data, revision} = await get();
+    expect(revision).toBe(Number(run.revision));
+    expect(data).toHaveLength(7);
+    expect(data.reduce((n, row) => n + row[2], 0)).toBe(input.data.length);
+    expect(data.filter((r) => r[5] === 'timeout')).toHaveLength(2);
+    for (const [plot, x, calls, hw, sim, state] of data) {
+      const [group, benchmark, scaling, params] = layout[plot];
+      const raw = input.data.filter((r) => r.benchmark === benchmark && r.group === group && r.x === x &&
+        r.non_scaling_params.penalty === params.penalty);
+      expect(scaling).toBe(input.benchmarks[benchmark].scaling_param);
+      expect(hw).toBe(raw.reduce((s, r) => s + r.values.hw, 0));
+      expect(sim).toBe(x === 48 ? null : raw.reduce((s, r) => s + r.values.sim, 0));
+      expect(state).toBe(x === 48 ? 'timeout' : null);
+      const path = '&plot=' + plot + '&x=' + x;
+      const details = await get(path);
+      if (calls > 1000) {
+        const tail = await get(path + '&after=' + details.next);
+        expect(tail.next).toBeNull();
+        details.data.push(...tail.data);
+      }
+      expect(details.data.map((r) => [r.kernel, r.launch, r.hardware]))
+        .toEqual(raw.map((r) => [r.launch.kernel, r.launch.index, r.values.hw]));
+    }
+    await sql('DELETE FROM cr.runs WHERE key = $1', [key]);
+  });
+
+  it('round-trips a timing snapshot without changing progress or launch data', async () => {
+    const timing = JSON.parse(readFileSync(new URL('../site/timing/pilot.json', import.meta.url), 'utf8'));
+    const key = 'timing-snapshot';
+    const get = (suffix = '') => handleApi(new Request('http://localhost/api/v1/runs/' + key + suffix), {pool});
+    await open(key);
+    const before = await runOf(key);
+    const path = '/timing?rid=' + before.id;
+    expect((await get(path)).status).toBe(404);
+    expect(await (await get()).json()).not.toHaveProperty('has_timing');
+    const client = await pool.connect();
+    try {
+      await client.query('SET ROLE cr_ingest');
+      for (let i = 0; i < 2; i++)
+        await client.query('SELECT cr.put_timing($1, $2)', [key, timing]);
+    } finally {
+      await client.query('RESET ROLE');
+      client.release();
+    }
+    expect(await runOf(key)).toEqual(before);
+    expect(await (await get()).json()).toMatchObject({has_timing: true});
+    expect(await (await get(path)).json()).toEqual(timing);
+    expect((await get('/timing?rid=0')).status).toBe(409);
+    await expect(call('put_timing', key, {...timing, version: 2})).rejects.toThrow();
+    await call('finish_run', key, 'completed');
+    await expect(call('put_timing', key, timing)).rejects.toThrow(/completed/);
+    await sql('DELETE FROM cr.runs WHERE key = $1', [key]);
+    expect((await sql('SELECT 1 FROM cr.run_timings WHERE run_id = $1', [before.id])).rows).toEqual([]);
+    importReport({...example, timing}, key);
+    expect((await get(path)).status).toBe(409);
+    expect(await (await get('/timing?rid=' + (await runOf(key)).id)).json()).toEqual(timing);
+    await sql('DELETE FROM cr.runs WHERE key = $1', [key]);
+  });
 
   describe('project catalog', () => {
     it('preserves 0007 identities and both writer grants while allowing legacy assignment', async () => {

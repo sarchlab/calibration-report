@@ -63,6 +63,7 @@ export function SiteHeader() {
             </Button>
           </Menu.Target>
           <Menu.Dropdown>
+            <Menu.Item component="a" href="?timing=pilot">Timing preview</Menu.Item>
             <Menu.Label>Theme</Menu.Label>
             <Menu.RadioGroup value={colorScheme} onChange={setColorScheme}>
               {themes.map(([value, label]) => (
