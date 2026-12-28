@@ -100,6 +100,24 @@ export function adminTests(database) {
     expect(await (await call('session', session)).json()).toEqual({user: null});
   });
 
+  it.each(['offline', 'invalid'])('retires exchanged codes after an %s GitHub identity lookup', async (failure) => {
+    const {call, fetcher} = client(77, ' ');
+    const challenge = firstCookie(await call('start'));
+    await ready();
+    if (failure === 'offline') {
+      fetcher.mockResolvedValueOnce(Response.json({access_token: 'access-secret'}))
+        .mockRejectedValueOnce(new TypeError('offline'));
+    }
+    const response = await call('poll', challenge, {code});
+    expect(response.status).toBe(410);
+    expect((await response.json()).error).toContain('sign in again');
+    expect(response.headers.has('Set-Cookie')).toBe(false);
+    await ready();
+    expect((await call('poll', challenge, {code})).status).toBe(410);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect((await sql('SELECT FROM cr.github_users WHERE github_id = 77')).rowCount).toBe(0);
+  });
+
   it('handles denied, cancelled and expired challenges and expires sessions server-side', async () => {
     const {call} = client(3, 'lisa', [{error: 'access_denied'}]);
     const denied = firstCookie(await call('start'));

@@ -111,11 +111,15 @@ export async function poll(request, code, {pool, fetcher, clientId}) {
     if (auth.error === 'expired_token') return expired();
     throw new Error('Device login failed');
   }
-  const {id, login} = await github(fetcher, 'https://api.github.com/user', {
+  // GitHub has consumed the code. An identity lookup failure requires a fresh sign-in.
+  const account = await github(fetcher, 'https://api.github.com/user', {
     headers: {Authorization: 'Bearer ' + auth.access_token},
-  });
-  if (!Number.isSafeInteger(id) || id < 1 || typeof login !== 'string' || !login)
-    throw new Error('Invalid GitHub identity');
+  }).catch(() => null);
+  const {id, login} = account ?? {};
+  if (!Number.isSafeInteger(id) || id < 1 || typeof login !== 'string' || !login.trim()) {
+    await pool.query('DELETE FROM cr.device_logins WHERE digest = $1', [hash]);
+    return reply({error: 'Could not verify your GitHub account. Please sign in again.'}, 410);
+  }
 
   // Only a still-live challenge can mint one session. A cancelled, expired
   // or already consumed exchange cannot create a user or re-establish login.

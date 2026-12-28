@@ -192,3 +192,19 @@ test('administrators create projects and edit membership by numeric ID', async (
   await waitFor(() => expect(fetcher).toHaveBeenCalledWith('api/admin/create',
     expect.objectContaining({body: JSON.stringify({key: 'other', name: 'Other'})})));
 });
+
+test('replaces stale controls with a refresh link if a saved edit cannot be reloaded', async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(reply(supervisor))
+    .mockResolvedValueOnce(reply({runs: []}))
+    .mockResolvedValueOnce(reply({key: project.key}))
+    .mockRejectedValueOnce(new TypeError('offline'));
+  vi.stubGlobal('fetch', fetcher);
+  renderAdmin();
+  await screen.findByText('No runs yet.');
+  fireEvent.click(button('Save name'));
+  expect((await screen.findByRole('alert')).textContent).toContain('Changes saved.');
+  expect(screen.getByRole('link', {name: 'Refresh the page'}).getAttribute('href')).toBe('?admin');
+  expect(screen.queryByRole('button', {name: 'Save name'})).toBeNull();
+  expect(fetcher.mock.calls.slice(2).map(([url]) => url)).toEqual(['api/admin/rename', 'api/admin/session']);
+});

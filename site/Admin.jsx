@@ -281,7 +281,13 @@ export default function Admin() {
         select(null);
         setSession(result);
       } else {
-        setSession(await api('session'));
+        const latest = await api('session').catch(() => null);
+        if (!latest?.user) {
+          setSession(null);
+          setError(<>Changes saved. <Anchor href="?admin">Refresh the page</Anchor> to load the latest project details.</>);
+          return;
+        }
+        setSession(latest);
         select(result.key);
         setNotice({create: 'Project created.', rename: 'Display name saved.', grant: 'Maintainer added.', revoke: 'Maintainer removed.'}[action]);
       }
