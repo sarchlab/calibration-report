@@ -6,7 +6,7 @@ import {fireEvent, render, screen, waitFor, within} from '@testing-library/react
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {describe, expect, test} from 'vitest';
-import {Report} from '../site/App.jsx';
+import {Report} from './Snapshot.jsx';
 import {sameRow} from '../site/Charts.jsx';
 import {PointDescription} from '../site/PointDetails.jsx';
 import {chartAnchor} from '../site/ReportLinks.jsx';
@@ -374,7 +374,7 @@ describe('Y ÷ X', () => {
     expect(xLog.getAttribute('aria-pressed')).toBe('false');
   });
 
-  test('applies the file default to every chart and keeps manual overrides across promotion', () => {
+  test('applies the benchmark default to every chart and keeps manual overrides across promotion', () => {
     const meta = {...nwBenchmark, divide_by_x: true};
     const data = nwPoints().map((p) => ({...p, x: p.x === 32 ? 0 : p.x}));
     mount(launchReport(data, {rodinia_nw: meta}));
@@ -401,7 +401,7 @@ describe('Y ÷ X', () => {
   });
 });
 
-describe('file viewer', () => {
+describe('in-memory snapshot', () => {
   test.each([true, false])('a chart link overrides the level default (program %s)', async (program) => {
     const meta = {...nwBenchmark, promote: 'penalty', display_level: 'program'};
     const key = program ? plotKey({penalty: 1}) : JSON.stringify([[], 'nw_kernel1', 'penalty']);

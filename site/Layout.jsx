@@ -11,25 +11,28 @@ import {
   useMantineColorScheme,
 } from '@mantine/core';
 import {useId, useMemo} from 'react';
+import lightLogo from './branding/huscarl_lockup_light.svg';
+import darkLogo from './branding/huscarl_lockup_dark.svg';
 import {projectHref} from './ReportLinks.jsx';
 import {runStatusTitle} from './model.js';
 
+// Canvas also needs literal colors. Use darker shades of amber on white.
 const chartColors = {
   light: {
-    grid: '#e5ecee',
-    label: '#526a75',
-    reference: '#69808a',
-    hardware: '#b57e14',
-    simulator: '#16815d',
-    palette: ['#2b7884', '#ad6b19', '#7d54aa', '#a2404b', '#4e782e'],
+    grid: '#dceaf0',
+    label: '#405f6e',
+    reference: '#587783',
+    hardware: '#a35f00',
+    simulator: '#023047',
+    palette: ['#023047', '#a35f00', '#11718b', '#d48a00', '#219ebc', '#586f84'],
   },
   dark: {
-    grid: '#364850',
-    label: '#adbec7',
-    reference: '#8da2ad',
-    hardware: '#e9b64e',
-    simulator: '#55cc9d',
-    palette: ['#69c5d4', '#f0ac66', '#c0a2eb', '#ed939a', '#a1c87e'],
+    grid: '#334756',
+    label: '#bddfec',
+    reference: '#88a4b2',
+    hardware: '#ffb703',
+    simulator: '#8ecae6',
+    palette: ['#8ecae6', '#ffb703', '#219ebc', '#ffffff', '#fb8500', '#bfe1f1'],
   },
 };
 
@@ -51,14 +54,16 @@ export function useChartTheme() {
 }
 export function SiteHeader() {
   const {colorScheme, setColorScheme} = useMantineColorScheme();
+  const scheme = useComputedColorScheme('light', {getInitialValueInEffect: false});
   const themes = [['auto', 'System'], ['light', 'Light'], ['dark', 'Dark']];
   return (
     <header className="site-header">
       <div className="site-header-content">
-        <a className="site-home" href="./">Calibration Report</a>
-        {import.meta.env.VITE_HOSTED === '1' && (
-          <Anchor href="?admin" size="sm" fw={600} ml="auto">Admin</Anchor>
-        )}
+        <a className="site-home" href="./" aria-label="HUSCARL Calibration Report">
+          <img src={scheme === 'dark' ? darkLogo : lightLogo} alt="HUSCARL" />
+          <span>Calibration Report</span>
+        </a>
+        <Anchor href="?admin" size="sm" fw={600} ml="auto">Admin</Anchor>
         <Menu position="bottom-end" withinPortal>
           <Menu.Target>
             <Button size="compact-sm" variant="default" rightSection={<span aria-hidden="true">▾</span>}>
@@ -98,8 +103,7 @@ export function ReportBreadcrumb({project, title}) {
 
 // A run's status badge, `running` or `finished` (runStatus in model.js),
 // its tooltip saying how a finished run ended or when a running one last
-// wrote. `run` is {status, ended, updated_at}; a data.json report only
-// knows whether it is live. The tooltip is a CSS bubble shown on hover and
+// wrote. `run` is {status, ended, updated_at}. The tooltip is a CSS bubble shown on hover and
 // on focus, so keyboard and touch (a tap focuses the badge) reach it too.
 export function RunStatusBadge({run}) {
   const running = run.status === 'running';
@@ -109,7 +113,7 @@ export function RunStatusBadge({run}) {
     <span className="run-status-anchor">
       <Badge
         className={running ? 'live-badge run-status' : 'run-status'}
-        color={running ? 'teal' : 'gray'}
+        color={running ? undefined : 'gray'}
         variant="light"
         leftSection={running ? <span className="live-dot" aria-hidden="true" /> : undefined}
         {...(reason && {
@@ -130,8 +134,8 @@ export function RunStatusBadge({run}) {
 }
 
 // `run`, when given ({status, ended, updated_at}), names the run's status;
-// otherwise a live data.json report shows as running.
-export function ReportHeader({report, run = null, status, dataLink, actions, children}) {
+// a report with just the live flag also shows as running.
+export function ReportHeader({report, run = null, status, actions, children}) {
   const shown = run ?? (report.live === true ? {status: 'running'} : null);
   return (
     <header className="report-header">
@@ -148,19 +152,13 @@ export function ReportHeader({report, run = null, status, dataLink, actions, chi
           {children}
         </div>
         <div className="report-actions">
-          {dataLink && (
-            <Anchor className="report-data-link" href={dataLink} size="xs">
-              Results JSON
-            </Anchor>
-          )}
           {actions}
         </div>
       </div>
     </header>
   );
 }
-// `unit` names what the counts count: data.json progress counts
-// configurations; the hosted viewer's derived progress counts points.
+// `unit` distinguishes configurations from individual points.
 // `loading` draws the same card with placeholders for the counts, which only
 // give them their widths.
 export function RunProgress({progress, live, unit = 'configurations', loading = false}) {

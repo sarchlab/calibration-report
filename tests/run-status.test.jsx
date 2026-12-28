@@ -85,7 +85,7 @@ describe('status badges', () => {
     expect(named.hasAttribute('title')).toBe(false);
   });
 
-  test('a run header shows the run’s status; a live data.json report shows running', () => {
+  test('a run header shows the run’s status; a live report shows running', () => {
     const {unmount} = mount(
       <ReportHeader report={{title: 'R'}} run={{status: 'finished', ended: 'failed', updated_at: recent}} status="" />,
     );

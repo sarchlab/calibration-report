@@ -12,24 +12,16 @@ const button = (name) => screen.getByRole('button', {name});
 const reply = (body, status = 200) => Response.json(body, {status});
 
 afterEach(() => {
-  vi.unstubAllEnvs();
   window.history.replaceState({}, '', '/');
 });
 
-test('only the hosted build enters administration', async () => {
+test('administration opens from its query route with no build flag', async () => {
   window.history.replaceState({}, '', '/?admin');
-  vi.stubEnv('VITE_HOSTED', '0');
-  const fetcher = vi.fn(async () => reply(null, 503));
+  const fetcher = vi.fn(async () => reply({user: null}));
   vi.stubGlobal('fetch', fetcher);
-  const local = render(<App />);
-  await screen.findByText('Waiting for report data');
-  expect(screen.queryByRole('link', {name: 'Admin'})).toBeNull();
-  expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['./data.json']);
-  local.unmount();
-  vi.stubEnv('VITE_HOSTED', '1');
-  fetcher.mockResolvedValueOnce(reply({user: null}));
   render(<App />);
   await screen.findByRole('button', {name: 'Sign in with GitHub'});
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['api/admin/session']);
   expect(screen.getByRole('link', {name: 'Admin'}).getAttribute('href')).toBe('?admin');
 });
 
@@ -207,4 +199,56 @@ test('replaces stale controls with a refresh link if a saved edit cannot be relo
   expect(screen.getByRole('link', {name: 'Refresh the page'}).getAttribute('href')).toBe('?admin');
   expect(screen.queryByRole('button', {name: 'Save name'})).toBeNull();
   expect(fetcher.mock.calls.slice(2).map(([url]) => url)).toEqual(['api/admin/rename', 'api/admin/session']);
+});
+
+test('a missing login configuration keeps a way back to public reports', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => reply({error: 'Sign-in is not configured.'}, 503)));
+  renderAdmin();
+  expect((await screen.findByRole('alert')).textContent).toContain('not configured');
+  expect(screen.getByRole('link', {name: 'View public reports'}).getAttribute('href')).toBe('./');
+});
+
+test('an expired session prompts sign-in and removes the message after authorization', async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(reply(supervisor))
+    .mockResolvedValueOnce(reply({runs: []}))
+    .mockResolvedValueOnce(reply({error: 'Please sign in again.'}, 401))
+    .mockResolvedValueOnce(reply({code: 'DEMO-CODE', interval: 0.01, expiresIn: 900}))
+    .mockResolvedValueOnce(reply({signedIn: true}))
+    .mockResolvedValueOnce(reply(supervisor))
+    .mockResolvedValueOnce(reply({runs: []}));
+  vi.stubGlobal('fetch', fetcher);
+  renderAdmin();
+  await screen.findByText('No runs yet.');
+  fireEvent.click(button('Save name'));
+  expect((await screen.findByRole('alert')).textContent).toContain('Please sign in again.');
+  fireEvent.click(button('Sign in with GitHub'));
+  await screen.findByText('No runs yet.');
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(button('Save name')).toBeTruthy();
+});
+
+test('switching themes during device approval keeps the in-flight poll', async () => {
+  vi.useFakeTimers();
+  let approve;
+  const pending = new Promise((resolve) => { approve = resolve; });
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(reply({user: null}))
+    .mockResolvedValueOnce(reply({code: 'DEMO-CODE', interval: 5, expiresIn: 900}))
+    .mockReturnValueOnce(pending)
+    .mockResolvedValueOnce(reply({user: account, projects: []}));
+  vi.stubGlobal('fetch', fetcher);
+  const view = (scheme) => <MantineProvider forceColorScheme={scheme}><Admin /></MantineProvider>;
+  const {rerender} = render(view('light'));
+  await advance(0);
+  await act(async () => { fireEvent.click(button('Sign in with GitHub')); });
+  await advance(5000);
+  expect(fetcher.mock.calls.at(-1)[0]).toBe('api/admin/poll');
+  rerender(view('dark'));
+  await act(async () => { approve(reply({signedIn: true})); });
+  await advance(10_000);
+  expect(screen.getByText('You have no managed projects yet')).toBeTruthy();
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    'api/admin/session', 'api/admin/start', 'api/admin/poll', 'api/admin/session',
+  ]);
 });

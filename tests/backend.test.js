@@ -995,7 +995,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
         ).toEqual(view.benchmarks.map((b) => [b.id, b.plots.length]));
     });
 
-    it('pages plots with the rows the file viewer shows', async () => {
+    it('pages plots in the same order as the in-memory index', async () => {
       const view = index.groups.get('a').benchmarks.find((b) => b.id === 'gemm');
       const rid = manifest.id;
       const {body, headers} = await api(
@@ -1030,7 +1030,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect((await api(path + '&format=4')).status).toBe(200);
     });
 
-    it('computes exact summary statistics equal to the file viewer', async () => {
+    it('matches the exact summary statistics from the full snapshot', async () => {
       const groupIds = manifest.group_ids;
       for (const [scope, pairs, overview] of [
         ['overview', index.pairs, true],
@@ -1046,7 +1046,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
             ...rankingStats(unitPairs),
             ...errorStats(unitPairs),
           ]);
-          // Pearson's r and the rank card's ranks, as the file viewer computes them.
+          // Compare Pearson's r and ranks with the full snapshot.
           expect(body.scatter[unit].pearson).toEqual(pearsonCorrelations(unitPairs));
           const ranked = summaryCharts(body).scatter.find((chart) => chart.unit === unit).ranked;
           expect(ranked.length).toBe(body.scatter[unit].sample.length);
@@ -1098,7 +1098,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
         expect([body.scope, body.revision, body.offset, body.next]).toEqual([
           scope, summary.revision, 0, null,
         ]);
-        // The same comparisons, labels and parameters as the file viewer's.
+        // The same comparisons, labels and parameters as in the full snapshot.
         const expected = relabelPairs(pairs, overview, (g) => report.report.groups[g].name);
         expect(decodeSamples(body).pairs.map(key).sort()).toEqual(expected.map(key).sort());
         // Cached under the run id and scope like the summary: later reads
@@ -2040,7 +2040,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       expect([...store.entries.keys()]).toEqual([`v1/summary${SUMMARY_FORMAT}/${manifest.id}/overview`]);
     });
 
-    it('computes the weighted errors equal to the file viewer, kernels pooled per parameter set', async () => {
+    it('matches weighted errors from the full snapshot, kernels pooled per parameter set', async () => {
       // The third launch of n=48 has no simulator result.
       const failed = (n, k) => (n === 48 && k === 3 ? {state: 'failed', reason: 'crashed'} : null);
       const data = [
@@ -2211,7 +2211,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       const manifest = await seed('launches', report);
       expect(manifest.benchmarks.rodinia_nw.promote).toBe('penalty');
       expect('promote' in manifest.benchmarks.rodinia_srad).toBe(false);
-      // One plot per (parameters, kernel), as the file viewer has them.
+      // One plot per (parameters, kernel), as in the full snapshot.
       const index = indexReport(report.data, report.benchmarks);
       const fileBenchmarks = index.groups.get('gpu').benchmarks;
       expect(manifest.plots.gpu).toEqual(
@@ -2227,7 +2227,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       const [kernel1, kernel2] = page.plots;
       expect(JSON.parse(kernel1.chart_key)).toEqual([{penalty: 1}, 'nw_kernel1']);
       // Each row is the sum over the kernel's launches at its x, the same
-      // as the file viewer's.
+      // as the in-memory snapshot's.
       const fileRows = (plot) => summedRows(plot.points);
       fileBenchmarks[0].plots.forEach((plot, i) =>
         expect(page.plots[i].rows).toEqual(JSON.parse(JSON.stringify(fileRows(plot)))));
@@ -2501,7 +2501,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
       // A point locates its plot's promoted chart.
       expect(await api(path + '&promote=penalty&point=' + encodeURIComponent(JSON.stringify([body.plots[5].id, 32]))))
         .toMatchObject({status: 200, body: {index: 1, chart_key: body.plots[5].chart_key}});
-      // Slopes, from the page's rows, match the file viewer's.
+      // Slopes, from the page's rows, match the in-memory snapshot's.
       const index = indexReport(report.data, report.benchmarks);
       const [fileChart] = groupCharts(index.groups.get('gpu').benchmarks[0].plots, 'penalty');
       const curves = [{id: 'hw'}, {id: 'sim'}];

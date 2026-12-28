@@ -1,7 +1,7 @@
 import {MantineProvider} from '@mantine/core';
 import {act, fireEvent, render, screen, within} from '@testing-library/react';
 import {describe, expect, test, vi} from 'vitest';
-import {Report} from '../site/App.jsx';
+import {Report} from './Snapshot.jsx';
 import {nearestPoint} from '../site/Charts.jsx';
 import {
   drawChart,
@@ -1017,4 +1017,37 @@ describe('zoomed log CDF', () => {
     );
     expect(drawn.hitPoints.some((p) => p.description.comparisons[0].signedError === 0)).toBe(true);
   });
+});
+
+test.each(['light', 'dark'])('unassigned curves avoid both role colors in %s mode', (scheme) => {
+  const {hw, sim} = benchmarks.fir.values;
+  const other = {name: 'Additional', unit: 'ns'};
+  const data = rows.map((row) => ({...row, values: {...row.values, other: 4}}));
+  const view = (values) => (
+    <MantineProvider forceColorScheme={scheme}>
+      <Report snapshot={{report: {groups}, benchmarks: {fir: {...benchmarks.fir, values}}, data}} />
+    </MantineProvider>
+  );
+  const {rerender, container} = render(view({hw, other, sim}));
+  fireEvent.click(screen.getByRole('tab', {name: 'Example GPU'}));
+  const swatches = () => Array.from(container.querySelectorAll('.series .legend .key'), (key) => key.style.backgroundColor);
+  const first = swatches();
+  expect(first).toHaveLength(3);
+  expect(first.every(Boolean)).toBe(true);
+  expect(new Set(first).size).toBe(3);
+  rerender(view({other, sim, hw}));
+  expect(swatches()).toEqual(first);
+});
+
+test('the six hardware time bands use distinct line patterns matching their legend', () => {
+  const data = Array.from({length: 100}, (_, i) => ({...pairs[i % pairs.length], actual: i + 1}));
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d');
+  const patterns = [];
+  context.setLineDash = (dash) => { patterns.push(dash.join(',')); };
+  canvas.getContext = () => context;
+  drawChart(canvas, {kind: 'ranked', pairs: data, colors}, theme, benchmarks);
+  const legend = patterns.slice(0, 6);
+  expect(new Set(legend).size).toBe(6);
+  expect(patterns.slice(-6)).toEqual(legend);
 });

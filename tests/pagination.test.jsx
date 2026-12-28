@@ -2,7 +2,7 @@ import {MantineProvider} from '@mantine/core';
 import {fireEvent, render, screen, within} from '@testing-library/react';
 import {expect, test} from 'vitest';
 import {chartAnchor} from '../site/ReportLinks.jsx';
-import {Report} from '../site/App.jsx';
+import {Report} from './Snapshot.jsx';
 import {pageWindow} from '../site/Pagination.jsx';
 
 function fixture(benchmarkCount = 12, seriesCount = 8) {

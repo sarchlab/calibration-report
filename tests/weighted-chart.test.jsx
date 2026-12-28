@@ -1,7 +1,7 @@
 import {MantineProvider} from '@mantine/core';
 import {fireEvent, render, screen, waitFor, within} from '@testing-library/react';
 import {afterEach, expect, test} from 'vitest';
-import {Report} from '../site/App.jsx';
+import {Report} from './Snapshot.jsx';
 import {benchmarkAnchor} from '../site/ReportLinks.jsx';
 import {boxStats, buildSummary, launchesBeyond, weightedCharts, weightedTop} from '../site/model.js';
 import {WeightedChart, weightedSuite} from '../site/WeightedChart.jsx';

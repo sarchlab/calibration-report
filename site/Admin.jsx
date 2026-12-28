@@ -1,5 +1,5 @@
 import {Anchor, Badge, Button, Group, NativeSelect, Paper, Progress, Stack, TextInput} from '@mantine/core';
-import {useEffect, useState} from 'react';
+import {useCallback, useEffect, useState} from 'react';
 import {fetchJson, POLL_MS, useRunStats} from './Hosted.jsx';
 import {RunStatusBadge} from './Layout.jsx';
 import {projectHref, runHref} from './ReportLinks.jsx';
@@ -17,11 +17,11 @@ async function api(action, body) {
   throw Object.assign(new Error(message), {status});
 }
 
-function Login({onSession}) {
+function Login({onSession, initialError}) {
   const [challenge, setChallenge] = useState(null);
   const [signedIn, setSignedIn] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(initialError);
   async function start() {
     setError('');
     setBusy(true);
@@ -198,13 +198,13 @@ function Members({project, users, change, busy}) {
           {users && (remove === member.id ? (
             <Group gap="xs">
               <Button size="compact-sm" variant="default" onClick={() => setRemove(null)}>Cancel</Button>
-              <Button size="compact-sm" color="red" disabled={busy} onClick={() => {
+              <Button size="compact-sm" className="admin-confirm" disabled={busy} onClick={() => {
                 setRemove(null);
                 change('revoke', {key: project.key, id: member.id});
               }}>Confirm removal</Button>
             </Group>
           ) : (
-            <Button aria-label={`Remove @${member.login}`} variant="subtle" color="red" size="compact-sm"
+            <Button aria-label={`Remove @${member.login}`} variant="subtle" size="compact-sm"
               disabled={busy} onClick={() => setRemove(member.id)}>Remove</Button>
           ))}
         </div>
@@ -256,15 +256,30 @@ export default function Admin() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  // Keep an in-flight device exchange alive across theme changes.
+  const signedIn = useCallback((next) => {
+    setError('');
+    setSession(next);
+  }, []);
   useEffect(() => {
     document.title = 'Administration · Calibration Report';
     let active = true;
     api('session').then((data) => active && setSession(data), (e) => active && setError(e.message));
     return () => { active = false; };
   }, []);
-  if (!session) return <main>{error ? <p role="alert">{error}</p> : <p role="status">Loading administration…</p>}</main>;
+  if (!session) return (
+    <main>
+      <Paper withBorder radius="md" className="admin-login">
+        <Stack gap="lg">
+          <h1>Project administration</h1>
+          {error ? <p role="alert">{error}</p> : <p role="status">Loading administration…</p>}
+          <Anchor href="./" size="sm">View public reports</Anchor>
+        </Stack>
+      </Paper>
+    </main>
+  );
   const {projects, user, users} = session;
-  if (!user) return <main><Login onSession={setSession} /></main>;
+  if (!user) return <main><Login initialError={error} onSession={signedIn} /></main>;
   const creating = selected === '' && user.admin;
   const project = creating ? null : projects.find((p) => p.key === selected) ?? projects[0];
   function choose(key) {
