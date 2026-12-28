@@ -3,7 +3,8 @@ import {act, fireEvent, render, screen, within} from '@testing-library/react';
 import {expect, test, vi} from 'vitest';
 import {PointDescription, PointProvider} from '../site/PointDetails.jsx';
 import {PlotCanvas, nearestPoint} from '../site/Charts.jsx';
-import App, {Report, useReport} from '../site/App.jsx';
+import App from '../site/App.jsx';
+import {Report} from './Snapshot.jsx';
 import {comparisonPairs, rankStatistics} from '../site/model.js';
 import {setSystemDark, setViewport} from './setup.js';
 import fs from 'node:fs';
@@ -325,45 +326,6 @@ test('scale preference survives switching views', () => {
     screen.getByRole('button', {name: 'X/Y log'}).getAttribute('aria-pressed'),
   ).toBe(after);
 });
-test('live loading supports legacy snapshots, polls data and preserves chart identities on progress-only changes', async () => {
-  vi.useFakeTimers();
-  const raw = {
-    report: {live: true},
-    groups,
-    benchmarks,
-    points: rows(),
-    progress: {completed: 1},
-  };
-  const fetcher = vi
-    .fn()
-    .mockResolvedValueOnce({ok: true, json: async () => raw})
-    .mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({...raw, progress: {completed: 2}}),
-    });
-  vi.stubGlobal('fetch', fetcher);
-  let latest;
-  function Probe() {
-    latest = useReport();
-    return null;
-  }
-  render(<Probe />);
-  await act(async () => {});
-  const first = latest.snapshot;
-  expect(first.report.groups).toBe(groups);
-  expect(first.data).toEqual(raw.points);
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(10000);
-  });
-  expect(latest.snapshot.progress.completed).toBe(2);
-  expect(latest.snapshot.data).toBe(first.data);
-  expect(latest.revision).toBe(1);
-  expect(fetcher).toHaveBeenCalledWith(
-    './data.json',
-    expect.objectContaining({cache: 'no-store'}),
-  );
-  vi.unstubAllGlobals();
-});
 test('touch controls preserve manipulation while portrait panels reserve page-end clearance', () => {
   const css = fs.readFileSync('site/report.css', 'utf8');
   expect(css).toMatch(
@@ -460,9 +422,10 @@ test.each(['pending', 'failed'])(
     vi.stubGlobal('fetch', fetcher);
     render(<App />);
     await act(async () => {});
-    expect(screen.getByRole('status').textContent).toBe(
-      'Waiting for report data',
-    );
+    expect(fetcher.mock.calls.map(([path]) => path)).toEqual(['api/v1/projects']);
+    expect(screen.getByRole(state === 'pending' ? 'status' : 'alert').textContent)
+      .toBe(state === 'pending' ? 'Loading projects' : 'Data unavailable');
+    expect(screen.getByAltText('HUSCARL').getAttribute('src')).toContain('huscarl_lockup_dark.svg');
     expect(document.documentElement.dataset.theme).toBe('dark');
     expect(document.documentElement.dataset.mantineColorScheme).toBe('dark');
   },
@@ -478,7 +441,6 @@ test('waiting page follows system color scheme before data arrives', () => {
   expect(document.documentElement.dataset.theme).toBe('dark');
   act(() => setSystemDark(false));
   expect(document.documentElement.dataset.theme).toBe('light');
-  expect(screen.getByRole('status').textContent).toBe(
-    'Waiting for report data',
-  );
+  expect(screen.getByRole('status').textContent).toBe('Loading projects');
+  expect(screen.getByAltText('HUSCARL').getAttribute('src')).toContain('huscarl_lockup_light.svg');
 });

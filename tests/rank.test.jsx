@@ -1,7 +1,7 @@
 import {MantineProvider} from '@mantine/core';
 import {fireEvent, render, screen, within} from '@testing-library/react';
 import {describe, expect, test} from 'vitest';
-import {Report} from '../site/App.jsx';
+import {Report} from './Snapshot.jsx';
 import {drawChart, zoomAxes} from '../site/drawing.js';
 import {
   averageRanks,

@@ -1,7 +1,7 @@
 import {MantineProvider} from '@mantine/core';
 import {act, fireEvent, render, screen, within} from '@testing-library/react';
 import {describe, expect, test, vi} from 'vitest';
-import {Report} from '../site/App.jsx';
+import {Report} from './Snapshot.jsx';
 import {nearestPoint} from '../site/Charts.jsx';
 import {
   drawChart,

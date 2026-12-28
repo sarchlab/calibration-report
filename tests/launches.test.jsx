@@ -6,7 +6,7 @@ import {fireEvent, render, screen, waitFor, within} from '@testing-library/react
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {describe, expect, test} from 'vitest';
-import {Report} from '../site/App.jsx';
+import {Report} from './Snapshot.jsx';
 import {sameRow} from '../site/Charts.jsx';
 import {PointDescription} from '../site/PointDetails.jsx';
 import {chartAnchor} from '../site/ReportLinks.jsx';

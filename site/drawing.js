@@ -290,7 +290,8 @@ function numericAxis(
 const BAND_QUANTILES = [0.02, 0.25, 0.5, 0.75, 0.98];
 const BAND_MINIMUM = 30;
 const TIME_UNITS = new Set(['ns', 'us', 'µs', 'ms', 's']);
-const BAND_COLORS = ['#4c6fd1', '#3a9bd0', '#36b39b', '#8cbf4d', '#e0a33a', '#d9583b'];
+// Keep adjacent bands distinguishable even when colors look similar.
+const BAND_DASHES = [[], [5, 2], [2, 2], [], [5, 2], [2, 2]];
 
 function formatTime(value, unit, number) {
   return unit === 'ns'
@@ -771,7 +772,8 @@ export function drawChart(
     labels.forEach((label, i) => {
       const left = 12 + (i % columns) * slot;
       const y = top + 14 + Math.floor(i / columns) * 13;
-      ctx.strokeStyle = BAND_COLORS[i];
+      ctx.strokeStyle = chartTheme.palette[i % chartTheme.palette.length];
+      ctx.setLineDash(BAND_DASHES[i]);
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(left, y);
@@ -791,7 +793,8 @@ export function drawChart(
     ctx.lineWidth = 0.9;
     bands.bands.forEach((pairs, i) => {
       if (!pairs.length) return;
-      ctx.strokeStyle = BAND_COLORS[i];
+      ctx.strokeStyle = chartTheme.palette[i % chartTheme.palette.length];
+      ctx.setLineDash(BAND_DASHES[i]);
       ctx.beginPath();
       toPoints(pairs).forEach(([px, py], j) =>
         j ? ctx.lineTo(px, py) : ctx.moveTo(px, py),

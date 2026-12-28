@@ -1,7 +1,7 @@
 // Local preview of the hosted site without Netlify: serves dist/ and the
 // /api/v1 handler against any Postgres with the migration applied. Summaries
 // are cached in memory.
-//   VITE_HOSTED=1 npm run build
+//   npm run build
 //   NETLIFY_DB_URL=postgresql://... node scripts/serve-hosted.mjs [port]
 import {readFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
@@ -17,6 +17,7 @@ pool.on('error', (error) => console.error('Idle database client error:', error.m
 const types = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
   '.css': 'text/css; charset=utf-8',
 };
 

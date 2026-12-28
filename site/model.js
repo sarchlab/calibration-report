@@ -955,7 +955,7 @@ export function errorPercentiles(pairs) {
 }
 
 // The mean of `values`, summed in ascending order so that it does not depend
-// on their order: the file viewer and the server meet comparisons in
+// on their order: the in-memory snapshot and the server meet comparisons in
 // different orders and must agree exactly.
 export function orderedMean(values) {
   const sorted = Float64Array.from(values).sort();
@@ -1546,7 +1546,7 @@ export function summaryCharts(summary) {
   };
 }
 
-// The weighted errors of a summary, or of comparisons in the file viewer
+// The weighted errors of a summary, or of comparisons in the in-memory snapshot
 // (weightedFromPairs), for the weighted chart: for each group {group (its
 // key), error, benchmarks}, each benchmark {benchmark, error, count,
 // launches, q1, median, q3, lo, hi, outliers, above, below}, and `top`,

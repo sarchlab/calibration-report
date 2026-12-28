@@ -973,11 +973,11 @@ function PromoteSelect({benchmark, scaling, params, promote, onPromote}) {
   );
 }
 
-// `charts` (groupCharts) are every chart of the benchmark (file source), or
+// `charts` (groupCharts) are every chart of the benchmark (in-memory snapshot), or
 // with `paged` (API source) only the current page of `count` charts; `wide`
 // is the server's benchmark-wide {count, stats} (absent until it loads).
 // A chart's plots carry either their raw `points` and comparison `pairs`
-// (file source) or their chart `rows` and error `totals` by unit (API
+// (in-memory snapshot) or their chart `rows` and error `totals` by unit (API
 // source). `parameterOrder` is the declaration order of the parameters.
 // `promote` is the promoted parameter or null, and `onPromote(choice)`
 // records a choice of the selector ('' for none).
@@ -1022,7 +1022,7 @@ export function Benchmark({
         id,
         ...info,
         ...(theme.roles.get(info.role) ?? {
-          color: theme.palette[i % theme.palette.length],
+          color: curveColor(theme, i),
           layer: 1,
         }),
       }))
@@ -1032,7 +1032,7 @@ export function Benchmark({
       ? sourceCharts
       : sourceCharts.slice(window.start, window.end);
     return visible.map((chart) => {
-      // Sums and error totals of the visible charts only (file source).
+      // Sums and error totals of the visible charts only (in-memory snapshot).
       const sources = chart.plots.map((plot) => ({
         ...plot,
         rows: plot.rows ?? summedRows(plot.points, true),
@@ -1315,8 +1315,14 @@ function RankScatter({scope, pairs, unit, colors, theme, exact, legend, loadPair
     </div>
   );
 }
-const curveColor = (theme, index) =>
-  theme.palette[index] ?? `hsl(${(index * 137.508) % 360} 62% 48%)`;
+// Additional devices use shades of the same palette in plots and legends.
+function curveColor({palette}, index) {
+  const base = palette[index % palette.length];
+  if (index < palette.length) return base;
+  const other = palette[(index + 1) % palette.length];
+  const percent = 25 + (Math.floor(index / palette.length) * 31) % 50;
+  return `color-mix(in srgb, ${base} ${percent}%, ${other})`;
+}
 
 function Speedup({chart, theme, devices, select, loadPairs, revision, updating}) {
   const anchor = summaryAnchor(null, 'speedup');
@@ -1384,7 +1390,7 @@ const rankShown = (full, view, spec) => visibleRank(full, spec.unit, view, summa
 // at `revision`: `spec` with the comparisons `shown(full, view, spec)` drawn
 // over it, ranks and cumulative shares counted among all comparisons of the
 // full data (of the same revision, so as many as the summary counts). Null
-// without `loadPairs` (the file source draws every pair already).
+// without `loadPairs` (the in-memory snapshot draws every pair already).
 function useFullData(loadPairs, revision, spec, shown) {
   return useMemo(
     () =>
@@ -1402,7 +1408,7 @@ function useFullData(loadPairs, revision, spec, shown) {
     [loadPairs, revision, spec, shown],
   );
 }
-// Summary of one scope, from the full pair list (file source) or from a
+// Summary of one scope, from the full pair list (in-memory snapshot) or from a
 // server summary with exact statistics and sampled charts (API source). With
 // a server summary, `loadPairs()` resolves to every comparison of the
 // summary's scope and revision (fullCharts), which expanded charts draw
