@@ -111,7 +111,10 @@ export async function handleAdmin(request, {pool, env, fetcher = fetch}) {
     return await manage(request, {pool, env}, action, body);
   } catch (error) {
     if (error instanceof GitHubRateLimit) return reply({error: 'GitHub rate limit reached. Try again later.'}, 429);
-    // Provider responses and database errors can contain sensitive details.
+    // Log only allowlisted labels. Provider and database errors may contain secrets.
+    const category = error?.name === 'TimeoutError' ? 'timeout'
+      : error?.severity === 'ERROR' ? 'database' : 'unexpected';
+    console.error('Administration request failed', {action, category});
     return reply({error: 'Project administration is temporarily unavailable. Please try again.'}, 503);
   }
 }

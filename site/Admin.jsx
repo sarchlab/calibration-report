@@ -10,14 +10,16 @@ async function api(action, body) {
     cache: 'no-store',
     ...(body && {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}),
   });
-  if (response.status === 429) throw new Error('Too many requests. Please try again later.');
-  const data = await response.json();
-  if (!response.ok) throw Object.assign(new Error(data.error), {status: response.status});
-  return data;
+  if (response.ok) return response.json();
+  const {status} = response;
+  const data = await response.json().catch(() => null);
+  const message = status === 429 ? 'Too many requests. Please try again later.' : data?.error ?? 'HTTP ' + status;
+  throw Object.assign(new Error(message), {status});
 }
 
 function Login({onSession}) {
   const [challenge, setChallenge] = useState(null);
+  const [signedIn, setSignedIn] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   async function start() {
@@ -35,24 +37,54 @@ function Login({onSession}) {
     if (!challenge) return;
     let stopped = false;
     let timer;
+    let interval = challenge.interval * 1000;
+    const expires = Date.now() + challenge.expiresIn * 1000;
+    function schedule(delay) {
+      timer = setTimeout(poll, Math.min(delay, expires - Date.now()));
+    }
     async function poll() {
+      if (Date.now() >= expires) {
+        setChallenge(null);
+        setError('Code expired. Start again to get a new code.');
+        return;
+      }
       try {
         const next = await api('poll', {code: challenge.code});
         if (stopped) return;
-        if (next.signedIn) {
-          const state = await api('session');
-          if (!state.user) throw new Error('Could not start a session. Enable cookies and try again.');
-          if (!stopped) onSession(state);
-        } else {
-          timer = setTimeout(poll, next.interval * 1000);
+        setError('');
+        if (!next.signedIn) {
+          interval = next.interval * 1000;
+          schedule(interval);
+          return;
         }
       } catch (e) {
         if (stopped) return;
-        setChallenge(null);
-        setError(e.message);
+        if (!e.status || e.status === 408 || e.status === 429 || e.status >= 500) {
+          const reason = e.status === 429 ? 'Too many requests.' : 'Could not check approval.';
+          setError(reason + ' Retrying automatically…');
+          schedule(Math.max(interval, e.status === 429 ? 60_000 : POLL_MS));
+        } else {
+          setChallenge(null);
+          setError(e.message);
+        }
+        return;
+      }
+      // The exchange consumed the code. Only the session can be retried now.
+      setSignedIn(true);
+      try {
+        const state = await api('session');
+        if (stopped) return;
+        if (state.user) onSession(state);
+        else {
+          setChallenge(null);
+          setSignedIn(false);
+          setError('Could not start a session. Enable cookies and try again.');
+        }
+      } catch {
+        if (!stopped) setError('Could not load your session. Reload to try again.');
       }
     }
-    timer = setTimeout(poll, challenge.interval * 1000);
+    schedule(interval);
     return () => {
       stopped = true;
       clearTimeout(timer);
@@ -62,7 +94,9 @@ function Login({onSession}) {
     <Paper withBorder radius="md" className="admin-login">
       <Stack gap="lg">
         <h1>Project administration</h1>
-        {challenge ? (
+        {signedIn ? (
+          error ? <Button component="a" href="?admin">Reload session</Button> : <p role="status">Loading your session…</p>
+        ) : challenge ? (
           <>
             <p>Enter this code on GitHub to authorize your sign-in. Only enter a code you requested here.</p>
             <strong className="admin-code">{challenge.code}</strong>
@@ -104,11 +138,14 @@ function RecentRuns({projectKey}) {
         const page = await fetchJson(projectHref(projectKey), controller.signal);
         if (controller.signal.aborted) return;
         const recent = page.runs.slice(0, 5);
+        setError('');
         setRuns(recent);
-        if (recent.some((r) => r.status === 'running')) timer = setTimeout(refresh, POLL_MS);
+        if (!recent.some((r) => r.status === 'running')) return;
       } catch (e) {
-        if (!controller.signal.aborted) setError(e.message);
+        if (controller.signal.aborted) return;
+        setError(e.message);
       }
+      timer = setTimeout(refresh, POLL_MS);
     }
     refresh();
     return () => {

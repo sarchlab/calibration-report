@@ -55,7 +55,10 @@ export function adminTests(database) {
     expect((await call('create')).status).toBe(401);
     expect(fetcher).not.toHaveBeenCalled();
     fetcher.mockRejectedValueOnce(new Error('sensitive provider failure'));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const failed = await call('start');
+    expect(log.mock.calls).toEqual([['Administration request failed', {action: 'start', category: 'unexpected'}]]);
+    log.mockRestore();
     expect(failed.status).toBe(503);
     expect(await failed.text()).not.toContain('sensitive');
     expect((await sql("SELECT has_table_privilege('cr_ingest', 'cr.sessions', 'SELECT') AS allowed")).rows[0].allowed).toBe(false);

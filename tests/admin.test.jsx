@@ -1,5 +1,5 @@
 import {MantineProvider} from '@mantine/core';
-import {fireEvent, render, screen, waitFor} from '@testing-library/react';
+import {act, fireEvent, render, screen, waitFor} from '@testing-library/react';
 import {afterEach, expect, test, vi} from 'vitest';
 import Admin from '../site/Admin.jsx';
 import App from '../site/App.jsx';
@@ -53,16 +53,93 @@ test('waits for device approval, then shows a user without privileges and signs 
   expect(fetcher.mock.calls.at(-1)[0]).toBe('api/admin/logout');
 });
 
-test('shows a new sign-in option after a stale device code', async () => {
+test.each([[403, 'Authorization declined'], [410, 'Code expired']])('ends sign-in on HTTP %i', async (status, error) => {
   vi.stubGlobal('fetch', vi.fn()
     .mockResolvedValueOnce(reply({user: null}))
     .mockResolvedValueOnce(reply({code: 'TEST-CODE', interval: 0.01, expiresIn: 900}))
-    .mockResolvedValueOnce(reply({error: 'Code expired'}, 410)));
+    .mockResolvedValueOnce(reply({error}, status)));
   renderAdmin();
   fireEvent.click(await screen.findByRole('button', {name: 'Sign in with GitHub'}));
-  expect((await screen.findByRole('alert')).textContent).toBe('Code expired');
+  expect((await screen.findByRole('alert')).textContent).toBe(error);
   expect(button('Sign in with GitHub')).toBeTruthy();
   expect(screen.queryByText('TEST-CODE')).toBeNull();
+});
+
+const advance = (ms) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+async function beginSignIn(expiresIn = 900) {
+  vi.useFakeTimers();
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(reply({user: null}))
+    .mockResolvedValueOnce(reply({code: 'TEST-CODE', interval: 5, expiresIn}));
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { renderAdmin(); });
+  await act(async () => { fireEvent.click(button('Sign in with GitHub')); });
+  return fetcher;
+}
+
+test('keeps the code through transient failures and retries only the session after approval', async () => {
+  const fetcher = await beginSignIn();
+  fetcher.mockRejectedValueOnce(new TypeError('offline'))
+    .mockResolvedValueOnce(new Response('busy', {status: 429}))
+    .mockResolvedValueOnce(reply({}, 503))
+    .mockResolvedValueOnce(reply({interval: 5}, 202))
+    .mockResolvedValueOnce(reply({signedIn: true}))
+    .mockRejectedValueOnce(new TypeError('offline'));
+  await advance(5000);
+  expect(screen.getByText('TEST-CODE')).toBeTruthy();
+  expect(screen.getByRole('alert').textContent).toContain('Retrying');
+  await advance(10_000 + 59_999);
+  expect(fetcher).toHaveBeenCalledTimes(4);
+  await advance(1 + 10_000);
+  expect(screen.queryByRole('alert')).toBeNull();
+  await advance(5000);
+  expect(screen.queryByText('TEST-CODE')).toBeNull();
+  expect(screen.getByRole('link', {name: 'Reload session'}).getAttribute('href')).toBe('?admin');
+  await advance(60_000);
+  expect(fetcher).toHaveBeenCalledTimes(8);
+  expect(fetcher.mock.calls.at(-1)[0]).toBe('api/admin/session');
+});
+
+test('ends retries at device expiry even while offline', async () => {
+  const fetcher = await beginSignIn(8);
+  fetcher.mockRejectedValueOnce(new TypeError('offline'));
+  await advance(8000);
+  expect(screen.getByRole('alert').textContent).toContain('Code expired');
+  expect(screen.queryByText('TEST-CODE')).toBeNull();
+  expect(fetcher).toHaveBeenCalledTimes(3);
+});
+
+test('recovers from initial and live run list errors and stops retrying on unmount', async () => {
+  vi.useFakeTimers();
+  const list = vi.fn()
+    .mockRejectedValueOnce(new TypeError('offline'))
+    .mockResolvedValueOnce(reply({runs: [{id: 1, key: 'r1', title: 'Experiment', status: 'running'}]}))
+    .mockResolvedValueOnce(reply({error: 'busy'}, 503))
+    .mockResolvedValueOnce(reply({runs: []}));
+  vi.stubGlobal('fetch', vi.fn(async (url) => {
+    if (url === 'api/admin/session') return reply(supervisor);
+    if (url.includes('/stats')) return reply({state: 'completed', group_keys: [], summary: {}});
+    return list();
+  }));
+  const view = renderAdmin();
+  await advance(0);
+  expect(screen.getByRole('alert').textContent).toBe('offline');
+  await advance(10_000);
+  expect(screen.queryByRole('alert')).toBeNull();
+  await advance(10_000);
+  expect(screen.getByRole('alert').textContent).toBe('busy');
+  expect(screen.getByText('Experiment')).toBeTruthy();
+  await advance(10_000);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByText('No runs yet.')).toBeTruthy();
+  view.unmount();
+  list.mockRejectedValueOnce(new TypeError('offline'));
+  const next = renderAdmin();
+  await advance(0);
+  next.unmount();
+  await advance(10_000);
+  expect(list).toHaveBeenCalledTimes(5);
 });
 
 test('maintainers see actual program progress over initial producer counts and lose edit access on revocation', async () => {
