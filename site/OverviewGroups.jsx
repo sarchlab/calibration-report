@@ -1,4 +1,4 @@
-// Which groups the Overview summary covers, shared by both viewers.
+// Which groups the Overview summary covers.
 import {Button} from '@mantine/core';
 import {useCallback, useMemo, useState} from 'react';
 import {MAX_SELECTABLE_GROUPS} from './model.js';

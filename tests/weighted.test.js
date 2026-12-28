@@ -111,7 +111,7 @@ test('does not depend on the order of the comparisons', () => {
   expect(weighted([...rows].reverse())).toEqual(weighted(rows));
 });
 
-test('the summary encodes the box plot of each benchmark compactly, as the file viewer has it', () => {
+test('the summary encodes the box plot of each benchmark compactly, as in the full snapshot', () => {
   // Plots 1 and 2 are two kernels of one parameter set (series 1); plot 3 another.
   const rows = [
     row('g', 'a', 1, 10, {plot: 1, series: 1, non_scaling_params: {p: 1}, ...launch('k1', 0)}),
@@ -229,7 +229,7 @@ test('a benchmark with many outliers keeps exact statistics and draws a rank sam
   expect([decoded.count, decoded.launches, decoded.outliers.length]).toEqual([1600, 3200, OUTLIER_DOTS]);
   expect(decoded.outliers.at(-1)).toBe(1299);
   // The counts beyond the trimmed axis are exact over every launch, alike in
-  // both viewers: the 600 launches under 1%, and those over the top edge.
+  // both representations: the 600 launches under 1%, and those over the top edge.
   const all = rows.map((r) => r.values.sim - r.values.hw);
   const top = weightedCharts(summary).top;
   expect(decoded.below).toBe(600);
@@ -285,7 +285,7 @@ test('many benchmarks share the dot budget, each keeping its extremes', () => {
   expect(outlierDots(16000)).toBe(2);
 });
 
-test('benchmarks whose encoded errors tie rank alike in the hosted and file viewers', async () => {
+test('benchmarks whose encoded errors tie rank alike in the hosted summary and the full snapshot', async () => {
   const {weightedSuite} = await import('../site/WeightedChart.jsx');
   // b and a differ past four digits, and c in another group ties them there.
   const rows = [

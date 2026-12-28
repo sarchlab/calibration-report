@@ -72,7 +72,7 @@ describe('ranks', () => {
       const all = byUnit.get(unit.unit);
       expect(unit.count).toBe(all.length);
       expect(unit.ranked).toHaveLength(4);
-      // The file viewer's ranks over every comparison of the unit.
+      // The in-memory snapshot's ranks over every comparison of the unit.
       const exact = new Map(rankPairs(all).map((pair) => [identity(pair), pair]));
       // Ranks among the sample alone would differ.
       const amongSample = new Map(rankPairs(unit.pairs).map((pair) => [identity(pair), pair]));
@@ -93,7 +93,7 @@ describe('ranks', () => {
     }
   });
 
-  test('zoomed full data ranks every comparison of a unit as the file viewer does', () => {
+  test('zoomed full data ranks every comparison of a unit as the in-memory snapshot does', () => {
     const full = fullCharts([{...buildPairs(input), revision: 1}]);
     for (const [unit, all] of byUnit) {
       const exact = new Map(rankPairs(all).map((pair) => [identity(pair), pair]));
@@ -316,7 +316,7 @@ describe('rank chart drawing', () => {
   });
 });
 
-describe('file viewer rank card', () => {
+describe('in-memory snapshot rank card', () => {
   const snapshot = {
     report: {groups: {g: {name: 'G'}}},
     benchmarks,
@@ -333,7 +333,7 @@ describe('file viewer rank card', () => {
     const rank = card('Rank: measured vs. simulated');
     const plots = rank.querySelectorAll('.plot');
     expect(plots).toHaveLength(2);
-    // The file viewer draws every comparison: no sample note.
+    // The in-memory snapshot draws every comparison: no sample note.
     expect(within(rank).queryByText(/comparisons shown/)).toBeNull();
     for (const plot of plots)
       expect(Array.from(plot.querySelectorAll('.stats dt'), (dt) => dt.textContent)).toEqual([
@@ -347,7 +347,7 @@ describe('file viewer rank card', () => {
       ]);
       expect(entries.map(([name]) => name)).toEqual(['Pearson r (log)', 'Pearson r (raw)']);
     }
-    // Exact values of the file viewer's own comparisons.
+    // Exact values of the in-memory snapshot's own comparisons.
     const [log, raw] = pearsonCorrelations(byUnit.get('ns'));
     expect(within(scatter).getByText(log.toFixed(4))).toBeTruthy();
     expect(within(scatter).getByText(raw.toFixed(4))).toBeTruthy();

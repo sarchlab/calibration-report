@@ -227,3 +227,28 @@ test('an expired session prompts sign-in and removes the message after authoriza
   expect(screen.queryByRole('alert')).toBeNull();
   expect(button('Save name')).toBeTruthy();
 });
+
+test('switching themes during device approval keeps the in-flight poll', async () => {
+  vi.useFakeTimers();
+  let approve;
+  const pending = new Promise((resolve) => { approve = resolve; });
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(reply({user: null}))
+    .mockResolvedValueOnce(reply({code: 'DEMO-CODE', interval: 5, expiresIn: 900}))
+    .mockReturnValueOnce(pending)
+    .mockResolvedValueOnce(reply({user: account, projects: []}));
+  vi.stubGlobal('fetch', fetcher);
+  const view = (scheme) => <MantineProvider forceColorScheme={scheme}><Admin /></MantineProvider>;
+  const {rerender} = render(view('light'));
+  await advance(0);
+  await act(async () => { fireEvent.click(button('Sign in with GitHub')); });
+  await advance(5000);
+  expect(fetcher.mock.calls.at(-1)[0]).toBe('api/admin/poll');
+  rerender(view('dark'));
+  await act(async () => { approve(reply({signedIn: true})); });
+  await advance(10_000);
+  expect(screen.getByText('You have no managed projects yet')).toBeTruthy();
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    'api/admin/session', 'api/admin/start', 'api/admin/poll', 'api/admin/session',
+  ]);
+});

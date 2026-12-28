@@ -193,10 +193,9 @@ const columnKey = (column) => JSON.stringify([column.group, column.benchmark]);
 // The groups `data` as one suite: every benchmark (with its `group`) in one
 // list by decreasing error to four significant digits (as a summary encodes
 // it), ties by group order and then in each group's own order (by exact
-// error and then benchmark: weightedAccuracy), so that the hosted and file
-// viewers rank alike; and the suite's weighted error, the mean of all its
-// benchmarks' errors (exact, as each benchmark's error counts all its
-// series). One group's is its own.
+// error and then benchmark: weightedAccuracy). The suite's weighted error
+// is the mean of all its benchmarks' errors (exact, as each benchmark's
+// error counts all its series). One group's is its own.
 export function weightedSuite(data) {
   const columns = data
     .flatMap(({group, benchmarks}, order) => benchmarks.map((column) => ({...column, group, order})))

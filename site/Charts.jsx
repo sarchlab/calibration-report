@@ -1017,12 +1017,15 @@ export function Benchmark({
   const divide = !promote && (preferences.get(ratioKey) ?? defaultDivide);
   const promotable = (parameterOrder ?? Object.keys(meta.params)).filter((key) => key !== scaling);
   const charts = useMemo(() => {
+    // Reserve the two role colors regardless of value declaration order.
+    const otherColors = theme.palette.filter((c) => c !== theme.hardware && c !== theme.simulator);
+    let nextOther = 0;
     const curves = Object.entries(meta.values)
-      .map(([id, info], i) => ({
+      .map(([id, info]) => ({
         id,
         ...info,
         ...(theme.roles.get(info.role) ?? {
-          color: curveColor(theme, i),
+          color: curveColor(otherColors, nextOther++),
           layer: 1,
         }),
       }))
@@ -1316,7 +1319,7 @@ function RankScatter({scope, pairs, unit, colors, theme, exact, legend, loadPair
   );
 }
 // Additional devices use shades of the same palette in plots and legends.
-function curveColor({palette}, index) {
+function curveColor(palette, index) {
   const base = palette[index % palette.length];
   if (index < palette.length) return base;
   const other = palette[(index + 1) % palette.length];
@@ -1329,7 +1332,7 @@ function Speedup({chart, theme, devices, select, loadPairs, revision, updating})
   const {close} = usePoints();
   const colors = useMemo(() => new Map(
     devices.filter((key) => key !== chart.baseline).map((key, i) => [key, {
-      name: key, color: curveColor(theme, i),
+      name: key, color: curveColor(theme.palette, i),
     }]),
   ), [devices, chart.baseline, theme]);
   const spec = useMemo(() => ({
@@ -1433,7 +1436,7 @@ export function Summary({
       for (const curve of curves)
         if (!colors.has(curve.id))
           colors.set(curve.id, {
-            color: curveColor(theme, colors.size),
+            color: curveColor(theme.palette, colors.size),
             name: curve.name,
           });
       return colors;

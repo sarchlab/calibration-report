@@ -291,7 +291,7 @@ const BAND_QUANTILES = [0.02, 0.25, 0.5, 0.75, 0.98];
 const BAND_MINIMUM = 30;
 const TIME_UNITS = new Set(['ns', 'us', 'µs', 'ms', 's']);
 // Keep adjacent bands distinguishable even when colors look similar.
-const BAND_DASHES = [[], [5, 2], [2, 2], [], [5, 2], [2, 2]];
+const BAND_DASHES = [[], [6, 3], [2, 2], [8, 2, 2, 2], [3, 4], [1, 3]];
 
 function formatTime(value, unit, number) {
   return unit === 'ns'
@@ -758,7 +758,7 @@ export function drawChart(
       (label, i) => label + (bands.bands[i].length ? '' : ' (none)'),
     );
     const widest = Math.max(...labels.map((label) => ctx.measureText(label).width));
-    const columns = [3, 2, 1].find((n) => 16 + widest + 6 <= width / n) ?? 1;
+    const columns = [3, 2, 1].find((n) => 24 + widest + 6 <= width / n) ?? 1;
     return {labels, columns, rows: Math.ceil(labels.length / columns), slot: width / columns};
   }
 
@@ -777,10 +777,10 @@ export function drawChart(
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(left, y);
-      ctx.lineTo(left + 12, y);
+      ctx.lineTo(left + 20, y);
       ctx.stroke();
       ctx.fillStyle = chartTheme.label;
-      ctx.fillText(label, left + 16, y);
+      ctx.fillText(label, left + 24, y);
     });
     ctx.restore();
   }

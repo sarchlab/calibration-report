@@ -511,7 +511,7 @@ test('a project card shows a stale running run as finished', async () => {
 
 test('the persistent settings menu contains the theme choice', async () => {
   mount(<SiteHeader />);
-  expect(screen.getByRole('link', {name: 'Calibration Report'}).getAttribute('href')).toBe('./');
+  expect(screen.getByRole('link', {name: 'HUSCARL Calibration Report'}).getAttribute('href')).toBe('./');
   fireEvent.click(screen.getByRole('button', {name: 'Settings'}));
   expect(await screen.findByRole('menuitemradio', {name: 'Dark'})).toBeTruthy();
 });
@@ -1572,7 +1572,7 @@ describe('expanded summary charts', () => {
     expect(Array.from(figure.querySelectorAll('.stats dt'), (dt) => dt.textContent)).toEqual([
       'Kendall’s τ-b', 'Pairwise ordering accuracy', 'Spearman’s ρ',
     ]);
-    // The overview's twelve comparisons, ranked as the file viewer ranks them.
+    // The overview's twelve comparisons, ranked as the in-memory snapshot ranks them.
     const exact = new Set(
       rankPairs(comparisonPairs(rows, benchmarks)).flatMap((pair) =>
         [pair.measuredRank, pair.simulatedRank].map(String),

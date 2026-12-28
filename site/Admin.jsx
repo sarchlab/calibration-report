@@ -1,5 +1,5 @@
 import {Anchor, Badge, Button, Group, NativeSelect, Paper, Progress, Stack, TextInput} from '@mantine/core';
-import {useEffect, useState} from 'react';
+import {useCallback, useEffect, useState} from 'react';
 import {fetchJson, POLL_MS, useRunStats} from './Hosted.jsx';
 import {RunStatusBadge} from './Layout.jsx';
 import {projectHref, runHref} from './ReportLinks.jsx';
@@ -256,6 +256,11 @@ export default function Admin() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  // Keep an in-flight device exchange alive across theme changes.
+  const signedIn = useCallback((next) => {
+    setError('');
+    setSession(next);
+  }, []);
   useEffect(() => {
     document.title = 'Administration · Calibration Report';
     let active = true;
@@ -274,14 +279,7 @@ export default function Admin() {
     </main>
   );
   const {projects, user, users} = session;
-  if (!user) return (
-    <main>
-      <Login initialError={error} onSession={(next) => {
-        setError('');
-        setSession(next);
-      }} />
-    </main>
-  );
+  if (!user) return <main><Login initialError={error} onSession={signedIn} /></main>;
   const creating = selected === '' && user.admin;
   const project = creating ? null : projects.find((p) => p.key === selected) ?? projects[0];
   function choose(key) {

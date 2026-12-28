@@ -24,7 +24,7 @@ const chartColors = {
     reference: '#587783',
     hardware: '#a35f00',
     simulator: '#023047',
-    palette: ['#023047', '#a35f00', '#15829c', '#100e1b', '#219ebc', '#8b6a14'],
+    palette: ['#023047', '#a35f00', '#11718b', '#d48a00', '#219ebc', '#586f84'],
   },
   dark: {
     grid: '#334756',
@@ -59,7 +59,7 @@ export function SiteHeader() {
   return (
     <header className="site-header">
       <div className="site-header-content">
-        <a className="site-home" href="./" aria-label="Calibration Report">
+        <a className="site-home" href="./" aria-label="HUSCARL Calibration Report">
           <img src={scheme === 'dark' ? darkLogo : lightLogo} alt="HUSCARL" />
           <span>Calibration Report</span>
         </a>
