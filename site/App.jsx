@@ -7,6 +7,8 @@ import {
   useComputedColorScheme,
 } from '@mantine/core';
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -23,6 +25,7 @@ import {OverviewGroups, useOverviewGroups} from './OverviewGroups.jsx';
 import {PageControls, pageContaining, pageWindow} from './Pagination.jsx';
 import {benchmarkAnchor, useReportTarget} from './ReportLinks.jsx';
 
+const Admin = /* @__PURE__ */ lazy(() => import('./Admin.jsx'));
 const emptyView = {pairs: [], benchmarks: []};
 const benchmarkPageSizes = [5, 10, 20, 50];
 const storageKey = 'calibration-report-theme';
@@ -395,7 +398,11 @@ function LoadedReport() {
   return (
     <>
       <SiteHeader />
-      {run && project ? (
+      {import.meta.env.VITE_HOSTED === '1' && query.has('admin') ? (
+        <Suspense fallback={<main role="status">Loading administration…</main>}>
+          <Admin />
+        </Suspense>
+      ) : run && project ? (
         <DeviceReport projectKey={project} runKey={run} />
       ) : run ? (
         <HostedReport runKey={run} />

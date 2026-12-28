@@ -56,6 +56,9 @@ export function SiteHeader() {
     <header className="site-header">
       <div className="site-header-content">
         <a className="site-home" href="./">Calibration Report</a>
+        {import.meta.env.VITE_HOSTED === '1' && (
+          <Anchor href="?admin" size="sm" fw={600} ml="auto">Admin</Anchor>
+        )}
         <Menu position="bottom-end" withinPortal>
           <Menu.Target>
             <Button size="compact-sm" variant="default" rightSection={<span aria-hidden="true">▾</span>}>

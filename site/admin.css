@@ -1,0 +1,29 @@
+body:has(.admin, .admin-login) { --side-column: 0px; }
+.admin .admin-row { position: relative; }
+.admin .run-status-anchor { position: static; }
+.admin .run-status-tip { left: auto; right: 0; max-width: min(260px, 100%); }
+.admin, .admin-login { overflow-wrap: anywhere; line-height: 1.45; }
+.admin-login { max-width: 440px; margin: 6vh auto; padding: clamp(20px, 5vw, 36px); }
+.admin-login h1 { font-size: 28px; }
+.admin-login p { margin: 0; }
+.admin-code { text-align: center; letter-spacing: .1em; background: var(--stat-surface); padding: 14px; font: 700 26px monospace; color: var(--active-tab); border-radius: 8px; user-select: all; }
+.admin h2 { font-size: 17px; margin: 0; letter-spacing: -.015em; }
+.admin-grid { display: grid; grid-template-columns: minmax(265px, 28%) minmax(0, 1fr); gap: 20px; align-items: start; }
+.admin-grid > *, .admin-row > * { min-width: 0; }
+.admin-item { display: block; width: 100%; padding: 10px 12px; border: 0; border-radius: 7px; background: transparent; text-align: left; font: inherit; color: inherit; cursor: pointer; }
+.admin-item:hover { background: var(--stat-surface); }
+.admin-item[aria-pressed="true"] { background: var(--live-surface); color: var(--live-text); }
+.admin small { color: var(--secondary); font-size: 12px; display: block; }
+.admin code { font-size: 13px; color: var(--muted); }
+.admin-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--divider); }
+.admin-row > div:first-child { flex: 1 1 170px; }
+.admin-progress { flex: 0 1 185px; }
+.admin-controls { display: flex; align-items: flex-end; gap: 12px; margin-top: 16px; }
+.admin-controls > :first-child { flex: 1; min-width: 0; }
+.admin [role="alert"], .admin-login [role="alert"] { color: var(--failed); }
+.admin [role="status"] { color: var(--live-text); }
+@media (max-width: 750px) {
+  .admin-grid { grid-template-columns: minmax(0, 1fr); }
+  .admin-grid nav { max-height: 230px; overflow-y: auto; }
+  .admin-controls { flex-direction: column; align-items: stretch; }
+}
