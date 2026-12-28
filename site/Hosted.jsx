@@ -133,7 +133,7 @@ export const STATS_REQUEST_MS = 30_000;
 export const STATS_PENDING_MS = 3 * 60_000;
 const needsStatsPoll = (body, followLive) =>
   (followLive || body.summary.revision < body.revision) && body.state === 'running' && !isStale(body);
-function useRunStats(runs, program, followLive) {
+export function useRunStats(runs, program, followLive) {
   const [stats, setStats] = useState(() => new Map());
   // A project poll may update the header while a costly cold computation
   // is in flight. Restart the queue only when its jobs change.

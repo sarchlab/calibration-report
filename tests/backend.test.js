@@ -9,6 +9,7 @@ import {join} from 'node:path';
 import pg from 'pg';
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest';
 import {handleApi, LEASE_MS, POLL_MARGIN_MS} from '../netlify/lib/api.js';
+import {adminTests} from './admin-db.js';
 import {runCsv} from '../site/csv.js';
 import {
   gaussianPoints,
@@ -249,6 +250,8 @@ describe.skipIf(!dsn)('hosted backend', () => {
     await sql(readFileSync(new URL('../netlify/database/migrations/20261225144500_display_level.sql', import.meta.url), 'utf8'));
   });
   afterAll(() => pool?.end());
+
+  describe('hosted administration', () => adminTests(() => pool));
 
   describe('project catalog', () => {
     it('preserves 0007 identities and both writer grants while allowing legacy assignment', async () => {

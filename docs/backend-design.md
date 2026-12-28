@@ -69,10 +69,27 @@ GitHub Actions job (simulator repo)                              browser
 ```
 
 - **Netlify Database** stores every run ([overview](https://docs.netlify.com/build/data-and-storage/netlify-database/)). Schema changes are SQL migrations in `netlify/database/migrations/`, applied by Netlify before each production deploy is published ([migrations](https://docs.netlify.com/build/data-and-storage/netlify-database/migrations/)).
-- **Producers write directly to the database.** There is no write API. A runner connects with a dedicated `cr_ingest` login whose only privilege is executing four SQL functions (§4).
-- **Netlify Functions never write to the database.** They query through `getDatabase()` from `@netlify/database` ([API](https://docs.netlify.com/build/data-and-storage/netlify-database/api/)). Every query runs inside a read-only transaction, because the platform-provided connection is the owner role. Functions accept only `GET`.
+- **Producers write reports directly to the database.** There is no report ingestion API. A runner connects with a dedicated `cr_ingest` login whose only privilege is executing four SQL functions (§4).
+- **Public report reads** under `/api/v1/` query through `getDatabase()` from `@netlify/database` ([API](https://docs.netlify.com/build/data-and-storage/netlify-database/api/)). Every query runs inside a read-only transaction, because the platform-provided connection is the owner role. This route accepts only `GET`. A separate [management function](#hosted-management) can write account and project data.
 - **Summaries are computed by a Function on request and cached in Netlify Blobs** (§5). The Function imports the statistics code from `site/model.js`, so the browser and the server share one implementation.
 - **The viewer** is the existing Vite build, deployed by Netlify. It gains an API data source next to the existing `data.json` source (§6).
+
+### Hosted management
+
+`netlify/functions/admin.mjs` serves the hosted `?admin` page's API. [Configuration](../README.md#hosted-project-administration) is independent of the report writers. No account, secret or permission data is included in the public viewer API or summary cache.
+
+| Endpoint under `/api/admin/` | Operation |
+|---|---|
+| `GET session` | Current GitHub identity and managed projects with members. Administrators also see accounts available for assignment. Anonymous callers get a null user. |
+| `POST start` | Request a device code. Return the user code, expiry and polling interval. |
+| `POST poll` | Exchange the user code and matching browser cookie for a session upon approval. Pending responses return 202 and the next interval. |
+| `POST logout` | Revoke this browser's session and any pending challenge. |
+| `POST create`, `POST rename` | Supply project `key` and display `name`. Creation requires an administrator. Renaming also allows a maintainer of that project. |
+| `POST grant`, `POST revoke` | Administrators supply project `key` and GitHub `id` as a decimal string. |
+
+POST requests require same-origin JSON. All responses are private and uncached. Browser cookies are opaque, Secure, HttpOnly, SameSite=Strict and host-only. The server stores their SHA-256 digests. It keeps the GitHub device code only in the pending challenge and enforces polling intervals, including GitHub's slowdown response. The GitHub access token is used in memory to fetch the authenticated user's numeric ID and login, then discarded. No repository access is requested.
+
+A successful exchange consumes the challenge and creates a fresh, non-sliding seven-day session in one SQL statement. Expired records are invalid immediately and purged on later sign-in starts. The numeric account ID determines access on each request. The last login name and ID remain available for future membership grants after sign-out. Project membership survives a username change. Revoking membership or changing the effective administrator allowlist takes effect on subsequent requests without waiting for sessions to expire.
 
 ## 3. Database schema
 
@@ -226,12 +243,12 @@ Storage estimate: 450,000 points with two to three series is about 1 million obs
 
 | Role | Created by | Privileges |
 |---|---|---|
-| owner (Netlify-provisioned) | Netlify | everything; used by migrations and, inside read-only transactions, by Functions |
+| owner (Netlify-provisioned) | Netlify | everything; used by migrations, the read-only report API and the management API |
 | `cr_ingest` (login) | a migration creates it `NOLOGIN`; the team owner runs `ALTER ROLE cr_ingest LOGIN PASSWORD ...` once by hand | `USAGE` on schema `cr`; `EXECUTE` on `cr.open_run`, `cr.put_points`, `cr.heartbeat`, `cr.finish_run` only |
 
 The four functions are `SECURITY DEFINER` with `SET search_path = cr, pg_temp`; `EXECUTE` is revoked from `PUBLIC`, and `cr_ingest` has no table privileges. A leaked ingest credential can add or overwrite results but cannot read, delete, or change the schema. The connection string lives only in a **GitHub organization secret** (for example `CALIBRATION_REPORT_DSN`) granted to the reporting repositories.
 
-No row-level security (RLS): all data is public, Functions read as the owner (which bypasses RLS), and writes go only through the `SECURITY DEFINER` functions, so RLS would protect nothing. Write isolation between simulators, if needed later, means per-simulator ingest roles plus a run-key prefix check in the functions; private runs would mean RLS or authentication at that point.
+Report data is public. The API uses the database owner, which bypasses row-level security. The separate management API checks session and project permissions in server code and SQL. Write isolation between simulators, if needed later, means per-simulator ingest roles plus a run-key prefix check in the functions; private runs would mean RLS or authentication at that point.
 
 ### Functions
 
