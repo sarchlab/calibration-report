@@ -9,6 +9,8 @@ import {join} from 'node:path';
 import pg from 'pg';
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest';
 import {handleApi, LEASE_MS, POLL_MARGIN_MS} from '../netlify/lib/api.js';
+import {taskPoolTests} from './task-pool-db.js';
+import {taskFlowTests} from './task-flow.js';
 import {adminTests} from './admin-db.js';
 import {runCsv} from '../site/csv.js';
 import {
@@ -248,10 +250,17 @@ describe.skipIf(!dsn)('hosted backend', () => {
     await sql(readFileSync(new URL('../netlify/database/migrations/0008_validate_device_attempts.sql', import.meta.url), 'utf8'));
     await sql(readFileSync(new URL('../netlify/database/migrations/20261225131000_divide_by_x.sql', import.meta.url), 'utf8'));
     await sql(readFileSync(new URL('../netlify/database/migrations/20261225144500_display_level.sql', import.meta.url), 'utf8'));
+    await sql(readFileSync(new URL('../netlify/database/migrations/20261228230000_project_admin.sql', import.meta.url), 'utf8'));
+    await sql(readFileSync(new URL('../netlify/database/migrations/20261229000000_task_pools.sql', import.meta.url), 'utf8'));
   });
   afterAll(() => pool?.end());
 
-  describe('hosted administration', () => adminTests(() => pool));
+  describe('hosted administration', () => {
+    const database = () => pool;
+    const {signIn} = adminTests(database);
+    taskPoolTests(database, signIn, memoryStore);
+    taskFlowTests(database, signIn, memoryStore);
+  });
 
   describe('project catalog', () => {
     it('preserves 0007 identities and both writer grants while allowing legacy assignment', async () => {

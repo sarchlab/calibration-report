@@ -1,5 +1,7 @@
 // Hosted management is separate from the public GET API. Every operation
 // resolves the current session and project role on the server.
+import {adminActions, managePools} from './task-pools.js';
+import {taskFailure} from './tasks.js';
 import {GitHubRateLimit, identity, logout, poll, reply, start} from './device.js';
 
 async function dashboard(db, user) {
@@ -69,7 +71,9 @@ async function manage(request, {pool, env}, action, body) {
       response = action === 'session' ? reply({user: null}) : reply({error: 'Please sign in again.'}, 401);
     } else {
       user.admin = (env.CR_ADMIN_GITHUB_IDS ?? '').split(',').some((id) => id.trim() === user.id);
-      response = action === 'session' ? await dashboard(db, user) : await change(db, user, action, body);
+      if (action === 'session') response = await dashboard(db, user);
+      else if (adminActions.includes(action)) response = reply(await managePools(db, user, action, body));
+      else response = await change(db, user, action, body);
     }
     await db.query('COMMIT');
     return response;
@@ -84,7 +88,7 @@ async function manage(request, {pool, env}, action, body) {
 export async function handleAdmin(request, {pool, env, fetcher = fetch}) {
   const {origin, pathname} = new URL(request.url);
   const action = pathname.replace(/^\/api\/admin\//, '');
-  if (!['session', 'start', 'poll', 'logout', 'create', 'rename', 'grant', 'revoke'].includes(action))
+  if (!['session', 'start', 'poll', 'logout', 'create', 'rename', 'grant', 'revoke', ...adminActions].includes(action))
     return reply({error: 'Unknown endpoint.'}, 404);
   if (request.method !== (action === 'session' ? 'GET' : 'POST'))
     return reply({error: 'Method not allowed.'}, 405);
@@ -110,6 +114,7 @@ export async function handleAdmin(request, {pool, env, fetcher = fetch}) {
     if (action === 'poll') return await poll(request, body.code, {pool, fetcher, clientId});
     return await manage(request, {pool, env}, action, body);
   } catch (error) {
+    if (adminActions.includes(action)) return taskFailure(error);
     if (error instanceof GitHubRateLimit) return reply({error: 'GitHub rate limit reached. Try again later.'}, 429);
     // Log only allowlisted labels. Provider and database errors may contain secrets.
     const category = error?.name === 'TimeoutError' ? 'timeout'

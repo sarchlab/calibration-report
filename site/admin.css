@@ -1,4 +1,5 @@
 body:has(.admin, .admin-login) { --side-column: 0px; }
+body:has(.admin, .admin-login) .site-header button { flex-shrink: 0; }
 .admin .mantine-Badge-root:not(.run-status),
 .admin .admin-confirm:not(:disabled) { background: var(--amber); color: var(--space); }
 .admin .admin-confirm:not(:disabled):hover { background: var(--orange); }
@@ -33,3 +34,28 @@ body:has(.admin, .admin-login) { --side-column: 0px; }
   .admin-grid nav { max-height: 230px; overflow-y: auto; }
   .admin-controls { flex-direction: column; align-items: stretch; }
 }
+
+.pool-admin { font-size: 14px; }
+.pool-admin p, .pool-admin h3 { margin: 0; }
+.pool-admin h3 { font-size: 16px; letter-spacing: -.015em; }
+.pool-admin h3 + p, .pool-admin .muted { margin-top: 8px; }
+.pool-admin .token-value {
+  user-select: all; padding: 12px; border-radius: 6px; background: var(--stat-surface); color: var(--text);
+}
+.pool-entry { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.pool-entry + .pool-entry { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--divider); }
+.pool-summary { min-width: 0; flex: 1 1 340px; }
+.pool-state { padding: 3px 9px; border-radius: 10px; font-size: 12px; color: var(--live-text); background: var(--live-surface); }
+.pool-task { padding: 10px 0; border-bottom: 1px solid var(--divider); }
+.pool-task summary { cursor: pointer; }
+.pool-task summary small { margin-left: 16px; }
+.pool-attempt { padding: 10px 12px; border-radius: 6px; margin-top: 8px; background: var(--stat-surface); }
+.pool-attempt p { white-space: pre-wrap; margin-top: 4px; }
+@media (max-width: 420px) {
+  .admin .report-tabs [role="tab"] { padding-inline: 8px; }
+}
+.pool-source code { user-select: all; }
+.pool-scopes { padding-inline-start: 18px; color: var(--secondary); }
+.pool-scopes strong { color: var(--text); }
+.pool-admin .mantine-Group-root > * { min-width: 0; }
+.pool-admin .mantine-Group-root > button { max-width: 100%; }
