@@ -48,7 +48,7 @@ function LoadedReport() {
       ) : (
         <RunList projectKey={project} />
       )}
-      <SiteFooter scheme={scheme} />
+      <SiteFooter />
     </>
   );
 }

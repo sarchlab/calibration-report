@@ -11,8 +11,7 @@ import {
   useMantineColorScheme,
 } from '@mantine/core';
 import {useId, useMemo} from 'react';
-import lightLogo from './branding/huscarl_lockup_light.svg';
-import darkLogo from './branding/huscarl_lockup_dark.svg';
+import footerLogo from './branding/huscarl_lockup_dark.svg';
 import {projectHref} from './ReportLinks.jsx';
 import {runStatusTitle} from './model.js';
 
@@ -80,10 +79,10 @@ export function SiteHeader() {
   );
 }
 
-export function SiteFooter({scheme}) {
+export function SiteFooter() {
   return (
     <footer className="site-footer">
-      <img src={scheme === 'dark' ? darkLogo : lightLogo} alt="HUSCARL" height="24" />
+      <span>A project of <img src={footerLogo} alt="HUSCARL" height="24" /></span>
     </footer>
   );
 }

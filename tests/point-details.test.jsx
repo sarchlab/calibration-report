@@ -444,5 +444,6 @@ test('waiting page follows system color scheme before data arrives', () => {
   expect(document.documentElement.dataset.theme).toBe('light');
   expect(screen.getByRole('status').textContent).toBe('Loading projects');
   const footer = within(screen.getByRole('contentinfo'));
-  expect(footer.getByAltText('HUSCARL').getAttribute('src')).toContain('huscarl_lockup_light.svg');
+  expect(footer.getByText('A project of')).toBeTruthy();
+  expect(footer.getByAltText('HUSCARL').getAttribute('src')).toContain('huscarl_lockup_dark.svg');
 });
