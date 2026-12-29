@@ -1,13 +1,14 @@
-import {Anchor, Badge, Button, Group, NativeSelect, Paper, Progress, Stack, TextInput} from '@mantine/core';
+import {Anchor, Badge, Button, Group, NativeSelect, Paper, Progress, Stack, Tabs, TextInput} from '@mantine/core';
 import {useCallback, useEffect, useState} from 'react';
 import {fetchJson, POLL_MS, useRunStats} from './Hosted.jsx';
 import {RunStatusBadge} from './Layout.jsx';
 import {projectHref, runHref} from './ReportLinks.jsx';
+import {PoolAdmin} from './PoolAdmin.jsx';
 import './admin.css';
 
-async function api(action, body) {
+async function api(action, body, signal) {
   const response = await fetch(`api/admin/${action}`, {
-    cache: 'no-store',
+    cache: 'no-store', signal,
     ...(body && {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}),
   });
   if (response.ok) return response.json();
@@ -256,6 +257,12 @@ export default function Admin() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const denied = useCallback((error) => {
+    select(null);
+    setNotice('');
+    setError(error.status === 401 ? error.message : <>Access changed. <Anchor href="?admin">Reload projects</Anchor></>);
+    setSession(error.status === 401 ? {user: null} : null);
+  }, []);
   // Keep an in-flight device exchange alive across theme changes.
   const signedIn = useCallback((next) => {
     setError('');
@@ -347,13 +354,27 @@ export default function Admin() {
               </button>
             ))}
           </Paper>
-          <Stack key={project?.key ?? ''}>
-            <ProjectName project={project} change={change} busy={busy} />
-            {project && <>
-              <Members project={project} users={users} change={change} busy={busy} />
-              <RecentRuns projectKey={project.key} />
-            </>}
-          </Stack>
+          {project ? (
+            <Tabs key={project.key} className="report-tabs" defaultValue="overview" keepMounted={false}>
+              <Tabs.List aria-label="Project administration">
+                <Tabs.Tab value="overview" disabled={busy}>Overview</Tabs.Tab>
+                <Tabs.Tab value="pools" disabled={busy}>Task pools</Tabs.Tab>
+                <Tabs.Tab value="tokens" disabled={busy}>API tokens</Tabs.Tab>
+              </Tabs.List>
+              <Tabs.Panel value="overview">
+                <Stack>
+                  <ProjectName project={project} change={change} busy={busy} />
+                  <Members project={project} users={users} change={change} busy={busy} />
+                  <RecentRuns projectKey={project.key} />
+                </Stack>
+              </Tabs.Panel>
+              {['pools', 'tokens'].map((view) => (
+                <Tabs.Panel value={view} key={view}>
+                  <PoolAdmin view={view} project={project} api={api} onDenied={denied} busy={busy} setBusy={setBusy} />
+                </Tabs.Panel>
+              ))}
+            </Tabs>
+          ) : <ProjectName change={change} busy={busy} />}
         </div>
       )}
     </main>
