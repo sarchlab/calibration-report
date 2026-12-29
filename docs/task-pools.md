@@ -19,7 +19,9 @@ point one at a run managed through this API.
 
 1. Deploy the site, Netlify Functions and database migrations together.
    `20261229000000_task_pools.sql` adds private token, pool, task and attempt
-   tables after the project administration migration. Follow the
+   tables after the project administration migration. Apply
+   `20261229010000_worker_handoff.sql` next. It preserves original task
+   declarations and marks existing tasks as having no handoff. Follow the
    [GitHub sign-in setup](../README.md#hosted-project-administration) on a
    trusted deployment. The local public viewer script serves reads only.
 2. Sign in under **Admin**. Create a dedicated test project as an administrator.
@@ -38,8 +40,8 @@ point one at a run managed through this API.
 
 | Scope | Actions | Work available |
 | --- | --- | --- |
-| `ci` | `create`, `submit`, `publish`, `status`, `cancel` | Defines and controls runs within the project |
-| `worker` | `claim`, `renew`, `report` | General work only |
+| `ci` | `ci-info`, `create`, `submit`, `publish`, `status`, `cancel` | Defines and controls runs within the project |
+| `worker` | `worker-info`, `claim`, `renew`, `report` | General work only |
 | `slaim` | `claim`, `renew`, `report` | General and lab-only work |
 
 **Treat CI access as command execution on connected machines.** Only assign
@@ -49,6 +51,20 @@ environment variables, inputs, logs and results may be visible to other users
 of the scheduler. Keep credentials out of all of them. Workers need no database
 connection. Keep the worker token in the execution supervisor, outside the
 command's environment.
+
+### Check project credentials
+
+Before submitting work, send `{}` to `/api/tasks/ci-info` with the CI token
+and to `/api/tasks/worker-info` with the worker token. Check the HTTP status,
+the expected project key and the required capabilities in both responses.
+For example, a project named `solver` receives the following JSON.
+
+```json
+{"project":"solver","capabilities":["workerRunKeys","labHandoff"]}
+```
+
+A mismatched scope returns 403. These requests create no runs or attempts.
+SLAIM continues to test its own token with an empty renewal.
 
 ## Submit a test run
 
@@ -227,6 +243,43 @@ in SLAIM and let pending reports finish before replacing or revoking its token.
 Revoking a token immediately blocks further calls with it. Any attempts still
 bound to the token lose the ability to renew or report. A subsequent claim
 after their leases expire can mark them lost.
+
+## Limit a worker to selected runs
+
+A generic worker can include a nonempty array of physical run keys in a
+`claim`. This lets one CI workflow share capacity across several runs without
+picking work from an earlier release. Send the array **on every claim**.
+
+```json
+{"max":1,"leaseSeconds":2700,"runKeys":["trial-a","trial-b"]}
+```
+
+Only running pools from the token's project and the supplied list can
+provide work. Unknown keys contribute nothing. A malformed list returns 400.
+Omitting `runKeys` keeps the project-wide, oldest-first behavior. The filter
+limits a request. The token still authorizes general work in the entire
+project. SLAIM has its own scope and omits this field.
+
+The service selects one pool per filtered claim, weighted by queued
+configurations available to general workers. If a selected pool has no
+claimable work, the service tries the others. Use `max: 1` for a fresh draw per
+configuration. CI `status` includes `capabilities` and `remainingGeneral`.
+This count excludes leased and lab-only tasks. Check `state` too, since a
+paused pool can still contain queued work.
+
+### Hand work to the lab
+
+A general worker that runs out of time can add `"labOnly":true` to its
+`report` with `outcome` set to `failed`. The claiming token must still hold
+a current lease. A handoff after lease expiration returns 409. Ordinary
+renewals and reports keep the late-arrival rules described above.
+
+The service records the failed attempt, refunds that attempt from the retry
+budget and requeues the configuration for SLAIM alone. The original CI
+declaration remains valid for resubmission. When a report is repeated the
+first decision stands, even if another attempt has already started. The
+admin view shows the effective lab-only assignment and the full attempt
+history.
 
 ## Manage a pool
 

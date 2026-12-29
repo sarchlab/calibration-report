@@ -1,9 +1,9 @@
 import {reply} from './device.js';
-import {check, completedPoints, digest, integer, object, TaskError, uuid} from './task-contract.js';
-import {ci, live, loadPool, move, save} from './task-pools.js';
+import {check, completedPoints, digest, fields, integer, object, runKey, TaskError, uuid} from './task-contract.js';
+import {capabilities, ci, generalCounts, live, loadPool, move, save} from './task-pools.js';
 
-const ciActions = ['create','submit','publish','status','cancel'];
-const sourceActions = ['claim','renew','report'];
+const ciActions = ['ci-info','create','submit','publish','status','cancel'];
+const sourceActions = ['worker-info','claim','renew','report'];
 const validLease = v => integer(v, 1, 2700);
 
 async function reclaim(db, pool) {
@@ -22,7 +22,26 @@ async function reclaim(db, pool) {
   if (rows.length) await save(db, pool);
 }
 
-async function claim(db, token, {max, leaseSeconds}) {
+// Draw once per claim after reclaiming lost attempts and acquiring the
+// pool locks in their usual order. The other pools remain fallbacks.
+async function prioritize(db, pools) {
+  const eligible = pools.filter(p => p.state === 'running' && p.counts.queued);
+  if (eligible.length < 2) return eligible;
+  const counts = await generalCounts(db, eligible);
+  let ticket = Math.random() * [...counts.values()].reduce((a, b) => a + b, 0);
+  const selected = eligible.findIndex(p => (ticket -= counts.get(p.run)) < 0);
+  if (selected < 0) return [];
+  const [first] = eligible.splice(selected, 1);
+  return [first, ...eligible];
+}
+
+async function claim(db, token, data) {
+  const {max, leaseSeconds, runKeys} = data;
+  if (token.scope === 'worker') fields(data, ['max', 'leaseSeconds', 'runKeys']);
+  if (runKeys !== undefined) {
+    check(token.scope === 'worker', 'Only workers may restrict claims.', 403);
+    check(Array.isArray(runKeys) && runKeys.length && runKeys.every(runKey), 'Expected non-empty runKeys.');
+  }
   check(integer(max, 1, 100) && validLease(leaseSeconds));
   // Lock pools in a stable order, before their attempts, also across concurrent
   // sources. Limit the selected rows to live pools of this project.
@@ -30,13 +49,14 @@ async function claim(db, token, {max, leaseSeconds}) {
     SELECT p.run, p.state, p.report_id, p.created_at, p.counts, p.points,
            (p.manifest->>'total')::int AS total
     FROM cr.task_pools p WHERE project_key=$1 AND state IN ('running','paused')
-    ORDER BY created_at,run FOR UPDATE`, [token.project_key]);
+      AND ($2::text[] IS NULL OR p.run=ANY($2))
+    ORDER BY created_at,run FOR UPDATE`, [token.project_key, runKeys]);
   for (const pool of pools) if (pool.counts.active) await reclaim(db, pool);
-  for (const pool of pools) {
+  for (const pool of runKeys ? await prioritize(db, pools) : pools) {
     if (pool.state !== 'running' || !pool.counts.queued) continue;
     const {rows: candidates} = await db.query(`
       SELECT id, work, point_count FROM cr.task_items
-      WHERE run=$1 AND state='queued' ${token.scope === 'worker' ? 'AND NOT lab_only' : ''}
+      WHERE run=$1 AND state='queued' ${token.scope === 'worker' ? 'AND NOT lab_only AND NOT handed_off' : ''}
       ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED`, [pool.run, max]);
     if (!candidates.length) continue;
     const {rows: [{job}]} = await db.query("SELECT manifest->'job' AS job FROM cr.task_pools WHERE run=$1", [pool.run]);
@@ -88,7 +108,12 @@ function metadata(data) {
 }
 
 async function report(db, token, data) {
-  const {id, outcome} = data;
+  const {id, outcome, labOnly = false} = data;
+  check(typeof labOnly === 'boolean');
+  if (labOnly) {
+    check(token.scope === 'worker', 'Only workers may hand off a task.', 403);
+    check(outcome === 'failed', 'Only failed work may be handed off.');
+  }
   check(uuid(id), 'Unknown attempt.', 410);
   const {rows: [owner]} = await db.query(`
     SELECT i.run FROM cr.task_attempts a JOIN cr.task_items i ON i.id=a.item_id
@@ -96,7 +121,8 @@ async function report(db, token, data) {
   check(owner, 'Unknown attempt.', 410);
   const pool = await loadPool(db, token.project_key, owner.run);
   const {rows: [item]} = await db.query(`
-    SELECT a.state,a.outcome,i.id,i.points,i.tries,i.max_attempts
+    SELECT a.state,a.outcome,a.lease_until > clock_timestamp() AS leased,
+           i.id,i.points,i.tries,i.max_attempts
     FROM cr.task_attempts a JOIN cr.task_items i ON i.id=a.item_id WHERE a.id=$1 FOR UPDATE OF a`, [id]);
   if (item.outcome) {
     check(item.outcome === outcome, 'An outcome was already recorded.', 409);
@@ -104,10 +130,11 @@ async function report(db, token, data) {
   }
   check(item.state !== 'lost', 'Attempt has been reassigned.', 409);
   check(item.state !== 'cancelled', 'Attempt was cancelled.', 410);
+  if (labOnly) check(item.leased, 'Handoff requires a current lease.', 409);
   check(['succeeded','failed','refused','cancelled'].includes(outcome), 'Invalid outcome.');
   const points = outcome === 'succeeded' && completedPoints(data, item.points);
   const state = points ? 'succeeded' : outcome === 'cancelled' ? 'cancelled'
-    : item.tries < item.max_attempts ? 'queued' : 'failed';
+    : labOnly || item.tries < item.max_attempts ? 'queued' : 'failed';
   const badFile = outcome === 'succeeded' && !points;
   if (points) await db.query('SELECT cr.put_points($1,$2::json)', [pool.run, JSON.stringify(points)]);
   const details = metadata(data);
@@ -116,7 +143,10 @@ async function report(db, token, data) {
     UPDATE cr.task_attempts SET outcome=$2,state=$3,reported_at=clock_timestamp(),machine=$4,peak_memory_mb=$5,
       started_at=$6,finished_at=$7,url=$8,exit_code=$9,error=$10 WHERE id=$1`,
     [id, outcome, badFile ? 'failed' : outcome, ...details]);
-  await db.query('UPDATE cr.task_items SET state=$1 WHERE id=$2', [state, item.id]);
+  // Keep the failed attempt for diagnostics. It does not consume a try
+  // when the next executor must be a lab machine.
+  await db.query(`UPDATE cr.task_items SET state=$1, handed_off=handed_off OR $3,
+    tries=tries-CASE WHEN $3 THEN 1 ELSE 0 END WHERE id=$2`, [state, item.id, labOnly]);
   move(pool, 'active', state, item.points.length);
   await save(db, pool);
   return {ok: true};
@@ -150,8 +180,15 @@ export async function handleTasks(request, {pool}) {
     let data;
     try { data = JSON.parse(raw); } catch {}
     check(object(data), 'Expected a JSON object.');
-    const result = token.scope === 'ci' ? await ci(db, token.project_key, action, data)
-      : await ({claim, renew, report})[action](db, token, data);
+    let result;
+    if (action === 'ci-info' || action === 'worker-info') {
+      check(action === token.scope + '-info', 'Invalid token scope.', 403);
+      fields(data, []);
+      result = {project: token.project_key, capabilities};
+    } else {
+      result = token.scope === 'ci' ? await ci(db, token.project_key, action, data)
+        : await ({claim, renew, report})[action](db, token, data);
+    }
     await db.query('COMMIT');
     return reply(result);
   } catch (error) {

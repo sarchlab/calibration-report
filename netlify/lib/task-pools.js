@@ -3,6 +3,7 @@ import {check, digest, fields, integer, runKey, text, uuid, validateManifest, va
 
 const empty = () => ({queued: 0, active: 0, succeeded: 0, failed: 0, cancelled: 0});
 const columns = "run, manifest->'report'->>'title' AS title, (manifest->>'total')::int AS total, state, report_id, created_at, counts, points";
+export const capabilities = ['workerRunKeys', 'labHandoff'];
 export const live = "('claimed','running','waiting')";
 const sum = counts => Object.values(counts).reduce((a,b) => a + b, 0);
 const summary = ({run, title, total, state, created_at, counts, report_id}) =>
@@ -14,6 +15,18 @@ export async function loadPool(db, project, run, lock = true) {
     ' FROM cr.task_pools WHERE project_key=$1 AND run=$2' + (lock ? ' FOR UPDATE' : ''), [project, run]);
   check(pool, 'Unknown task pool.', 404);
   return pool;
+}
+
+// Called with the pool rows locked. Subtract just the lab queue from the
+// existing counters, avoiding a full count of general work at each claim.
+export async function generalCounts(db, pools) {
+  const counts = new Map(pools.map(p => [p.run, p.counts.queued]));
+  const {rows} = await db.query(`
+    SELECT run, count(*)::int AS n FROM cr.task_items
+    WHERE run=ANY($1::text[]) AND state='queued' AND (lab_only OR handed_off)
+    GROUP BY run`, [[...counts.keys()]]);
+  for (const {run, n} of rows) counts.set(run, counts.get(run) - n);
+  return counts;
 }
 
 // Hold the pool row across each transition. No per-attempt aggregation over
@@ -135,7 +148,11 @@ async function control(db, pool, action, task) {
 export async function ci(db, project, action, data) {
   if (action === 'create') await create(db, project, data);
   else fields(data, action === 'submit' ? ['run','tasks'] : ['run']);
-  const pool = await loadPool(db, project, data.run, !['status','create'].includes(action));
+  const pool = await loadPool(db, project, data.run, action !== 'create');
+  if (action === 'status') {
+    const counts = await generalCounts(db, [pool]);
+    return {...summary(pool), capabilities, remainingGeneral: counts.get(pool.run)};
+  }
   if (action === 'submit' || action === 'publish') {
     const {rows: [{manifest}]} = await db.query('SELECT manifest FROM cr.task_pools WHERE run=$1', [pool.run]);
     if (action === 'submit') await submit(db, pool, manifest, data.tasks);
@@ -149,7 +166,7 @@ async function detail(db, project, {run, offset = 0, limit = 25, state}) {
   check(state === undefined || Object.hasOwn(empty(), state));
   const pool = await loadPool(db, project, run, false);
   const {rows: tasks} = await db.query(`
-    SELECT i.task, i.state, i.lab_only AS "labOnly", i.max_attempts AS "maxAttempts", i.tries,
+    SELECT i.task, i.state, (i.lab_only OR i.handed_off) AS "labOnly", i.max_attempts AS "maxAttempts", i.tries,
       coalesce((SELECT json_agg(json_build_object(
         'id',a.id,'state',a.state,'claimed_at',a.claimed_at,'lease_until',a.lease_until,
         'startedAt',a.started_at,'finishedAt',a.finished_at,'peakMemoryMb',a.peak_memory_mb,
