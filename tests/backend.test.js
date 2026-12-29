@@ -252,6 +252,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
     await sql(readFileSync(new URL('../netlify/database/migrations/20261225144500_display_level.sql', import.meta.url), 'utf8'));
     await sql(readFileSync(new URL('../netlify/database/migrations/20261228230000_project_admin.sql', import.meta.url), 'utf8'));
     await sql(readFileSync(new URL('../netlify/database/migrations/20261229000000_task_pools.sql', import.meta.url), 'utf8'));
+    await sql(readFileSync(new URL('../netlify/database/migrations/20261229010000_worker_handoff.sql', import.meta.url), 'utf8'));
   });
   afterAll(() => pool?.end());
 

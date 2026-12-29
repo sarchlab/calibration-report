@@ -1,4 +1,4 @@
-import {expect, it} from 'vitest';
+import {expect, it, vi} from 'vitest';
 import {handleApi} from '../netlify/lib/api.js';
 import {handleTasks} from '../netlify/lib/tasks.js';
 import {gaussianBenchmark} from './launch-fixture.js';
@@ -74,6 +74,89 @@ export function taskPoolTests(database, signIn, memoryStore) {
     const {tokens} = await a.admin('pools');
     expect(tokens.find(t => t.id === a.source.id)).toMatchObject({issued_by: '42', issuedBy: 'owner'});
     expect(JSON.stringify(tokens)).not.toMatch(/digest|cr_[0-9a-f]{64}/);
+  });
+
+  it('task pool preflight checks the scope and returns the project without claiming work', async () => {
+    const {ci, source, token, run, publish} = await setup('pool-info');
+    const slaim = await token('slaim');
+    await publish(item(1));
+    const capabilities = ['workerRunKeys', 'labHandoff'];
+    const info = {project: 'pool-info', capabilities};
+    expect(await ci('ci-info', {})).toEqual(info);
+    expect(await source('worker-info', {})).toEqual(info);
+    await ci('worker-info', {}, 403);
+    await source('ci-info', {}, 403);
+    await slaim('worker-info', {}, 403);
+    await source('worker-info', {run}, 400);
+    expect(await ci('status', {run})).toMatchObject({remainingGeneral: 1, active: 0, capabilities});
+  });
+
+  it('task pool restricts worker claims and weights eligible runs by remaining general work', async () => {
+    const {ci, run, source, token, publish, manifest} = await setup('pool-scope');
+    const foreign = await setup('pool-external');
+    await foreign.publish(item(12));
+    await publish(item(1));
+    async function add(key, tasks) {
+      await ci('create', {...manifest, run: key, total: tasks.length, logicalRun: key});
+      await ci('submit', {run: key, tasks});
+      await ci('publish', {run: key});
+    }
+    await add('small', [item(2), {...item(3), labOnly: true}, {...item(4), labOnly: true}]);
+    await add('large', [item(5), item(6), item(7)]);
+    const request = {...claim, max: 1, runKeys: ['small', 'large']};
+    for (const runKeys of [null, [], 'small', ['small', 'bad/key']])
+      await source('claim', {...request, runKeys}, 400);
+    await source('claim', {...claim, runkeys: ['small']}, 400);
+    const slaim = await token('slaim');
+    await slaim('claim', request, 403);
+    expect(await source('claim', {...request, runKeys: [foreign.run, 'absent']})).toEqual({runs: []});
+    const next = async () => (await source('claim', request)).runs.map(r => r.command);
+    // The small pool has 1/4 of general work, then 1/3. Its two lab-only
+    // tasks and other releases must never count toward its weight.
+    const draw = vi.spyOn(Math, 'random').mockReturnValue(0.3);
+    try {
+      expect(await next()).toEqual(['run 5']);
+      expect(await next()).toEqual(['run 2']);
+      expect(await next()).toEqual(['run 6']);
+      expect(await next()).toEqual(['run 7']);
+      expect(await next()).toEqual([]);
+    } finally {
+      draw.mockRestore();
+    }
+    expect(await ci('status', {run: 'small'})).toMatchObject({remainingGeneral: 0, queued: 2});
+    expect(await ci('status', {run})).toMatchObject({remainingGeneral: 1, queued: 1});
+    expect((await source('claim', claim)).runs[0].command).toBe('run 1');
+    expect((await slaim('claim', claim)).runs.map(r => r.command)).toEqual(['run 3', 'run 4']);
+  });
+
+  it('task pool hands a valid attempt to the lab once and preserves the original CI declaration', async () => {
+    const {ci, source, token, admin, run, publish} = await setup('pool-handoff');
+    const slaim = await token('slaim');
+    const second = await token('worker');
+    const task = item(1, 1);
+    await publish(task);
+    const {runs: [{id}]} = await source('claim', {...claim, runKeys: [run]});
+    const handoff = {id, outcome: 'failed', labOnly: true, error: 'Hosted timeout'};
+    await second('report', handoff, 410);
+    await source('report', {...success(id), labOnly: true}, 400);
+    await database().query("UPDATE cr.task_attempts SET lease_until=now()-interval '1 second' WHERE id=$1", [id]);
+    await source('report', handoff, 409);
+    expect((await source('renew', lease(id))).gone).toEqual([]);
+    await Promise.all([source('report', handoff), source('report', handoff)]);
+    expect(await ci('status', {run})).toMatchObject({state: 'running', remainingGeneral: 0, queued: 1, failed: 0});
+    await ci('submit', {run, tasks: [task]});
+    await ci('submit', {run, tasks: [{...task, labOnly: true}]}, 409);
+    expect((await admin('pool-detail', {run})).tasks[0]).toMatchObject({
+      labOnly: true, tries: 0, attempts: [{id, state: 'failed', error: 'Hosted timeout'}],
+    });
+    expect((await source('claim', claim)).runs).toEqual([]);
+    const {runs: [next]} = await slaim('claim', claim);
+    expect(next.id).not.toBe(id);
+    await slaim('report', {...handoff, id: next.id}, 403);
+    await source('report', handoff);
+    expect(await ci('status', {run})).toMatchObject({active: 1, queued: 0});
+    await slaim('report', success(next.id));
+    expect(await ci('status', {run})).toMatchObject({state: 'completed', succeeded: 1});
   });
 
   it('task pool rejects conflicting declarations and replays atomic batches after publication', async () => {
