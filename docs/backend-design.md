@@ -9,6 +9,8 @@ Status: partially implemented. A vertical slice is built:
 - `/pairs` (§5 Pairs): every comparison of a scope, paged and cached like the summary, which expanded hosted summary charts load on their first zoom or pan to draw zoomed views at full density (§6).
 - `/stats` (§5 Stats): the about 1 KB a project page's run card shows, projected from the cached overview summary, which a cold run answers as pending while it is computed in the background (§6).
 
+[Task pools](task-pools.md) add an optional HTTP submission and execution path. The diagram below covers the original direct writer. Both paths publish the same public report format.
+
 Deferred, not built yet:
 - manifest and `/runs` ETags and `304`;
 - the summary catch-up timer;
@@ -68,7 +70,7 @@ GitHub Actions job (simulator repo)                              browser
 ```
 
 - **Netlify Database** stores every run ([overview](https://docs.netlify.com/build/data-and-storage/netlify-database/)). Schema changes are SQL migrations in `netlify/database/migrations/`, applied by Netlify before each production deploy is published ([migrations](https://docs.netlify.com/build/data-and-storage/netlify-database/migrations/)).
-- **Producers write reports directly to the database.** There is no report ingestion API. A runner connects with a dedicated `cr_ingest` login whose only privilege is executing four SQL functions (§4).
+- **Direct writers** connect with a dedicated `cr_ingest` login whose only privilege is executing the SQL functions in §4. **Task producers** instead use the [task API](task-pools.md) with a project token. The service stores tasks and attempts privately and publishes observations into the same report tables. Keep a single producer for each run key.
 - **Public report reads** under `/api/v1/` query through `getDatabase()` from `@netlify/database` ([API](https://docs.netlify.com/build/data-and-storage/netlify-database/api/)). Every query runs inside a read-only transaction, because the platform-provided connection is the owner role. This route accepts only `GET`. A separate [management function](#hosted-management) can write account and project data.
 - **Summaries are computed by a Function on request and cached in Netlify Blobs** (§5). The Function imports the statistics code from `site/model.js`, so the browser and the server share one implementation.
 - **The viewer** is the existing Vite build, deployed by Netlify. It loads reports through the API (§6).
@@ -85,6 +87,8 @@ GitHub Actions job (simulator repo)                              browser
 | `POST logout` | Revoke this browser's session and any pending challenge. |
 | `POST create`, `POST rename` | Supply project `key` and display `name`. Creation requires an administrator. Renaming also allows a maintainer of that project. |
 | `POST grant`, `POST revoke` | Administrators supply project `key` and GitHub `id` as a decimal string. |
+| `POST pools`, `POST pool-detail` | Administrators and project maintainers inspect [task pools and attempts](task-pools.md#manage-a-pool). |
+| `POST issue-token`, `POST revoke-token`, `POST pool-control` | The same operators manage project tokens and control pool execution. |
 
 POST requests require same-origin JSON. All responses are private and uncached. Browser cookies are opaque, Secure, HttpOnly, SameSite=Strict and host-only. The server stores their SHA-256 digests. It keeps the GitHub device code only in the pending challenge and enforces polling intervals, including GitHub's slowdown response. The GitHub access token is used in memory to fetch the authenticated user's numeric ID and login, then discarded. No repository access is requested.
 
@@ -300,9 +304,9 @@ The client retries a failed flush with backoff, replaying the same batch. The sa
 
 ### Cost of writing directly to the database
 
-The design accepts these costs of having no write API:
+These costs apply to clients that use the direct SQL writer.
 
-- Every reporting repository needs a Postgres driver, network access to the database, and a credential (one organization secret keeps rotation in one place).
+- Each direct writer needs a Postgres driver, network access to the database, and a credential (one organization secret keeps rotation in one place).
 - Validation errors surface as Postgres exceptions; the client turns them into readable messages.
 - Netlify request logs and rate limits do not see writes.
 - The four function signatures are the contract. Changing them breaks producers that pin an old client, so an incompatible change needs a new function name (for example `put_points_v2`), with the old one kept for a while.
