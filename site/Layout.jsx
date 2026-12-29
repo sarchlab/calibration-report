@@ -54,15 +54,11 @@ export function useChartTheme() {
 }
 export function SiteHeader() {
   const {colorScheme, setColorScheme} = useMantineColorScheme();
-  const scheme = useComputedColorScheme('light', {getInitialValueInEffect: false});
   const themes = [['auto', 'System'], ['light', 'Light'], ['dark', 'Dark']];
   return (
     <header className="site-header">
       <div className="site-header-content">
-        <a className="site-home" href="./" aria-label="HUSCARL Calibration Report">
-          <img src={scheme === 'dark' ? darkLogo : lightLogo} alt="HUSCARL" />
-          <span>Calibration Report</span>
-        </a>
+        <a className="site-home" href="./">Calibration Report</a>
         <Anchor href="?admin" size="sm" fw={600} ml="auto">Admin</Anchor>
         <Menu position="bottom-end" withinPortal>
           <Menu.Target>
@@ -81,6 +77,14 @@ export function SiteHeader() {
         </Menu>
       </div>
     </header>
+  );
+}
+
+export function SiteFooter({scheme}) {
+  return (
+    <footer className="site-footer">
+      <img src={scheme === 'dark' ? darkLogo : lightLogo} alt="HUSCARL" height="24" />
+    </footer>
   );
 }
 

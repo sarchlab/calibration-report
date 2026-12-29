@@ -425,7 +425,8 @@ test.each(['pending', 'failed'])(
     expect(fetcher.mock.calls.map(([path]) => path)).toEqual(['api/v1/projects']);
     expect(screen.getByRole(state === 'pending' ? 'status' : 'alert').textContent)
       .toBe(state === 'pending' ? 'Loading projects' : 'Data unavailable');
-    expect(screen.getByAltText('HUSCARL').getAttribute('src')).toContain('huscarl_lockup_dark.svg');
+    const footer = within(screen.getByRole('contentinfo'));
+    expect(footer.getByAltText('HUSCARL').getAttribute('src')).toContain('huscarl_lockup_dark.svg');
     expect(document.documentElement.dataset.theme).toBe('dark');
     expect(document.documentElement.dataset.mantineColorScheme).toBe('dark');
   },
@@ -442,5 +443,6 @@ test('waiting page follows system color scheme before data arrives', () => {
   act(() => setSystemDark(false));
   expect(document.documentElement.dataset.theme).toBe('light');
   expect(screen.getByRole('status').textContent).toBe('Loading projects');
-  expect(screen.getByAltText('HUSCARL').getAttribute('src')).toContain('huscarl_lockup_light.svg');
+  const footer = within(screen.getByRole('contentinfo'));
+  expect(footer.getByAltText('HUSCARL').getAttribute('src')).toContain('huscarl_lockup_light.svg');
 });

@@ -94,7 +94,8 @@
 
 body { margin: 0; --point-panel-width: 360px; background: var(--background); color: var(--text); line-height: normal; }
 body.point-details-open { padding-right: calc(var(--point-panel-width) + 32px); }
-main { max-width: 1180px; margin: auto; padding: 38px 24px 65px; }
+#root { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; }
+main { width: 100%; max-width: 1180px; margin: 0 auto; padding: 38px 24px 65px; }
 .report-header { margin-bottom: 16px; }
 h1 { color: var(--heading); font-size: clamp(26px, 4vw, 40px); line-height: 1.13; letter-spacing: -.04em; margin: 0; overflow-wrap: anywhere; }
 .report-description { margin: 8px 0 0; max-width: 72ch; line-height: 1.45; font-size: 14px; }
@@ -435,7 +436,7 @@ figure.run-trend { margin: 18px 0 0; }
      so there a pinned panel keeps the page edge offset. */
   /* --side-column: the space kept for the side panels, which the header
      also spans. Project and project-list pages have no side panel. */
-  body { --site-header-height: 73px; --side-column: calc(var(--point-panel-width) + 32px); padding-right: var(--side-column); }
+  body { --site-header-height: 53px; --side-column: calc(var(--point-panel-width) + 32px); padding-right: var(--side-column); }
   body:has(.run-list) { --side-column: 0px; }
   .point-detail-pinned { top: calc(var(--site-header-height) + 16px); max-height: calc(100vh - var(--site-header-height) - 32px); max-height: calc(100dvh - var(--site-header-height) - 32px); }
   html:has(.chart-overlay-content) .point-detail-pinned { top: 16px; max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); }
@@ -488,20 +489,17 @@ body.point-details-open .chart-overlay-content { box-sizing: border-box; padding
 }
 
 .site-header { position: sticky; top: 0; z-index: 5; background: var(--surface); border-bottom: 1px solid var(--border); }
-.site-header-content { display: flex; align-items: center; justify-content: space-between; gap: 12px; max-width: 1180px; margin: auto; padding: 10px 24px; min-height: 72px; }
+.site-header-content { display: flex; align-items: center; justify-content: space-between; gap: 12px; max-width: 1180px; margin: auto; padding: 10px 24px; min-height: 52px; }
 /* On desktop the header also spans the side-panel column (the body's right
    padding) and its content runs edge to edge. */
 @media (min-width: 821px) and (hover: hover) and (pointer: fine) {
   .site-header { box-sizing: border-box; height: var(--site-header-height); margin-right: calc(-1 * var(--side-column)); }
   .site-header-content { box-sizing: border-box; max-width: none; height: 100%; min-height: 0; padding: 0 24px; }
 }
-.site-home {
-  display: flex; align-items: center; gap: 24px;
-  color: var(--heading); font-weight: 750; font-size: 17px; letter-spacing: -.025em; text-decoration: none;
-}
-.site-home img { height: 24px; width: auto; }
-.site-home span { padding-left: 18px; border-left: 1px solid var(--border-strong); }
-.site-home:hover span { text-decoration: underline; text-decoration-color: var(--accent); text-underline-offset: 4px; }
+.site-home { color: var(--heading); font-weight: 750; font-size: 17px; letter-spacing: -.025em; text-decoration: none; }
+.site-home:hover { text-decoration: underline; text-decoration-color: var(--accent); text-underline-offset: 4px; }
+/* Keep the footer in the report column, clear of the pinned side panels. */
+.site-footer { margin-top: auto; padding: 24px; display: flex; justify-content: center; border-top: 1px solid var(--divider); }
 .report-breadcrumb { margin-bottom: 16px; font-size: 13px; color: var(--muted); }
 .report-breadcrumb ol { display: flex; flex-wrap: wrap; gap: 5px 0; align-items: baseline; padding: 0; margin: 0; list-style: none; }
 .report-breadcrumb li { display: flex; min-width: 0; align-items: baseline; overflow-wrap: anywhere; }
@@ -509,18 +507,15 @@ body.point-details-open .chart-overlay-content { box-sizing: border-box; padding
 .report-breadcrumb a { text-decoration: none; }
 .report-breadcrumb a:hover { text-decoration: underline; }
 .report-breadcrumb [aria-current] { color: var(--text); font-weight: 600; }
-.report-anchor { scroll-margin-top: 85px; }
+.report-anchor { scroll-margin-top: 65px; }
 .point-jump { display: inline-block; margin-top: 10px; font-size: 12px; font-weight: 650; }
 .linked-heading { display: flex; align-items: center; gap: 6px; }
 .section-link { color: var(--link); flex: none; }
 .report-anchor:target, .report-anchor[data-current-permalink] { outline: 2px solid var(--link); outline-offset: 3px; }
 @media (max-width: 600px) {
-  .site-header-content { padding-inline: 16px; gap: 8px; min-height: 56px; }
-  .site-home { gap: 16px; font-size: 14px; line-height: 1.1; }
-  .site-home img { height: 16px; }
-  .site-home span { padding-left: 10px; }
+  .site-header-content { padding-inline: 16px; gap: 8px; }
+  .site-home { font-size: 14px; line-height: 1.1; }
 }
-@media (max-width: 365px) { .site-home span { display: none; } }
 .project-item { justify-content: space-between; border-inline-start: 4px solid var(--ocean); }
 .project-item:is(:hover, :focus-within) { border-inline-start-color: var(--amber); }
 .project-item a { color: var(--link); overflow-wrap: anywhere; font-weight: 650; }

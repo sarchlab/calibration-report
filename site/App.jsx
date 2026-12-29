@@ -7,7 +7,7 @@ import {
 import {lazy, Suspense, useLayoutEffect} from 'react';
 import {DeviceReport} from './DeviceReport.jsx';
 import {HostedReport, RunList} from './Hosted.jsx';
-import {SiteHeader} from './Layout.jsx';
+import {SiteFooter, SiteHeader} from './Layout.jsx';
 
 const Admin = lazy(() => import('./Admin.jsx'));
 const storageKey = 'calibration-report-theme';
@@ -48,6 +48,7 @@ function LoadedReport() {
       ) : (
         <RunList projectKey={project} />
       )}
+      <SiteFooter scheme={scheme} />
     </>
   );
 }
