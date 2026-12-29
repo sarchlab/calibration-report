@@ -1,5 +1,4 @@
 // Run in backend.test.js to share its disposable Postgres schema.
-import {readFileSync} from 'node:fs';
 import {beforeAll, expect, it, vi} from 'vitest';
 import {handleAdmin} from '../netlify/lib/admin.js';
 import {handleApi} from '../netlify/lib/api.js';
@@ -14,7 +13,6 @@ export function adminTests(database) {
   const sql = (...args) => pool.query(...args);
   beforeAll(async () => {
     pool = database();
-    await sql(readFileSync(new URL('../netlify/database/migrations/20261228230000_project_admin.sql', import.meta.url), 'utf8'));
   });
 
   function client(id, login, polls = []) {
@@ -167,4 +165,5 @@ export function adminTests(database) {
     expect((await call('create', session, {key: 'now', name: 'No'}, {}, {...env, CR_ADMIN_GITHUB_IDS: ''})).status).toBe(403);
     await sql('DELETE FROM cr.projects WHERE key = $1', [key]);
   });
+  return {signIn};
 }

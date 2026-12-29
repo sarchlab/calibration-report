@@ -834,6 +834,18 @@ async function launchPage(pool, key, query, plot, x) {
 // scope's summary carries the whole run's progress, so the progress card
 // does not change with tabs.
 async function runProgress(client, run, groups, includeUnwritten = true) {
+  // A task pool owns both totals and all not-yet-written observations.
+  // Return counts only. Commands, attempts and machine names are private.
+  if (includeUnwritten) {
+    const [pool] = await rows(client, 'SELECT counts, points FROM cr.task_pools WHERE report_id=$1', [run.id]);
+    if (pool) {
+      const progress = ({active, queued, succeeded, failed, cancelled}) => ({
+        total: active + queued + succeeded + failed + cancelled,
+        running: active, completed: succeeded, queued, failed: failed + cancelled,
+      });
+      return {point_progress: progress(pool.points), program_progress: progress(pool.counts)};
+    }
+  }
   const empty = () => ({total: 0, completed: 0, running: 0, failed: 0, queued: 0});
   const point_progress = empty();
   const program_progress = empty();
