@@ -509,9 +509,12 @@ test('a project card shows a stale running run as finished', async () => {
   expect(tip(badge)).toMatch(/^No new data since /);
 });
 
-test('the persistent settings menu contains the theme choice', async () => {
+test('the header keeps the text home link and theme settings without a logo', async () => {
   mount(<SiteHeader />);
-  expect(screen.getByRole('link', {name: 'HUSCARL Calibration Report'}).getAttribute('href')).toBe('./');
+  const home = screen.getByRole('link', {name: 'Calibration Report'});
+  expect(home.getAttribute('href')).toBe('./');
+  expect(home.textContent).toBe('Calibration Report');
+  expect(screen.queryByRole('img')).toBeNull();
   fireEvent.click(screen.getByRole('button', {name: 'Settings'}));
   expect(await screen.findByRole('menuitemradio', {name: 'Dark'})).toBeTruthy();
 });

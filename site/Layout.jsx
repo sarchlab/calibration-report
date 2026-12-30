@@ -11,8 +11,7 @@ import {
   useMantineColorScheme,
 } from '@mantine/core';
 import {useId, useMemo} from 'react';
-import lightLogo from './branding/huscarl_lockup_light.svg';
-import darkLogo from './branding/huscarl_lockup_dark.svg';
+import footerLogo from './branding/huscarl_lockup_dark.svg';
 import {projectHref} from './ReportLinks.jsx';
 import {runStatusTitle} from './model.js';
 
@@ -54,15 +53,11 @@ export function useChartTheme() {
 }
 export function SiteHeader() {
   const {colorScheme, setColorScheme} = useMantineColorScheme();
-  const scheme = useComputedColorScheme('light', {getInitialValueInEffect: false});
   const themes = [['auto', 'System'], ['light', 'Light'], ['dark', 'Dark']];
   return (
     <header className="site-header">
       <div className="site-header-content">
-        <a className="site-home" href="./" aria-label="HUSCARL Calibration Report">
-          <img src={scheme === 'dark' ? darkLogo : lightLogo} alt="HUSCARL" />
-          <span>Calibration Report</span>
-        </a>
+        <a className="site-home" href="./">Calibration Report</a>
         <Anchor href="?admin" size="sm" fw={600} ml="auto">Admin</Anchor>
         <Menu position="bottom-end" withinPortal>
           <Menu.Target>
@@ -81,6 +76,14 @@ export function SiteHeader() {
         </Menu>
       </div>
     </header>
+  );
+}
+
+export function SiteFooter() {
+  return (
+    <footer className="site-footer">
+      <span>A project of <img src={footerLogo} alt="HUSCARL" height="24" /></span>
+    </footer>
   );
 }
 

@@ -124,7 +124,7 @@ npm run build
 
 The build in `dist/` always opens the API-backed project list at the root. The browser retrieves report data from the same origin. Vite by itself (`npm run dev` or `npm run preview`) does not serve the API. For a local preview, use `scripts/serve-hosted.mjs` with a migrated PostgreSQL database as described below. Static hosting with a sibling `data.json` and the standalone Python viewer have been retired. Existing data files, the schema and the import format remain valid.
 
-The site uses the [HUSCARL Ocean & Amber palette and web lockups](https://huscarl.studio/branding). The two SVGs under `site/branding/` are unmodified copies of the official light and dark lockups. Vite bundles them locally.
+The site uses the [HUSCARL Ocean & Amber palette](https://huscarl.studio/branding). Vite bundles the official dark-background lockup locally for the deep blue footer in both themes.
 
 ## Repository scope
 
