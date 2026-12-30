@@ -147,7 +147,12 @@ export async function manageRun(db, project, action, data) {
     const {rows: [{manifest}]} = await db.query('SELECT manifest FROM cr.task_pools WHERE run=$1', [pool.run]);
     if (action === 'submit') await submit(db, pool, manifest, data.tasks);
     else await publish(db, project, pool, manifest);
-  } else if (['cancel','pause','resume'].includes(action)) await control(db, pool, action);
+  } else if (['cancel','pause','resume'].includes(action)) {
+    // Replaying an acknowledged transition must not bump the report revision.
+    if (action === 'pause' && pool.state === 'paused' || action === 'resume' && pool.state === 'running')
+      return summary(pool);
+    await control(db, pool, action);
+  }
   return summary(pool);
 }
 

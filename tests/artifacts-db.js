@@ -18,6 +18,35 @@ const task = {
   points: [{group: 'g', benchmark: 'b', x: 1, non_scaling_params: {}, values: {hw: 10, sim: null}}],
 };
 
+// Exercise the actual upgrade on the disposable schema while it still has
+// scoped tokens and an older, URL-based pool. Each migration query runs as
+// one PostgreSQL transaction, as required by the deployment instructions.
+export async function migrateProjectArtifacts(sql, migration) {
+  await sql(`INSERT INTO cr.github_users VALUES (99001, 'old-account');
+    INSERT INTO cr.task_tokens(project_key,name,scope,digest,issued_by)
+    SELECT 'mgpusim','pre-migration',scope,scope,99001 FROM unnest(ARRAY['ci','worker','slaim']) scope`);
+  const legacy = manifest('legacy-input', {sha256: {url: 'data:,tool', sha256: digest('tool')}});
+  const counts = {queued: 0, active: 0, succeeded: 0, failed: 1, cancelled: 0};
+  await sql(`INSERT INTO cr.task_pools(run,project_key,manifest,state,counts,points)
+    VALUES ('legacy-input','mgpusim',$1,'paused',$2,$2)`, [legacy, counts]);
+  await expect(sql(migration)).rejects.toThrow(/Drain outstanding attempts/);
+  const checkTokens = async () => {
+    const {rows} = await sql('SELECT scope FROM cr.task_tokens WHERE issued_by=99001 AND revoked_at IS NULL ORDER BY scope');
+    expect(rows.map(t => t.scope)).toEqual(['ci','slaim','worker']);
+  };
+  await checkTokens();
+  await sql(`UPDATE cr.task_pools SET state='failed' WHERE run='legacy-input';
+    INSERT INTO cr.task_items(run,task,configuration,lab_only,max_attempts,tries,state,work,points)
+    VALUES ('legacy-input','one','legacy',false,1,1,'failed','{}','[{}]');
+    INSERT INTO cr.task_attempts(item_id,token_id,lease_until)
+    SELECT i.id,t.id,now()+interval '1 hour' FROM cr.task_items i,cr.task_tokens t
+    WHERE i.run='legacy-input' AND t.scope='worker'`);
+  await expect(sql(migration)).rejects.toThrow(/Drain outstanding attempts/);
+  await checkTokens();
+  await sql("UPDATE cr.task_attempts SET state='failed', outcome='failed' WHERE state='claimed'");
+  await sql(migration);
+}
+
 export function artifactTests(database, signIn) {
   const sql = (...args) => database().query(...args);
   const advance = key => sql(`UPDATE cr.artifacts SET expires_at=now()-interval '1 day',
@@ -64,6 +93,37 @@ export function artifactTests(database, signIn) {
     const {rows} = await sql("SELECT * FROM cr.task_tokens WHERE issued_by=99001 ORDER BY former_scope");
     expect(rows.map(t => t.former_scope)).toEqual(['ci','slaim','worker']);
     expect(rows.every(t => t.revoked_at)).toBe(true);
+  });
+
+  it('rejects retry of a legacy URL pool without consuming the historical failure', async () => {
+    const {call, session} = await signIn(42, 'owner');
+    const pool = {key: 'mgpusim', run: 'legacy-input'};
+    const response = await call('pool-control', session, {...pool, action: 'retry'});
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toMatch(/legacy pool/);
+    const detail = await (await call('pool-detail', session, pool)).json();
+    expect(detail.run.state).toBe('failed');
+    expect(detail.tasks[0]).toMatchObject({state: 'failed', tries: 1, attempts: [{state: 'failed'}]});
+  });
+
+  it('accepts repeated pause and resume calls without rewriting the public report', async () => {
+    const run = 'file-toggle';
+    const {post, put, manage} = await setup(run);
+    const input = file('solver');
+    await put(input);
+    await post('create', manifest(run, input));
+    await post('submit', {run, tasks: [task]});
+    await post('publish', {run});
+    const revision = async () => (await sql('SELECT revision FROM cr.runs WHERE key=$1', [run])).rows[0].revision;
+    for (const [action, state] of [['pause','paused'], ['resume','running']]) {
+      expect((await post(action, {run})).state).toBe(state);
+      const before = await revision();
+      expect((await post(action, {run})).state).toBe(state);
+      expect(await revision()).toBe(before);
+      await manage('pool-control', {run, action}, 409);
+    }
+    await post('cancel', {run});
+    await post('resume', {run}, 409);
   });
 
   it('isolates artifacts, verifies size and checksum and signs only ready objects', async () => {

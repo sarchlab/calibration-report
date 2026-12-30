@@ -18,11 +18,20 @@ point one at a run managed through this API.
 
 **Upgrading from scoped tokens requires a coordinated cutover.** Stop submissions.
 Finish or cancel draft, running and paused pools that declare URL or inline
-files. Stop new claims and drain outstanding leases and reports. If a lease is
-abandoned, let the old service reclaim it or cancel that pool. Migration
+files. Drain old `labOnly` queues as well, or restrict connected executors to
+machines allowed to run them. The flag is now metadata and every project token
+can claim those tasks. Stop new claims and drain outstanding leases and reports.
+If a lease is abandoned, let the old service reclaim it or cancel that pool. Migration
 `20261229170000_project_artifacts.sql` refuses to proceed with outstanding
-attempts or live pools using the old file format. Apply migrations transactionally.
-It revokes every old token and retains its issuer, former scope and attempt
+attempts or live pools using the old file format. Apply the entire migration
+in one transaction. For a manual installation with the previous migrations
+already applied, run the following command from the repository root.
+
+```sh
+psql --single-transaction --set ON_ERROR_STOP=on --file netlify/database/migrations/20261229170000_project_artifacts.sql
+```
+
+The migration revokes every old token and retains its issuer, former scope and attempt
 history. Historical reports remain available. To repeat work with legacy files,
 create a new run using the digest format below.
 
@@ -170,7 +179,7 @@ return 404 and conflicting submissions or incomplete publication return 409.
 | `submit` | `run`, `tasks` | Adds 1–1,000 configurations per request. Matching repeats count once. Use smaller batches for large launch lists. |
 | `publish` | `run` | Opens work for claims after all planned tasks arrive. |
 | `status` | `run` | Reads state and counts. Use this for workflow completion. |
-| `pause`, `resume` | `run` | Stops or reopens new claims. Already leased tasks may continue. |
+| `pause`, `resume` | `run` | Stops or reopens new claims. Repeating the desired state is a no-op. Already leased tasks may continue. |
 | `cancel` | `run` | Stops the pool and invalidates open leases. |
 
 A task needs a stable `task` key, `work` and `points`. Optional `maxAttempts` defaults to 3 (range 1–10). The legacy boolean
