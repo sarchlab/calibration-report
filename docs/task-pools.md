@@ -1,7 +1,7 @@
 # Calibration task pools
 
-A producer defines a calibration run in trusted CI and uploads one task per
-configuration. SLAIM and generic workers pull from the same project queue.
+A trusted client defines a calibration run and uploads one task per
+configuration. Executors pull from the same project queue.
 Each lease covers one attempt at one task. A single claim can take several
 attempts, each with its own command, ID and result. A task can measure multiple
 kernel launches. Its successful result adds one data point per declared launch
@@ -10,62 +10,110 @@ to the [public report](backend-design.md#physical-reports).
 The producer chooses the simulator, reference data, package, command, resource
 requirements and correctness checks. Calibration Report handles leases, retries,
 progress and publication. Existing direct writers, historical reports and
-dispatchers keep working. Deploying this API alone leaves existing CI workflows
-and schedulers in place. Use a new run key when switching producers. A legacy
+dispatchers keep working. Use a new run key when switching producers. A legacy
 SQL writer can still write public reports with its existing privileges. Never
 point one at a run managed through this API.
 
 ## Deploy and authorize
 
-1. Deploy the site, Netlify Functions and database migrations together.
-   `20261229000000_task_pools.sql` adds private token, pool, task and attempt
-   tables after the project administration migration. Follow the
-   [GitHub sign-in setup](../README.md#hosted-project-administration) on a
-   trusted deployment. The local public viewer script serves reads only.
-2. Sign in under **Admin**. Create a dedicated test project as an administrator.
-   A project maintainer or administrator can issue a token under **API tokens**.
+**Upgrading from scoped tokens requires a coordinated cutover.** Stop submissions.
+Finish or cancel draft, running and paused pools that declare URL or inline
+files. Stop new claims and drain outstanding leases and reports. If a lease is
+abandoned, let the old service reclaim it or cancel that pool. Migration
+`20261229170000_project_artifacts.sql` refuses to proceed with outstanding
+attempts or live pools using the old file format. Apply migrations transactionally.
+It revokes every old token and retains its issuer, former scope and attempt
+history. Historical reports remain available. To repeat work with legacy files,
+create a new run using the digest format below.
+
+1. Deploy the site, functions and database migrations together. Follow the
+   [GitHub sign-in setup](../README.md#hosted-project-administration).
+2. In **Admin → API tokens** an administrator or project maintainer can issue
+   one or more project tokens. Each has the same rights within its project.
+   Copy the new secret to your clients before enabling them. The server
+   retains only a digest. Removing an issuer does not revoke their tokens.
+3. Send `Authorization: Bearer <token>` to the final HTTPS address of the
+   project API. Use JSON `POST /api/tasks/<action>` requests with
+   `Content-Type: application/json`, except for the artifact download GET.
+   The token identifies the project. Browser cookies confer no task API rights.
    The legacy `unassigned` project has no task pools.
-   Save the returned token directly to the intended secret store. The service
-   shows it once and stores only its digest. Issue distinct tokens for each
-   integration.
-   Tokens belong to the project. Removing a maintainer or administrator does
-   **not** revoke the credentials they issued. On departure, check the issuer
-   IDs, replace the affected credentials and explicitly revoke the old tokens.
-3. Use the site's final HTTPS origin. Every machine request is a JSON
-   `POST /api/tasks/<action>` with `Content-Type: application/json` and
-   `Authorization: Bearer <token>`. The token selects the project. Browser
-   cookies confer no task API access.
 
-| Scope | Actions | Work available |
-| --- | --- | --- |
-| `ci` | `create`, `submit`, `publish`, `status`, `cancel` | Defines and controls runs within the project |
-| `worker` | `claim`, `renew`, `report` | General work only |
-| `slaim` | `claim`, `renew`, `report` | General and lab-only work |
+**Every project token can schedule commands on connected machines.** It also
+grants file upload and download, pool control, claims and reporting. Trust
+the clients handling these secrets accordingly. Keep credentials out of tasks,
+job environments, files and logs. An executor should hold its token in the
+supervisor. Issue and revoke tokens, set quotas and remove files only through
+the authenticated administration interface.
 
-**Treat CI access as command execution on connected machines.** Only assign
-maintainers you trust with that capability. Restrict CI tokens to trusted
-workflows. Never use one to run unreviewed code submitted from a fork. Commands,
-environment variables, inputs, logs and results may be visible to other users
-of the scheduler. Keep credentials out of all of them. Workers need no database
-connection. Keep the worker token in the execution supervisor, outside the
-command's environment.
+## Private artifacts
+
+Jobs without files work without an object store. For jobs with files configure
+a private, unversioned S3-compatible bucket dedicated to this environment.
+Set `CR_S3_BUCKET`, `CR_S3_REGION`, `CR_S3_ACCESS_KEY_ID` and
+`CR_S3_SECRET_ACCESS_KEY` in the functions environment. Optionally set
+`CR_S3_ENDPOINT` for a public HTTPS path-style endpoint. Limit the service to
+read, PUT and delete under `artifacts/v1/`. Keep production credentials out of
+previews. Disable external expiry rules and object lock on this prefix.
+
+Require the store to **verify** signed content length, SHA-256 and conditional
+create (`If-None-Match: *`), and return the stored SHA-256 on HEAD with
+checksum mode enabled. Before enabling uploads, verify the provider rejects
+both a wrong body of the same length and a second write to the same key.
+Merely echoing client metadata is insufficient. Keep transfers under one hour
+from reservation, including the time to start. Restrict the storage endpoint
+accordingly. The service supports one PUT up to 5 GiB per file.
+
+1. `POST prepare-artifact` with `{"name":"solver","bytes":6,"sha256":"…"}`.
+   Give the exact byte length and 64 lowercase hexadecimal digits. The first
+   upload sets the display name (up to 255 UTF-8 bytes). A verified copy in
+   this project returns `{"ready":true}`. Otherwise the reply contains
+   `ready:false`, a signed `url` and `headers`. Concurrent preparations of
+   one digest share a reservation. Another project uploads its own copy.
+2. PUT the original bytes directly to that URL with exactly the supplied
+   headers, including content length and the base64 checksum. Never attach the
+   project token. The grant lasts ten minutes. Repeat preparation to refresh
+   it. If another upload won (412) or the PUT response was lost, try completion.
+3. `POST complete-artifact` with `{"sha256":"…"}`. The server verifies length
+   and SHA-256 with the provider before returning `{"ready":true}`. Completion
+   is idempotent. A 409 means the expected bytes could not be confirmed.
+4. Use the hash in `job.files`. Executors call `GET /api/tasks/artifacts/<sha256>`
+   with the project token. The service returns a private, uncached 307 to a
+   five-minute download URL, or 404 for missing or unfinished files. Follow
+   HTTPS redirects without forwarding credentials to storage. Verify the hash
+   of the raw bytes before use. Signed URLs grant temporary access even after
+   token revocation. Keep them out of logs.
+
+The default quota is 50 GiB per project. Reservations, verified bytes and
+pending deletions all count. Excess reservations return 409. Reducing a
+quota preserves existing files. Drafts, running pools and paused pools hold
+a reference to each distinct file until completion, failure or cancellation.
+Unused files expire 30 days after verification or their last release. Retrying
+a failed pool reacquires its references atomically. After expiry or manual
+removal, upload the exact same hashes before retrying.
+
+The scheduled `artifact-cleanup` function processes up to 50 expired objects
+every ten minutes. Abandoned reservations expire after one hour. Manual deletion
+immediately hides an unused file. Physical deletion waits out the upload grant
+and transfer window. Failed deletions stay queued and charged until confirmed.
+Each new upload uses a fresh key so retries cannot delete a replacement.
+Artifact cleanup leaves historical results unchanged.
 
 ## Submit a test run
 
 Use Node.js 22 or later. Set `REPORT_ORIGIN` to your test site's HTTPS origin,
-`CR_RUN` to a new site-wide run key, and `CR_CI_TOKEN` to a CI submission token
+`CR_RUN` to a new site-wide run key, and `CR_PROJECT_TOKEN` to a project token
 from the test project. These are example client variables. The server needs no
 copies. This synthetic example exercises the reporting path with two known
-answers. The second task requires SLAIM.
+answers.
 
 ```sh
 node --input-type=module <<'JS'
-const {REPORT_ORIGIN, CR_CI_TOKEN, CR_RUN: run} = process.env
-if (!REPORT_ORIGIN || !CR_CI_TOKEN || !run) throw Error('Missing client settings')
+const {REPORT_ORIGIN, CR_PROJECT_TOKEN, CR_RUN: run} = process.env
+if (!REPORT_ORIGIN || !CR_PROJECT_TOKEN || !run) throw Error('Missing client settings')
 async function post(action, data = {}) {
   const response = await fetch(new URL('/api/tasks/' + action, REPORT_ORIGIN), {
     method: 'POST', redirect: 'error',
-    headers: {Authorization: 'Bearer ' + CR_CI_TOKEN, 'Content-Type': 'application/json'},
+    headers: {Authorization: 'Bearer ' + CR_PROJECT_TOKEN, 'Content-Type': 'application/json'},
     body: JSON.stringify({run, ...data})
   })
   if (!response.ok) throw Error(action + ' ' + response.status + ' ' + await response.text())
@@ -86,7 +134,7 @@ await post('create', {
 for (const x of [8, 16]) {
   const output = JSON.stringify({values: [{sim: x + 1}]})
   await post('submit', {tasks: [{
-    task: 'size-' + x, labOnly: x === 16, maxAttempts: 3,
+    task: 'size-' + x, maxAttempts: 3,
     work: {
       command: `printf '%s' '${output}' > result.json`,
       resources: {cores: 1, memoryMb: 128}
@@ -102,15 +150,14 @@ console.log(await post('status'))
 JS
 ```
 
-Connect SLAIM to run both tasks, or start a generic worker first and let SLAIM
-take the lab-only task. Expect two completed configurations and public pairs
+Connect an executor to run both tasks. Expect two completed configurations and public pairs
 `(8,9)` and `(16,17)` at `/?run=<CR_RUN>`. Use **Task pools** to inspect the
 attempts. A real command should validate its output and exit unsuccessfully if
 validation fails.
 
-### CI request contract
+### Run request contract
 
-All five actions return the current pool summary. Keep the original run and
+All run actions return the current pool summary. Keep the original run and
 task identifiers across transport retries. Reuse the same declaration when
 resending a batch. Use 1–200 letters (ASCII), digits, hyphens, underscores or
 periods for run keys, with no leading period. Task keys can use up to 200 UTF-8
@@ -123,10 +170,11 @@ return 404 and conflicting submissions or incomplete publication return 409.
 | `submit` | `run`, `tasks` | Adds 1–1,000 configurations per request. Matching repeats count once. Use smaller batches for large launch lists. |
 | `publish` | `run` | Opens work for claims after all planned tasks arrive. |
 | `status` | `run` | Reads state and counts. Use this for workflow completion. |
+| `pause`, `resume` | `run` | Stops or reopens new claims. Already leased tasks may continue. |
 | `cancel` | `run` | Stops the pool and invalidates open leases. |
 
-A task needs a stable `task` key, `work` and `points`. Optional `labOnly`
-defaults to false and `maxAttempts` to 3 (range 1–10). Each entry in `points`
+A task needs a stable `task` key, `work` and `points`. Optional `maxAttempts` defaults to 3 (range 1–10). The legacy boolean
+`labOnly` is accepted as metadata. All project tokens can claim all tasks. Each entry in `points`
 uses the same group, benchmark, numeric scaling value (`x`) and
 `non_scaling_params`. Supply exactly the other declared parameters as strings,
 booleans or finite numbers. For multiple launches, include each point's
@@ -148,8 +196,8 @@ command, `resources`, and optional `env`, `inputs` and `estimateMinutes`.
 Use positive `cores` and `memoryMb` values, optionally `gpus` and `diskMb`.
 The JSON limits are 3,000,000 bytes for `job` and 256,000 for each `work`.
 The service assigns attempt IDs, job keys and the expected result filename.
-See [SLAIM's file and resource contract](https://slaim.huscarl.space/task-sources.md)
-for accepted paths and resource units.
+Use plain relative paths up to 800 bytes with components up to 255 bytes.
+Paths must remain distinct after case folding and Unicode normalization.
 
 For example, set `work.inputs` to `{"solver":"bin/solver-{os}-{arch}"}`.
 Declare all four paths in `job.files` for unrestricted native execution.
@@ -159,23 +207,20 @@ Declare all four paths in `job.files` for unrestricted native execution.
 | Linux | `bin/solver-linux-x86_64` | `bin/solver-linux-arm64` |
 | macOS | `bin/solver-macos-x86_64` | `bin/solver-macos-arm64` |
 
-Each path maps to an object with a public HTTPS `url` and lowercase hex
-`sha256` of its contents. Tiny fixtures can use `data:` URLs. Limit
+Each path maps directly to the lowercase SHA-256 string of an uploaded file.
+For example, `{"bin/solver-linux-arm64":"<64 hex digits>"}`. Limit
 `job.constraints` to supported targets if fewer variants are available. A generic executor must enforce the constraints,
 select the local paths, verify checksums and stage the inputs in a separate
 directory before executing the command. Pass only the explicit work environment
 and necessary system variables.
 
-## Connect SLAIM
+## Connect an executor
 
-In SLAIM, open **Account → Task sources → Add source**. Enter the base URL
-`https://<site>/api/tasks` and a dedicated project `slaim` token. SLAIM appends
-each action itself. Use the final URL without redirects. The initial check
-posts `{"leaseSeconds":2700,"runs":[]}` to `renew` and expects
-`{"gone":[]}`. No SLAIM account credential belongs on the reporting server.
-SLAIM polls when it has capacity. The report server never calls SLAIM.
-
-Both executors follow the [task source protocol](https://slaim.huscarl.space/task-sources.md).
+Enter the final base URL `https://<site>/api/tasks` and a project token.
+A client can check connectivity by sending `{"leaseSeconds":2700,"runs":[]}`
+to `renew` and expecting `{"gone":[]}`. The report server never calls the
+executor. The four endpoints follow the
+[task source protocol](https://github.com/sarchlab/slaim/blob/9b2b533075e5ea3dd3c9b3cf3b2d7c9e82822228/docs/task-sources.md).
 The **run** in this protocol is a single **attempt** in Calibration Report.
 Use the same token that claimed the attempt to renew it and report its result.
 
@@ -185,14 +230,15 @@ Use the same token that claimed the attempt to renew it and report its result.
    fewer attempts to keep the response under 4 MB. An empty list means no work
    is available to this token now. A generic worker can request a lease of
    1–2,700 seconds and must renew within that interval.
-2. For a standard 45-minute lease, `renew` every 15 minutes, including waiting attempts.
+2. Fetch each required [artifact](#private-artifacts) by hash.
+3. For a standard 45-minute lease, `renew` every 15 minutes, including waiting attempts.
    Send `{"leaseSeconds":2700,"runs":[{"id":"…","state":"running"}]}`.
    `state` is `waiting` or `running`. Stop each ID returned in `gone`.
    After downtime, renew all outstanding attempts before claiming new ones.
    A lease past its deadline can still be renewed or reported until a claim
    marks it lost. A new attempt always gets a fresh ID.
-3. `report` once per attempt. Base64-encode the bytes of `result.json`. Use
-   `missing` to explain missing files. All fields are required by SLAIM.
+4. `report` once per attempt. Base64-encode the bytes of `result.json`. Use
+   `missing` to explain missing files. Include every field.
    For instance, this report encodes `{"values":[{"sim":9}]}` for the first
    test task. Substitute the actual ID, machine, measurements and timestamps
    (Unix milliseconds).
@@ -217,13 +263,11 @@ A 2xx report response acknowledges delivery, including failed execution. If the 
 the same attempt ID and outcome. The first accepted result wins, even if files
 later disappear. A 409 or 410 ends delivery for that attempt. For transient
 errors back off and retry. A 401 indicates invalid or revoked credentials.
-A 403 indicates the wrong scope. Keep result files small. SLAIM returns at
-most 4 MB before base64 encoding. The API accepts at most 6 MB per request
+Keep result files under 4 MB before base64 encoding. The API accepts at most 6 MB per request
 and platform limits can apply earlier.
 
 Failed, refused and lost attempts consume the configured attempt budget.
-Cancellation stops retries. For planned credential rotation, pause the source
-in SLAIM and let pending reports finish before replacing or revoking its token.
+Cancellation stops retries. For planned credential rotation, pause new claims and let pending reports finish before replacing or revoking its token.
 Revoking a token immediately blocks further calls with it. Any attempts still
 bound to the token lose the ability to renew or report. A subsequent claim
 after their leases expire can mark them lost.
@@ -243,7 +287,10 @@ under `/api/admin/`. All are JSON POSTs with the project `key`.
 
 | Action | Other fields | Result |
 | --- | --- | --- |
-| `issue-token` | `name`, `scope` | `{id, token}` once |
+| `issue-token` | `name` | `{id, token}` once |
+| `artifacts` | Optional `offset` | Storage totals in bytes, file count and a page of 25 files |
+| `artifact-quota` | `quotaBytes` | Global administrator sets the storage limit |
+| `delete-artifact` | `id` | Removes an unused verified artifact |
 | `revoke-token` | `id` | Revokes this project token |
 | `pools` | None | Token metadata (including the issuer’s GitHub ID, `issued_by`) and run summaries |
 | `pool-detail` | `run`, optional `state`, `offset`, `limit` | Run summary, matching task count, tasks with attempt history, execution statistics by machine |
@@ -267,6 +314,5 @@ preserves completed points.
 
 To verify locally, follow [Local tests](../README.md#local-tests) with a
 disposable PostgreSQL database. `tests/task-flow.js` runs inside the backend
-suite using simulated GitHub and execution hosts. It exercises both token
-types for execution, including races and lost acknowledgements, and checks
+suite using simulated GitHub and execution hosts. It exercises project tokens, including races and lost acknowledgements, and checks
 the public report without authorizing a production scheduler.

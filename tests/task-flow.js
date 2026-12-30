@@ -13,10 +13,7 @@ const claim = {max: 10, leaseSeconds};
 const files = Object.fromEntries(['linux', 'macos'].flatMap(os =>
   ['x86_64', 'arm64'].map(arch => {
     const platform = os + '-' + arch;
-    return ['platform/' + platform, {
-      url: 'data:,' + platform,
-      sha256: createHash('sha256').update(platform).digest('hex'),
-    }];
+    return ['platform/' + platform, createHash('sha256').update(platform).digest('hex')];
   })
 ));
 
@@ -62,13 +59,18 @@ async function read(response) {
 }
 
 export function taskFlowTests(database, signIn, memoryStore) {
+  const storage = {
+    put: row => ({url: 'https://storage.example/' + row.id, headers: {}}),
+    head: row => ({bytes: Number(row.bytes), sha256: row.sha256}),
+    get: row => 'https://storage.example/' + row.id,
+  };
   const publicGet = path => handleApi(new Request(origin + '/api/v1/runs/' + path), {
     pool: database(), store: memoryStore(),
   });
   const post = (token, path, data) => handleTasks(new Request(origin + '/api/tasks/' + path, {
     method: 'POST', headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + token},
     body: JSON.stringify(data),
-  }), {pool: database()});
+  }), {pool: database(), storage});
 
   async function setup(key) {
     const {call, session} = await signIn(42, 'owner');
@@ -78,10 +80,14 @@ export function taskFlowTests(database, signIn, memoryStore) {
     await read(owner('create', {name: 'Solver'}));
     expect((await manage('pools')).status).toBe(403);
     await read(owner('grant', {id: '801'}));
-    const issue = scope => read(manage('issue-token', {name: scope, scope}));
+    const issue = name => read(manage('issue-token', {name}));
     const ci = await issue('ci');
     const slaim = await issue('slaim');
     const worker = await issue('worker');
+    for (const [name, sha256] of Object.entries(files)) {
+      await read(post(ci.token, 'prepare-artifact', {name, sha256, bytes: name.split('/')[1].length}));
+      await read(post(ci.token, 'complete-artifact', {sha256}));
+    }
     return {ci, slaim, worker, manage, owner};
   }
 
@@ -93,8 +99,8 @@ export function taskFlowTests(database, signIn, memoryStore) {
     const template = calibration(run, 2);
     const legacy = await read(publicGet('mgpusim.pre-launch'));
     expect((await post(ci.token, 'create', {...template, run: 'mgpusim.pre-launch'})).status).toBe(409);
-    expect((await post(worker.token, 'create', template)).status).toBe(403);
-    expect((await post(ci.token, 'claim', claim)).status).toBe(403);
+    await read(post(worker.token, 'create', template));
+    expect((await read(post(ci.token, 'claim', claim))).runs).toEqual([]);
     expect((await post('wrong', 'renew', lease())).status).toBe(401);
     expect(await read(post(slaim.token, 'renew', lease()))).toEqual({gone: []});
     expect(await read(submit('create', template))).toMatchObject({state: 'draft', total: 2});
@@ -107,9 +113,9 @@ export function taskFlowTests(database, signIn, memoryStore) {
     expect(await read(submit('publish'))).toMatchObject({state: 'running', queued: 2});
 
     expect(await read(publicGet(run))).toMatchObject({progress: {total: 2, points: 4, queued: 2}});
+    const {runs, jobs} = await read(post(slaim.token, 'claim', {...claim, max: 1}));
     const ordinary = await read(post(worker.token, 'claim', claim));
     expect(ordinary.runs.map(r => r.command)).toEqual([configuration(16).work.command]);
-    const {runs, jobs} = await read(post(slaim.token, 'claim', claim));
     expect(runs).toEqual([{
       id: expect.any(String), job: expect.any(String), ...batch.tasks[0].work, results: ['result.json'],
     }]);

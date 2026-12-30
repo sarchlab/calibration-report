@@ -89,6 +89,8 @@ GitHub Actions job (simulator repo)                              browser
 | `POST grant`, `POST revoke` | Administrators supply project `key` and GitHub `id` as a decimal string. |
 | `POST pools`, `POST pool-detail` | Administrators and project maintainers inspect [task pools and attempts](task-pools.md#manage-a-pool). |
 | `POST issue-token`, `POST revoke-token`, `POST pool-control` | The same operators manage project tokens and control pool execution. |
+| `POST artifacts`, `POST delete-artifact` | The same operators inspect project files and remove unused artifacts. |
+| `POST artifact-quota` | Global administrators set the project limit in bytes. |
 
 POST requests require same-origin JSON. All responses are private and uncached. Browser cookies are opaque, Secure, HttpOnly, SameSite=Strict and host-only. The server stores their SHA-256 digests. It keeps the GitHub device code only in the pending challenge and enforces polling intervals, including GitHub's slowdown response. The GitHub access token is used in memory to fetch the authenticated user's numeric ID and login, then discarded. No repository access is requested.
 

@@ -1,9 +1,9 @@
 import {Anchor, Button, Group, NativeSelect, Paper, Progress, Stack, TextInput} from '@mantine/core';
 import {useEffect, useState} from 'react';
 import {POLL_MS} from './Hosted.jsx';
+import {Artifacts} from './Artifacts.jsx';
 import {runHref} from './ReportLinks.jsx';
 
-const scopes = {ci: 'CI submission', worker: 'Worker', slaim: 'SLAIM'};
 const taskStates = ['queued', 'active', 'succeeded', 'failed', 'cancelled'];
 const pageSize = 25;
 const formatTime = (value) => value == null ? '—' : new Date(value).toLocaleString();
@@ -13,8 +13,10 @@ const unauthorized = (error) => error.status === 401 || error.status === 403;
 
 // Mutating requests are never retried automatically. Refresh the read model
 // after a write, including when the response was lost in transit.
-export function PoolAdmin({view, project, api, onDenied, busy, setBusy}) {
+export function PoolAdmin({view, admin, project, api, onDenied, busy, setBusy}) {
   const tokens = view === 'tokens';
+  const artifacts = view === 'artifacts';
+  const [offset, setOffset] = useState(0);
   const [detail, setDetail] = useState(null);
   const [data, setData] = useState(null);
   const [version, setVersion] = useState(0);
@@ -31,7 +33,7 @@ export function PoolAdmin({view, project, api, onDenied, busy, setBusy}) {
     let timer;
     async function load() {
       try {
-        const page = detail
+        const page = artifacts ? await api('artifacts', {key, offset}, signal) : detail
           ? await api('pool-detail', {key, limit: pageSize, ...detail}, signal)
           : await api('pools', {key}, signal);
         if (signal.aborted) return;
@@ -44,14 +46,14 @@ export function PoolAdmin({view, project, api, onDenied, busy, setBusy}) {
         if (unauthorized(e)) return onDenied(e);
         setReadError(e.message);
       }
-      if (!tokens) timer = setTimeout(load, POLL_MS);
+      if (!tokens && !artifacts) timer = setTimeout(load, POLL_MS);
     }
     load();
     return () => {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [api, key, detail, version, tokens, onDenied, busy]);
+  }, [api, key, detail, version, tokens, artifacts, offset, onDenied, busy]);
 
   function open(next) {
     setDetail(next);
@@ -88,7 +90,7 @@ export function PoolAdmin({view, project, api, onDenied, busy, setBusy}) {
     <Stack className="pool-admin">
       <Group justify="space-between" gap="sm">
         <div>
-          <h2>{tokens ? 'API tokens' : 'Task pools'}</h2>
+          <h2>{tokens ? 'API tokens' : artifacts ? 'Artifacts' : 'Task pools'}</h2>
           <small>{project.name} · {key}</small>
         </div>
         <Group gap="xs">
@@ -100,13 +102,16 @@ export function PoolAdmin({view, project, api, onDenied, busy, setBusy}) {
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       {!data && !readError && <p className="muted">Loading…</p>}
-      {data && (tokens ? (
+      {data && (artifacts ? (
+        <Artifacts page={data} offset={offset} admin={admin} busy={busy} mutate={mutate} Confirm={Confirm}
+          navigate={next => { setData(null); setOffset(next); }} />
+      ) : tokens ? (
         <Tokens tokens={data.tokens} issued={issued} dismiss={() => setIssued(null)} mutate={mutate} busy={busy} />
       ) : detail ? (
         <PoolDetail page={data} query={detail} open={open} control={control} busy={busy || !!readError} />
       ) : (
         <Paper withBorder radius="md" p="lg">
-          {!data.runs.length && <p>No task pools yet. Submit a run using a CI submission token.</p>}
+          {!data.runs.length && <p>No task pools yet. Submit a run using a project API token.</p>}
           {data.runs.map((run) => (
             <div className="pool-entry" key={run.run}>
               <RunSummary run={run} />
@@ -139,7 +144,7 @@ function Tokens({tokens, issued, dismiss, mutate, busy}) {
   const [copied, setCopied] = useState('');
   return <>
     <Paper withBorder radius="md" p="lg">
-      <h3>SLAIM Task Source</h3>
+      <h3>Task Source API</h3>
       <Group my="sm" gap="sm" className="pool-source">
         <code>{source}</code>
         <Button variant="default" size="compact-sm" onClick={async () => {
@@ -152,7 +157,7 @@ function Tokens({tokens, issued, dismiss, mutate, busy}) {
         }}>Copy address</Button>
       </Group>
       {copied && <p role="status">{copied}</p>}
-      <small>In SLAIM, open Account → Task sources → Add source. Enter this address and a SLAIM token for this project.</small>
+      <small>Use this base address and a project API token to submit runs or connect an executor.</small>
     </Paper>
     <Paper withBorder radius="md" p="lg">
       {issued ? (
@@ -166,17 +171,12 @@ function Tokens({tokens, issued, dismiss, mutate, busy}) {
         <form onSubmit={(e) => {
           e.preventDefault();
           const fields = new FormData(e.currentTarget);
-          mutate('issue-token', {name: fields.get('name').trim(), scope: fields.get('scope')}, 'Token created.');
+          mutate('issue-token', {name: fields.get('name').trim()}, 'Token created.');
         }}>
           <h3>New project token</h3>
-          <ul className="pool-scopes">
-            <li><strong>CI submission</strong> can publish runs and commands for workers to execute. Use only in trusted CI.</li>
-            <li><strong>Worker</strong> can claim standard tasks and report results.</li>
-            <li><strong>SLAIM</strong> can also claim lab-only tasks.</li>
-          </ul>
+          <p>Each token can publish runs and commands, claim tasks, report results, pause or cancel runs, and upload or download files. Give tokens only to trusted clients.</p>
           <div className="admin-controls">
             <TextInput name="name" label="Token name" placeholder="e.g. Nightly builds" maxLength={80} required pattern=".*\S.*" />
-            <NativeSelect name="scope" label="Access" data={Object.entries(scopes).map(([value, label]) => ({value, label}))} />
             <Button type="submit" disabled={busy}>Create token</Button>
           </div>
         </form>
@@ -188,7 +188,7 @@ function Tokens({tokens, issued, dismiss, mutate, busy}) {
       {!tokens.length && <p className="muted">No tokens issued.</p>}
       {tokens.map((token) => (
         <div key={token.id} className="admin-row">
-          <div><strong>{token.name}</strong><small>{scopes[token.scope]} · ID {token.id}</small>
+          <div><strong>{token.name}</strong><small>ID {token.id}</small>
             <small>Issued by @{token.issuedBy} · GitHub ID {token.issued_by} · {formatTime(token.created_at)}</small></div>
           {token.revoked_at ? <small>Revoked {formatTime(token.revoked_at)}</small> :
             <Confirm label="Revoke token" busy={busy} onConfirm={() => mutate('revoke-token', {id: token.id}, 'Token revoked.')} />}
@@ -254,7 +254,7 @@ function PoolDetail({page, query, open, control, busy}) {
         <details key={task.task} className="pool-task">
           <summary>
             <strong>{task.task}</strong>
-            <small>{task.state} · {task.tries} / {task.maxAttempts} attempts this round{task.labOnly && ' · Lab only'}</small>
+            <small>{task.state} · {task.tries} / {task.maxAttempts} attempts this round{task.labOnly && ' · Legacy lab flag'}</small>
           </summary>
           {task.attempts.length === 0 && <small>Not attempted yet.</small>}
           {task.attempts.map((attempt) => <Attempt key={attempt.id} attempt={attempt} />)}

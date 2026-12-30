@@ -25,8 +25,8 @@ export function taskPoolTests(database, signIn, memoryStore) {
       return response.json();
     }
     const admin = (action, data = {}, status = 200) => read(call(action, session, {key: project, ...data}), status);
-    const token = async scope => {
-      const {id,token} = await admin('issue-token', {scope, name: scope});
+    const token = async name => {
+      const {id,token} = await admin('issue-token', {name});
       const post = (path, data, status = 200) => read(handleTasks(new Request('https://reports.example/api/tasks/' + path, {
         method: 'POST', body: JSON.stringify(data),
         headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},

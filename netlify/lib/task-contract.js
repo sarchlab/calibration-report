@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 
 export const digest = (value) => createHash('sha256').update(value).digest('hex');
+export const hash = v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
 export const object = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 export const text = (v, bytes) => typeof v === 'string' && v.trim() && !/[\p{Cc}]/u.test(v) && Buffer.byteLength(v) <= bytes;
 export const integer = (v, min, max) => Number.isSafeInteger(v) && v >= min && v <= max;
@@ -15,7 +16,7 @@ export function fields(data, keys) {
   check(object(data) && Object.keys(data).every(k => keys.includes(k)), 'Invalid or unknown fields.');
 }
 
-// Validate the portable subset of the SLAIM task-source contract at submission,
+// Validate the portable task-source contract at submission,
 // before a bad file or run could poison a whole claim response.
 function paths(mapping, input) {
   check(object(mapping));
@@ -50,12 +51,7 @@ export function validateManifest(data) {
   const {labels = []} = constraints;
   check(Array.isArray(labels) && labels.length <= 100 && labels.every(l => text(l, 200)));
   paths(files, false);
-  for (const file of Object.values(files)) {
-    fields(file, ['url','sha256']);
-    check(typeof file.url === 'string' && URL.canParse(file.url) &&
-      ['https:', 'data:'].includes(new URL(file.url).protocol) &&
-      typeof file.sha256 === 'string' && /^[\da-f]{64}$/.test(file.sha256), 'Invalid input URL or SHA-256.');
-  }
+  check(Object.values(files).every(hash), 'Expected a lowercase SHA-256 for each input file.');
   check(Buffer.byteLength(JSON.stringify(job)) <= 3_000_000, 'Job manifest too large.');
 }
 
