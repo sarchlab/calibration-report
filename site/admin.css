@@ -55,7 +55,7 @@ body:has(.admin, .admin-login) .site-header button { flex-shrink: 0; }
   .admin .report-tabs [role="tab"] { padding-inline: 8px; }
 }
 .pool-source code { user-select: all; }
-.pool-scopes { padding-inline-start: 18px; color: var(--secondary); }
-.pool-scopes strong { color: var(--text); }
+.pool-admin code { user-select: all; }
+.admin .report-tabs [role="tablist"] { flex-wrap: wrap; }
 .pool-admin .mantine-Group-root > * { min-width: 0; }
 .pool-admin .mantine-Group-root > button { max-width: 100%; }

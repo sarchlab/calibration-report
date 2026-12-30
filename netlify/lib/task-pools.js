@@ -1,4 +1,5 @@
 import {randomBytes} from 'node:crypto';
+import {artifactActions, manageArtifacts, pin, unpin} from './artifacts.js';
 import {check, digest, fields, integer, runKey, text, uuid, validateManifest, validateTask} from './task-contract.js';
 
 const empty = () => ({queued: 0, active: 0, succeeded: 0, failed: 0, cancelled: 0});
@@ -39,6 +40,7 @@ export async function save(db, pool) {
     pool.state = counts.failed || counts.cancelled ? 'failed' : 'completed';
   await db.query('UPDATE cr.task_pools SET counts=$2, points=$3, state=$4, report_id=$5 WHERE run=$1',
     [run, counts, points, pool.state, report_id]);
+  if (['completed','failed','cancelled'].includes(pool.state)) await unpin(db, run);
   if (report_id) {
     const state = ['paused','running'].includes(pool.state) ? 'running'
       : pool.state === 'completed' ? 'completed' : 'failed';
@@ -60,6 +62,7 @@ async function create(db, project, data) {
     return;
   }
   check(!(await db.query('SELECT FROM cr.runs WHERE key=$1', [data.run])).rowCount, 'Run key already in use.', 409);
+  await pin(db, project, data.run, data.job.files);
   await db.query('SELECT cr.check_report($1::json)', [data.report]);
   await db.query('SELECT cr.check_benchmark(key,value) FROM json_each($1::json)', [data.benchmarks]);
 }
@@ -127,12 +130,16 @@ async function control(db, pool, action, task) {
       "AND ($2::text IS NULL OR task=$2) RETURNING point_count", [run, task]);
     check(retried.rowCount, 'No failed tasks to retry.', 409);
     for (const row of retried.rows) move(pool, 'failed', 'queued', row.point_count);
-    if (state === 'failed') pool.state = 'running';
+    if (state === 'failed') {
+      const {rows: [source]} = await db.query("SELECT project_key, manifest->'job'->'files' AS files FROM cr.task_pools WHERE run=$1", [run]);
+      await pin(db, source.project_key, run, source.files ?? {});
+      pool.state = 'running';
+    }
   }
   await save(db, pool);
 }
 
-export async function ci(db, project, action, data) {
+export async function manageRun(db, project, action, data) {
   if (action === 'create') await create(db, project, data);
   else fields(data, action === 'submit' ? ['run','tasks'] : ['run']);
   const pool = await loadPool(db, project, data.run, !['status','create'].includes(action));
@@ -140,7 +147,12 @@ export async function ci(db, project, action, data) {
     const {rows: [{manifest}]} = await db.query('SELECT manifest FROM cr.task_pools WHERE run=$1', [pool.run]);
     if (action === 'submit') await submit(db, pool, manifest, data.tasks);
     else await publish(db, project, pool, manifest);
-  } else if (action === 'cancel') await control(db, pool, action);
+  } else if (['cancel','pause','resume'].includes(action)) {
+    // Replaying an acknowledged transition must not bump the report revision.
+    if (action === 'pause' && pool.state === 'paused' || action === 'resume' && pool.state === 'running')
+      return summary(pool);
+    await control(db, pool, action);
+  }
   return summary(pool);
 }
 
@@ -167,21 +179,23 @@ async function detail(db, project, {run, offset = 0, limit = 25, state}) {
   return {run: summary(pool), matched: state ? pool.counts[state] : sum(pool.counts), tasks, workers};
 }
 
-export const adminActions = ['pools','pool-detail','pool-control','issue-token','revoke-token'];
+export const adminActions = [...artifactActions,'pools','pool-detail','pool-control','issue-token','revoke-token'];
 
 export async function managePools(db, user, action, body) {
-  const {key, name, scope, id} = body;
+  const {key, name, id} = body;
   check(text(key, 80) && key !== 'unassigned');
   const permission = user.admin
     ? await db.query('SELECT FROM cr.projects WHERE key=$1', [key])
     : await db.query('SELECT FROM cr.project_maintainers WHERE project_key=$1 AND github_id=$2 FOR SHARE', [key, user.id]);
   check(permission.rowCount, 'You do not manage this project.', 403);
+  if (artifactActions.includes(action)) return manageArtifacts(db, user, action, body);
   if (action === 'issue-token') {
-    check(typeof name === 'string' && text(name.trim(), 80) && ['ci','slaim','worker'].includes(scope));
+    fields(body, ['key','name']);
+    check(typeof name === 'string' && text(name.trim(), 80));
     const token = 'cr_' + randomBytes(32).toString('hex');
     const {rows: [row]} = await db.query(
-      'INSERT INTO cr.task_tokens (project_key,name,scope,digest,issued_by) VALUES ($1,$2,$3,$4,$5) RETURNING id',
-      [key, name.trim(), scope, digest(token), user.id]);
+      'INSERT INTO cr.task_tokens (project_key,name,digest,issued_by) VALUES ($1,$2,$3,$4) RETURNING id',
+      [key, name.trim(), digest(token), user.id]);
     return {id: row.id, token};
   }
   if (action === 'revoke-token') {
@@ -197,7 +211,7 @@ export async function managePools(db, user, action, body) {
   }
   if (action === 'pool-detail') return detail(db, key, body);
   const {rows: tokens} = await db.query(`
-    SELECT t.id, t.name, t.scope, t.issued_by, u.login AS "issuedBy", t.created_at, t.revoked_at
+    SELECT t.id, t.name, t.issued_by, u.login AS "issuedBy", t.created_at, t.revoked_at
     FROM cr.task_tokens t JOIN cr.github_users u ON u.github_id=t.issued_by
     WHERE t.project_key=$1 ORDER BY t.created_at DESC`, [key]);
   const {rows: pools} = await db.query('SELECT ' + columns +

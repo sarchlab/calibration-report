@@ -9,6 +9,7 @@ import {join} from 'node:path';
 import pg from 'pg';
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest';
 import {handleApi, LEASE_MS, POLL_MARGIN_MS} from '../netlify/lib/api.js';
+import {artifactTests, migrateProjectArtifacts} from './artifacts-db.js';
 import {taskPoolTests} from './task-pool-db.js';
 import {taskFlowTests} from './task-flow.js';
 import {adminTests} from './admin-db.js';
@@ -252,6 +253,8 @@ describe.skipIf(!dsn)('hosted backend', () => {
     await sql(readFileSync(new URL('../netlify/database/migrations/20261225144500_display_level.sql', import.meta.url), 'utf8'));
     await sql(readFileSync(new URL('../netlify/database/migrations/20261228230000_project_admin.sql', import.meta.url), 'utf8'));
     await sql(readFileSync(new URL('../netlify/database/migrations/20261229000000_task_pools.sql', import.meta.url), 'utf8'));
+    await migrateProjectArtifacts(sql, readFileSync(
+      new URL('../netlify/database/migrations/20261229170000_project_artifacts.sql', import.meta.url), 'utf8'));
   });
   afterAll(() => pool?.end());
 
@@ -260,6 +263,7 @@ describe.skipIf(!dsn)('hosted backend', () => {
     const {signIn} = adminTests(database);
     taskPoolTests(database, signIn, memoryStore);
     taskFlowTests(database, signIn, memoryStore);
+    artifactTests(database, signIn);
   });
 
   describe('project catalog', () => {

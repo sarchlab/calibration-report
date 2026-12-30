@@ -359,6 +359,7 @@ export default function Admin() {
               <Tabs.List aria-label="Project administration">
                 <Tabs.Tab value="overview" disabled={busy}>Overview</Tabs.Tab>
                 <Tabs.Tab value="pools" disabled={busy}>Task pools</Tabs.Tab>
+                <Tabs.Tab value="artifacts" disabled={busy}>Artifacts</Tabs.Tab>
                 <Tabs.Tab value="tokens" disabled={busy}>API tokens</Tabs.Tab>
               </Tabs.List>
               <Tabs.Panel value="overview">
@@ -368,9 +369,9 @@ export default function Admin() {
                   <RecentRuns projectKey={project.key} />
                 </Stack>
               </Tabs.Panel>
-              {['pools', 'tokens'].map((view) => (
+              {['pools', 'artifacts', 'tokens'].map((view) => (
                 <Tabs.Panel value={view} key={view}>
-                  <PoolAdmin view={view} project={project} api={api} onDenied={denied} busy={busy} setBusy={setBusy} />
+                  <PoolAdmin view={view} admin={user.admin} project={project} api={api} onDenied={denied} busy={busy} setBusy={setBusy} />
                 </Tabs.Panel>
               ))}
             </Tabs>

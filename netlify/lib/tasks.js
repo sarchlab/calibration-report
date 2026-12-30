@@ -1,13 +1,15 @@
 import {reply} from './device.js';
 import {check, completedPoints, digest, integer, object, TaskError, uuid} from './task-contract.js';
-import {ci, live, loadPool, move, save} from './task-pools.js';
+import {download, upload} from './artifacts.js';
+import {manageRun, live, loadPool, move, save} from './task-pools.js';
 
-const ciActions = ['create','submit','publish','status','cancel'];
+const runActions = ['create','submit','publish','status','cancel','pause','resume'];
+const uploadActions = ['prepare-artifact','complete-artifact'];
 const sourceActions = ['claim','renew','report'];
 const validLease = v => integer(v, 1, 2700);
 
 async function reclaim(db, pool) {
-  // Expiry alone is not a fence. SLAIM may renew or report late until a
+  // Expiry alone is not a fence. A worker may renew or report late until a
   // claim transaction actually retires its attempt.
   const {rows} = await db.query(`
     WITH lost AS (
@@ -36,7 +38,7 @@ async function claim(db, token, {max, leaseSeconds}) {
     if (pool.state !== 'running' || !pool.counts.queued) continue;
     const {rows: candidates} = await db.query(`
       SELECT id, work, point_count FROM cr.task_items
-      WHERE run=$1 AND state='queued' ${token.scope === 'worker' ? 'AND NOT lab_only' : ''}
+      WHERE run=$1 AND state='queued'
       ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED`, [pool.run, max]);
     if (!candidates.length) continue;
     const {rows: [{job}]} = await db.query("SELECT manifest->'job' AS job FROM cr.task_pools WHERE run=$1", [pool.run]);
@@ -129,7 +131,7 @@ export function taskFailure(error) {
   return reply({error: 'Task service temporarily unavailable.'}, 503);
 }
 
-export async function handleTasks(request, {pool}) {
+export async function handleTasks(request, {pool, storage}) {
   const action = new URL(request.url).pathname.replace(/^\/api\/tasks\//, '');
   const authorization = request.headers.get('authorization') ?? '';
   if (!/^Bearer cr_[a-f0-9]{64}$/i.test(authorization)) return reply({error: 'Invalid token.'}, 401);
@@ -138,11 +140,17 @@ export async function handleTasks(request, {pool}) {
     db = await pool.connect();
     await db.query('BEGIN');
     const {rows: [token]} = await db.query(
-      'SELECT id, project_key, scope FROM cr.task_tokens WHERE digest=$1 AND revoked_at IS NULL FOR SHARE',
+      'SELECT id, project_key FROM cr.task_tokens WHERE digest=$1 AND revoked_at IS NULL FOR SHARE',
       [digest(authorization.slice(7))]);
     check(token, 'Invalid token.', 401);
-    check(ciActions.includes(action) || sourceActions.includes(action), 'Unknown endpoint.', 404);
-    check(ciActions.includes(action) === (token.scope === 'ci'), 'Invalid token scope.', 403);
+    if (action.startsWith('artifacts/')) {
+      check(request.method === 'GET', 'Method not allowed.', 405);
+      const response = await download(db, token.project_key, action.slice('artifacts/'.length), storage);
+      await db.query('COMMIT');
+      return response;
+    }
+    check(runActions.includes(action) || sourceActions.includes(action) || uploadActions.includes(action),
+      'Unknown endpoint.', 404);
     check(request.method === 'POST', 'Method not allowed.', 405);
     check(request.headers.get('content-type')?.split(';')[0] === 'application/json', 'Expected JSON.', 415);
     const raw = await request.text();
@@ -150,8 +158,10 @@ export async function handleTasks(request, {pool}) {
     let data;
     try { data = JSON.parse(raw); } catch {}
     check(object(data), 'Expected a JSON object.');
-    const result = token.scope === 'ci' ? await ci(db, token.project_key, action, data)
-      : await ({claim, renew, report})[action](db, token, data);
+    let result;
+    if (runActions.includes(action)) result = await manageRun(db, token.project_key, action, data);
+    else if (uploadActions.includes(action)) result = await upload(db, token.project_key, action, data, storage);
+    else result = await ({claim, renew, report})[action](db, token, data);
     await db.query('COMMIT');
     return reply(result);
   } catch (error) {
