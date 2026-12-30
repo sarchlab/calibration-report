@@ -230,3 +230,26 @@ test.each([false, true])('file cleanup and quota controls follow project permiss
   await screen.findByText('Storage quota updated.');
   expect(manage).toHaveBeenCalledWith('api/admin/artifact-quota', {key: project.key, quotaBytes: 2.5 * 1024 ** 3});
 });
+
+test('artifact pages request 25 more files and return to the first page', async () => {
+  const files = Array.from({length: 26}, (_, i) => ({
+    id: String(i), name: 'solver-' + i, sha256: i.toString(16).padStart(64, '0'), refs: 1, ready: true, bytes: 2,
+  }));
+  const manage = vi.fn((url, {offset}) => reply({
+    quotaBytes: 100, reservedBytes: 0, pendingBytes: 0, usedBytes: 52, total: files.length,
+    files: files.slice(offset, offset + 25),
+  }));
+  await setup(manage);
+  tab('Artifacts');
+  await screen.findByText('solver-24');
+  expect(screen.queryByText('solver-25')).toBeNull();
+  expect(screen.getByRole('button', {name: 'Previous'}).disabled).toBe(true);
+  click('Next');
+  await screen.findByText('solver-25');
+  expect(manage).toHaveBeenLastCalledWith('api/admin/artifacts', {key: project.key, offset: 25});
+  expect(screen.queryByText('solver-0')).toBeNull();
+  expect(screen.getByRole('button', {name: 'Next'}).disabled).toBe(true);
+  click('Previous');
+  await screen.findByText('solver-0');
+  expect(manage).toHaveBeenLastCalledWith('api/admin/artifacts', {key: project.key, offset: 0});
+});

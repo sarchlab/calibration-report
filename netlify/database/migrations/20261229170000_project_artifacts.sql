@@ -1,20 +1,3 @@
--- Retiring old tokens strands active leases. Old URL inputs also cannot be
--- served under the digest protocol. Require a coordinated rollout.
--- Lock credentials first, matching task API authorization before pool access.
--- Run the entire migration in a single transaction.
-LOCK TABLE cr.task_tokens IN ACCESS EXCLUSIVE MODE;
-LOCK TABLE cr.task_pools, cr.task_attempts IN SHARE MODE;
-DO $$
-BEGIN
-  IF EXISTS (SELECT FROM cr.task_attempts WHERE state IN ('claimed','waiting','running')) OR EXISTS (
-    SELECT FROM cr.task_pools
-    WHERE state IN ('draft','running','paused') AND manifest->'job'->'files' IS NOT NULL
-      AND EXISTS (SELECT FROM json_each(manifest->'job'->'files'))
-  ) THEN
-    RAISE EXCEPTION 'Drain outstanding attempts and finish or cancel pools with legacy files before upgrading.';
-  END IF;
-END $$;
-
 -- A scoped secret must never silently gain submission or cancellation rights.
 -- Keep the old issuer and scope for the audit trail and attempt foreign keys.
 ALTER TABLE cr.task_tokens RENAME COLUMN scope TO former_scope;
@@ -48,3 +31,17 @@ CREATE TABLE cr.artifact_refs (
   PRIMARY KEY (run,artifact_id)
 );
 CREATE INDEX artifact_usage ON cr.artifact_refs(artifact_id);
+
+-- Retiring old tokens strands active leases. Old URL inputs also cannot be
+-- served under the digest protocol. Require a coordinated rollout.
+LOCK TABLE cr.task_pools, cr.task_attempts IN SHARE MODE;
+DO $$
+BEGIN
+  IF EXISTS (SELECT FROM cr.task_attempts WHERE state IN ('claimed','waiting','running')) OR EXISTS (
+    SELECT FROM cr.task_pools
+    WHERE state IN ('draft','running','paused') AND manifest->'job'->'files' IS NOT NULL
+      AND EXISTS (SELECT FROM json_each(manifest->'job'->'files'))
+  ) THEN
+    RAISE EXCEPTION 'Drain outstanding attempts and finish or cancel pools with legacy files before upgrading.';
+  END IF;
+END $$;

@@ -72,6 +72,12 @@ Merely echoing client metadata is insufficient. Keep transfers under one hour
 from reservation, including the time to start. Restrict the storage endpoint
 accordingly. The service supports one PUT up to 5 GiB per file.
 
+Test HEAD on a missing key with the service credentials. Expect 404 so an
+incomplete PUT returns 409 on completion. [Amazon S3 HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)
+can return 403 for a missing key without `s3:ListBucket` permission. A 403
+can also indicate an access problem, so the service reports 503 and keeps
+the upload unverified.
+
 1. `POST prepare-artifact` with `{"name":"solver","bytes":6,"sha256":"…"}`.
    Give the exact byte length and 64 lowercase hexadecimal digits. The first
    upload sets the display name (up to 255 UTF-8 bytes). A verified copy in
