@@ -53,6 +53,35 @@ export function taskPoolTests(database, signIn, memoryStore) {
     return {run, ci, admin, control, token, source, publish, manifest, stats};
   }
 
+  it('dates task pool trends at publication across progress updates and device grouping', async () => {
+    const project = 'pool-start';
+    const {run, manifest, publish, source} = await setup(project);
+    const pool = database();
+    const legacy = {total: 1, completed: 0, running: 0};
+    await pool.query('SELECT cr.open_run($1,$2,$3,$4,$5)',
+      ['undated', manifest.report, manifest.benchmarks, legacy, project]);
+    await publish(item(1));
+    const {rows: [report]} = await pool.query('SELECT to_jsonb(created_at) AS published FROM cr.runs WHERE key=$1', [run]);
+    async function checkStart(completed, started = report.published) {
+      const res = await handleApi(new Request('https://reports.example/api/v1/runs?project=' + project), {pool});
+      const {runs, project_runs} = await res.json();
+      const attempt = runs.find(r => r.key === run);
+      expect(attempt.progress.started_at).toBe(started);
+      expect(attempt.progress.completed).toBe(completed);
+      expect(project_runs.find(r => r.key === manifest.logicalRun).progress.started_at)
+        .toBe(attempt.progress.started_at);
+      expect(runs.find(r => r.key === 'undated').progress).toEqual(legacy);
+    }
+    await checkStart(0);
+    const {runs: [{id}]} = await source('claim', claim);
+    await source('report', success(id));
+    await checkStart(1);
+    const explicit = '2026-12-27T14:00:00-05:00';
+    await pool.query('UPDATE cr.runs SET progress = progress || $2::jsonb WHERE key=$1',
+      [run, {started_at: explicit}]);
+    await checkStart(1, explicit);
+  });
+
   it('task pool binds tokens and attempts to the project and the original claimant', async () => {
     const a = await setup('pool-a');
     const b = await setup('pool-b');

@@ -151,7 +151,12 @@ async function listProjects(pool) {
 async function attemptRows(client, project, now, logical = null) {
   const attempts = await rows(client,
     `SELECT r.id, r.key, r.title, r.short_label, r.logical_run, r.device_key,
-            r.state, r.progress, r.updated_at, r.revision,
+            r.state, r.updated_at, r.revision,
+            -- Pools publish the run after staging tasks. Progress updates only carry counts.
+            CASE WHEN r.progress->>'started_at' IS NULL
+                   AND EXISTS (SELECT FROM cr.task_pools p WHERE p.report_id = r.id)
+                 THEN r.progress || jsonb_build_object('started_at', r.created_at)
+                 ELSE r.progress END AS progress,
             (SELECT json_agg(json_build_object('id', g.id, 'key', g.key,
                 'name', g.name, 'headline', g.headline) ORDER BY g.id)
              FROM cr.groups g WHERE g.run_id = r.id) AS groups
