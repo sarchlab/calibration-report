@@ -348,7 +348,7 @@ under `/api/admin/`. All are JSON POSTs with the project `key`.
 | `delete-artifact` | `id` | Removes an unused verified artifact |
 | `revoke-token` | `id` | Revokes this project token |
 | `pools` | None | Token metadata (including the issuer’s GitHub ID, `issued_by`) and run summaries |
-| `pool-detail` | `run`, optional `state`, `offset`, `limit` | Run summary, matching task count, tasks with attempt history, execution statistics by machine |
+| `pool-detail` | `run`, optional `state`, `offset`, `limit` | Run summary, matching task count, tasks with attempt history, execution statistics by machine, counts from executors |
 | `pool-control` | `run`, `action`, optional `task` for retry | `pause`, `resume`, `cancel`, or `retry` (all failures if task omitted) |
 
 In `pool-detail`, the `state` filter accepts `queued`, `active`, `succeeded`,
@@ -362,7 +362,10 @@ Pool states are `draft`, `running`, `paused`, `completed`, `failed` and
 configuration counts `total`, `submitted`, `queued`, `active`, `succeeded`,
 `failed` and `cancelled`. Attempt metadata includes lease and execution times,
 machine, peak memory, error and job URL when available. An attempt renewed
-together with its whole job stays `claimed` until it is reported. Only the report data
+together with its whole job stays `claimed` until it is reported. Instead,
+`executors` in `pool-detail` gives how many are `running` and `waiting`, as the
+last renewals of the job counted them, added up over the tokens whose lease is
+not over. It is null without such a renewal or outstanding work. Only the report data
 and its public progress appear on the anonymous read API. A paused pool
 retains a running public report. Public progress counts cancellations in
 `unsuccessful`. Cancelling a published pool marks its public run failed and

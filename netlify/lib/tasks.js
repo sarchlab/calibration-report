@@ -192,11 +192,14 @@ const held = `cr.task_items i JOIN cr.task_attempts a ON a.item_id=i.id
   WHERE i.run=$1 AND i.state='active' AND a.token_id=$2 AND a.state IN ${live}`;
 
 async function renewOf(db, token, {leaseSeconds, waiting, running}, key) {
-  check(validLease(leaseSeconds) && [waiting, running].every(n => integer(n, 0, Number.MAX_SAFE_INTEGER)));
+  check(validLease(leaseSeconds) && [waiting, running].every(n => integer(n, 0, 2147483647)));
   const {run} = await jobPool(db, token, key);
   await db.query(`
-    INSERT INTO cr.pool_leases VALUES ($1,$2,clock_timestamp()+make_interval(secs=>$3))
-    ON CONFLICT (run,token_id) DO UPDATE SET lease_until=excluded.lease_until`, [run, token.id, leaseSeconds]);
+    INSERT INTO cr.pool_leases (run,token_id,lease_until,waiting,running)
+    VALUES ($1,$2,clock_timestamp()+make_interval(secs=>$3),$4,$5)
+    ON CONFLICT (run,token_id) DO UPDATE SET
+      lease_until=excluded.lease_until, waiting=excluded.waiting, running=excluded.running`,
+    [run, token.id, leaseSeconds, waiting, running]);
   const {rows: [{taken}]} = await db.query('SELECT count(*)::int AS taken FROM ' + held, [run, token.id]);
   return {taken};
 }

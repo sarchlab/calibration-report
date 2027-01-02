@@ -217,11 +217,14 @@ function RunSummary({run}) {
 }
 
 function PoolDetail({page, query, open, control, busy}) {
-  const {run, tasks, matched, workers} = page;
+  const {run, tasks, matched, workers, executors} = page;
   const {offset} = query;
   return <>
     <Paper withBorder radius="md" p="lg">
       <RunSummary run={run} />
+      {executors && <small>
+        Executors: {executors.running.toLocaleString()} running, {executors.waiting.toLocaleString()} waiting
+      </small>}
       <Group mt="md" gap="xs">
         {run.state === 'running' && <Button size="compact-sm" disabled={busy} onClick={() => control('pause')}>Pause</Button>}
         {run.state === 'paused' && <Button size="compact-sm" disabled={busy} onClick={() => control('resume')}>Resume</Button>}

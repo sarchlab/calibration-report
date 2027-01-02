@@ -178,7 +178,11 @@ async function detail(db, project, {run, offset = 0, limit = 25, state}) {
       max(peak_memory_mb) AS "peakMemoryMb"
     FROM cr.task_attempts a JOIN cr.task_items i ON i.id=a.item_id
     WHERE i.run=$1 AND a.machine IS NOT NULL GROUP BY machine ORDER BY machine`, [run]);
-  return {run: summary(pool), matched: state ? pool.counts[state] : sum(pool.counts), tasks, workers};
+  // Counts from the last renewals say nothing once all work is settled.
+  const {rows: [executors = null]} = pool.counts.active ? await db.query(`
+    SELECT sum(waiting)::float8 AS waiting, sum(running)::float8 AS running
+    FROM cr.pool_leases WHERE run=$1 AND lease_until >= now() HAVING count(*) > 0`, [run]) : {rows: []};
+  return {run: summary(pool), executors, matched: state ? pool.counts[state] : sum(pool.counts), tasks, workers};
 }
 
 export const adminActions = [...artifactActions,'pools','pool-detail','pool-control','issue-token','revoke-token'];

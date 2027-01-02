@@ -243,8 +243,17 @@ export function taskPoolTests(database, signIn, memoryStore) {
     expect(await waiting()).toBe(0);
     for (const path of [at + '/claim', 'claim']) expect((await next(path, claim)).runs).toEqual([]);
 
-    // Looking does not take anything away: a late renewal still counts.
+    // The counts of all executors with a valid lease add up, each with its latest.
+    const counts = async () => (await admin('pool-detail', {run})).executors;
+    await source(at + '/renew', {...renewal, waiting: 38_200, running: 965});
+    await next(at + '/renew', {...renewal, waiting: 4, running: 5});
+    expect(await counts()).toEqual({waiting: 38_204, running: 970});
     await lapse('pool_leases', source);
+    expect(await counts()).toEqual({waiting: 4, running: 5});
+    await lapse('pool_leases', next);
+    expect(await counts()).toBeNull();
+
+    // Looking does not take anything away: a late renewal still counts.
     expect(await waiting()).toBe(2);
     expect(await source(at + '/renew', renewal)).toEqual({taken: 2});
     expect(await waiting()).toBe(0);
@@ -278,13 +287,15 @@ export function taskPoolTests(database, signIn, memoryStore) {
   });
 
   it('a cancelled job is named to the token that renewed it, for as long as that lease lasts', async () => {
-    const {source, ci, publish, control} = await setup('job-cancel', 2);
+    const {source, ci, publish, control, admin, run} = await setup('job-cancel', 2);
     await publish(item(1), item(2));
     const {jobs: [{id: job}]} = await source.get('jobs');
     const at = 'jobs/' + job;
     const {runs: [{id}]} = await source(at + '/claim', {...claim, max: 1});
     await source(at + '/renew', renewal);
+    expect((await admin('pool-detail', {run})).executors).toEqual({waiting: 0, running: 1});
     await control('cancel');
+    expect((await admin('pool-detail', {run})).executors).toBeNull();
     expect(await source.get('jobs')).toEqual({jobs: [{id: job, state: 'cancelled', waiting: 0}]});
     expect(await ci.get('jobs')).toEqual({jobs: []});
     expect((await source(at + '/claim', claim)).runs).toEqual([]);
