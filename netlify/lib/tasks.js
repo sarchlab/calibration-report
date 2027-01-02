@@ -5,8 +5,18 @@ import {manageRun, live, loadPool, move, save} from './task-pools.js';
 
 const runActions = ['create','submit','publish','status','cancel','pause','resume'];
 const uploadActions = ['prepare-artifact','complete-artifact'];
+// Executors from before jobs and runs had addresses of their own.
 const sourceActions = ['claim','renew','report'];
+const outcomes = ['succeeded','failed','refused','cancelled'];
 const validLease = v => integer(v, 1, 2700);
+const answerBytes = 3_990_000;
+const listed = 1000;
+const bytes = v => Buffer.byteLength(JSON.stringify(v));
+
+// An attempt `a` of an item `i` that its token did not renew in time, neither
+// by itself nor together with all that the token has of the pool.
+const expired = `a.state IN ${live} AND a.lease_until < now() AND NOT EXISTS (
+  SELECT FROM cr.pool_leases l WHERE l.run=i.run AND l.token_id=a.token_id AND l.lease_until >= now())`;
 
 async function reclaim(db, pool) {
   // Expiry alone is not a fence. A worker may renew or report late until a
@@ -14,8 +24,7 @@ async function reclaim(db, pool) {
   const {rows} = await db.query(`
     WITH lost AS (
       UPDATE cr.task_attempts a SET state='lost'
-      FROM cr.task_items i WHERE a.item_id=i.id AND i.run=$1 AND i.state='active'
-        AND a.state IN ${live} AND a.lease_until < now()
+      FROM cr.task_items i WHERE a.item_id=i.id AND i.run=$1 AND i.state='active' AND ${expired}
       RETURNING a.item_id
     )
     UPDATE cr.task_items SET state=CASE WHEN tries < max_attempts THEN 'queued' ELSE 'failed' END
@@ -23,6 +32,41 @@ async function reclaim(db, pool) {
   for (const row of rows) move(pool, 'active', row.state, row.point_count);
   if (rows.length) await save(db, pool);
 }
+
+// Gives out queued work of a locked pool. `size` is what else the answer holds.
+async function give(db, token, pool, max, leaseSeconds, size = 0) {
+  const {rows: candidates} = await db.query(`
+    SELECT id, work, point_count FROM cr.task_items
+    WHERE run=$1 AND state='queued'
+    ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED`, [pool.run, max]);
+  if (!candidates.length) return [];
+  const items = [];
+  // Leave room for UUIDs and framing.
+  size += 256;
+  for (const row of candidates) {
+    size += bytes(row.work) + 256;
+    if (size > answerBytes) break;
+    items.push(row);
+    move(pool, 'queued', 'active', row.point_count);
+  }
+  check(items.length, 'Task exceeds the source protocol response limit.', 409);
+  const {rows} = await db.query(`
+    WITH claimed AS (
+      UPDATE cr.task_items SET state='active',tries=tries+1 WHERE id=ANY($1::bigint[]) RETURNING id
+    )
+    INSERT INTO cr.task_attempts (item_id, token_id, lease_until)
+    SELECT id,$2,clock_timestamp()+make_interval(secs=>$3) FROM claimed RETURNING item_id,id`,
+    [items.map(i => i.id), token.id, leaseSeconds]);
+  const ids = new Map(rows.map(r => [r.item_id,r.id]));
+  const runs = items.map(i => ({id: ids.get(i.id), job: jobKey(pool), ...i.work, results: ['result.json']}));
+  await save(db, pool);
+  return runs;
+}
+
+// One immutable job per published report.
+const jobKey = pool => 'report-' + pool.report_id;
+const jobOf = async (db, {run}) =>
+  (await db.query("SELECT manifest->'job' AS job FROM cr.task_pools WHERE run=$1", [run])).rows[0].job;
 
 async function claim(db, token, {max, leaseSeconds}) {
   check(integer(max, 1, 100) && validLease(leaseSeconds));
@@ -36,34 +80,9 @@ async function claim(db, token, {max, leaseSeconds}) {
   for (const pool of pools) if (pool.counts.active) await reclaim(db, pool);
   for (const pool of pools) {
     if (pool.state !== 'running' || !pool.counts.queued) continue;
-    const {rows: candidates} = await db.query(`
-      SELECT id, work, point_count FROM cr.task_items
-      WHERE run=$1 AND state='queued'
-      ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED`, [pool.run, max]);
-    if (!candidates.length) continue;
-    const {rows: [{job}]} = await db.query("SELECT manifest->'job' AS job FROM cr.task_pools WHERE run=$1", [pool.run]);
-    // One immutable job per published report. Leave room for UUIDs and framing.
-    const jobKey = 'report-' + pool.report_id;
-    let size = Buffer.byteLength(JSON.stringify(job)) + 256;
-    const items = [];
-    for (const row of candidates) {
-      size += Buffer.byteLength(JSON.stringify(row.work)) + 256;
-      if (size > 3_990_000) break;
-      items.push(row);
-      move(pool, 'queued', 'active', row.point_count);
-    }
-    check(items.length, 'Task exceeds the source protocol response limit.', 409);
-    const {rows} = await db.query(`
-      WITH claimed AS (
-        UPDATE cr.task_items SET state='active',tries=tries+1 WHERE id=ANY($1::bigint[]) RETURNING id
-      )
-      INSERT INTO cr.task_attempts (item_id, token_id, lease_until)
-      SELECT id,$2,clock_timestamp()+make_interval(secs=>$3) FROM claimed RETURNING item_id,id`,
-      [items.map(i => i.id), token.id, leaseSeconds]);
-    const ids = new Map(rows.map(r => [r.item_id,r.id]));
-    const runs = items.map(i => ({id: ids.get(i.id), job: jobKey, ...i.work, results: ['result.json']}));
-    await save(db, pool);
-    return {jobs: {[jobKey]: job}, runs};
+    const job = await jobOf(db, pool);
+    const runs = await give(db, token, pool, max, leaseSeconds, bytes(job));
+    if (runs.length) return {jobs: {[jobKey(pool)]: job}, runs};
   }
   return {runs: []};
 }
@@ -89,7 +108,7 @@ function metadata(data) {
       ? label(url, 2048) : null, integer(exitCode, -2147483648, 2147483647) ? exitCode : null, label(data.error, 1000)];
 }
 
-async function report(db, token, data) {
+async function report(db, token, data, allowed = outcomes) {
   const {id, outcome} = data;
   check(uuid(id), 'Unknown attempt.', 410);
   const {rows: [owner]} = await db.query(`
@@ -106,7 +125,7 @@ async function report(db, token, data) {
   }
   check(item.state !== 'lost', 'Attempt has been reassigned.', 409);
   check(item.state !== 'cancelled', 'Attempt was cancelled.', 410);
-  check(['succeeded','failed','refused','cancelled'].includes(outcome), 'Invalid outcome.');
+  check(allowed.includes(outcome), 'Invalid outcome.');
   const points = outcome === 'succeeded' && completedPoints(data, item.points);
   const state = points ? 'succeeded' : outcome === 'cancelled' ? 'cancelled'
     : item.tries < item.max_attempts ? 'queued' : 'failed';
@@ -124,6 +143,105 @@ async function report(db, token, data) {
   return {ok: true};
 }
 
+// ---- The same with an address for each job and run
+
+// What the job's path names. Its lock comes before those of its attempts.
+async function jobPool(db, token, key) {
+  const id = /^report-([1-9]\d{0,17})$/.exec(key)?.[1];
+  const {rows: [pool]} = id ? await db.query(
+    'SELECT run FROM cr.task_pools WHERE project_key=$1 AND report_id=$2', [token.project_key, id]) : {rows: []};
+  check(pool, 'Unknown job.', 404);
+  return loadPool(db, token.project_key, pool.run);
+}
+
+// Changes nothing. Attempts that the next claim would mark as lost count as
+// waiting: without a claim nobody would get that work again. A cancelled job
+// is named while this token's lease of it lasts, as long as it may have runs.
+async function jobs(db, token) {
+  const {rows: pools} = await db.query(`
+    SELECT p.run, p.state, p.report_id, p.counts, p.manifest->'job' AS job
+    FROM cr.task_pools p WHERE p.project_key=$1 AND (p.state IN ('running','paused')
+      OR p.state='cancelled' AND p.report_id IS NOT NULL AND EXISTS (
+        SELECT FROM cr.pool_leases l WHERE l.run=p.run AND l.token_id=$2 AND l.lease_until >= now()))
+    ORDER BY p.created_at,p.run`, [token.project_key, token.id]);
+  const active = pools.filter(p => p.state === 'running' && p.counts.active).map(p => p.run);
+  const {rows} = active.length ? await db.query(`
+    SELECT i.run, count(*)::int AS n FROM cr.task_attempts a JOIN cr.task_items i ON i.id=a.item_id
+    WHERE i.run=ANY($1) AND i.state='active' AND ${expired} GROUP BY i.run`, [active]) : {rows: []};
+  const lost = new Map(rows.map(r => [r.run, r.n]));
+  const all = pools.map(pool => {
+    const open = pool.state !== 'cancelled';
+    const waiting = pool.state === 'running' ? pool.counts.queued + (lost.get(pool.run) ?? 0) : 0;
+    return {id: jobKey(pool), state: open ? 'open' : 'cancelled', waiting, ...open && pool.job};
+  });
+  // Those with work to give come first, should the answer get too large for
+  // all. The others follow once there is room.
+  let size = 0;
+  return {jobs: all.sort((a, b) => !a.waiting - !b.waiting).filter(job => (size += bytes(job) + 1) <= answerBytes)};
+}
+
+async function claimOf(db, token, {max, leaseSeconds}, key) {
+  check(integer(max, 1, 100) && validLease(leaseSeconds));
+  const pool = await jobPool(db, token, key);
+  if (pool.counts.active) await reclaim(db, pool);
+  return {runs: pool.state === 'running' ? await give(db, token, pool, max, leaseSeconds) : []};
+}
+
+// What the token has of a pool: renewals count it, the list names it.
+const held = `cr.task_items i JOIN cr.task_attempts a ON a.item_id=i.id
+  WHERE i.run=$1 AND i.state='active' AND a.token_id=$2 AND a.state IN ${live}`;
+
+async function renewOf(db, token, {leaseSeconds, waiting, running}, key) {
+  check(validLease(leaseSeconds) && [waiting, running].every(n => integer(n, 0, Number.MAX_SAFE_INTEGER)));
+  const {run} = await jobPool(db, token, key);
+  await db.query(`
+    INSERT INTO cr.pool_leases VALUES ($1,$2,clock_timestamp()+make_interval(secs=>$3))
+    ON CONFLICT (run,token_id) DO UPDATE SET lease_until=excluded.lease_until`, [run, token.id, leaseSeconds]);
+  const {rows: [{taken}]} = await db.query('SELECT count(*)::int AS taken FROM ' + held, [run, token.id]);
+  return {taken};
+}
+
+// In the order of the items, each of which has one live attempt at most. So a
+// page goes on at the right place even if its first attempt is over by then.
+async function runsOf(db, token, query, key) {
+  const {run} = await jobPool(db, token, key);
+  const after = query.get('after');
+  let from = 0;
+  if (after !== null) {
+    const {rows: [last]} = uuid(after) ? await db.query(`
+      SELECT a.item_id FROM cr.task_attempts a JOIN cr.task_items i ON i.id=a.item_id
+      WHERE a.id=$1 AND i.run=$2`, [after, run]) : {rows: []};
+    // An empty page would say that there are no more.
+    check(last, 'Unknown run in "after".');
+    from = last.item_id;
+  }
+  const {rows} = await db.query(`SELECT a.id FROM ${held} AND i.id > $3 ORDER BY i.id LIMIT $4`,
+    [run, token.id, from, listed + 1]);
+  const runs = rows.slice(0, listed);
+  return {runs, next: rows.length > listed ? runs.at(-1).id : null};
+}
+
+const reportOf = (db, token, data, id) => report(db, token, {...data, id}, [...outcomes, 'lost']);
+
+const calls = {
+  'jobs': ['GET', jobs],
+  'jobs/*/runs': ['GET', runsOf],
+  'jobs/*/claim': ['POST', claimOf],
+  'jobs/*/renew': ['POST', renewOf],
+  'runs/*/report': ['POST', reportOf],
+};
+
+// The call that a path stands for, and the job or run it names.
+function addressed(path) {
+  const parts = path.split('/');
+  const pattern = parts.map((part, i) => i === 1 ? '*' : part).join('/');
+  if (!Object.hasOwn(calls, pattern)) return null;
+  let name;
+  try { name = parts[1] && decodeURIComponent(parts[1]); } catch { check(false, 'Unknown endpoint.', 404); }
+  const [method, call] = calls[pattern];
+  return {method, call, name};
+}
+
 export function taskFailure(error) {
   if (error instanceof TaskError) return reply({error: error.message}, error.status);
   if (/^(22|23)/.test(error?.code)) return reply({error: 'Invalid task or report data.'}, 400);
@@ -132,7 +250,8 @@ export function taskFailure(error) {
 }
 
 export async function handleTasks(request, {pool, storage}) {
-  const action = new URL(request.url).pathname.replace(/^\/api\/tasks\//, '');
+  const url = new URL(request.url);
+  const action = url.pathname.replace(/^\/api\/tasks\//, '');
   const authorization = request.headers.get('authorization') ?? '';
   if (!/^Bearer cr_[a-f0-9]{64}$/i.test(authorization)) return reply({error: 'Invalid token.'}, 401);
   let db;
@@ -149,9 +268,15 @@ export async function handleTasks(request, {pool, storage}) {
       await db.query('COMMIT');
       return response;
     }
-    check(runActions.includes(action) || sourceActions.includes(action) || uploadActions.includes(action),
+    const source = addressed(action);
+    check(source || runActions.includes(action) || sourceActions.includes(action) || uploadActions.includes(action),
       'Unknown endpoint.', 404);
-    check(request.method === 'POST', 'Method not allowed.', 405);
+    check(request.method === (source?.method ?? 'POST'), 'Method not allowed.', 405);
+    if (request.method === 'GET') {
+      const result = await source.call(db, token, url.searchParams, source.name);
+      await db.query('COMMIT');
+      return reply(result);
+    }
     check(request.headers.get('content-type')?.split(';')[0] === 'application/json', 'Expected JSON.', 415);
     const raw = await request.text();
     check(Buffer.byteLength(raw) <= 6_000_000, 'Request too large.', 413);
@@ -159,7 +284,8 @@ export async function handleTasks(request, {pool, storage}) {
     try { data = JSON.parse(raw); } catch {}
     check(object(data), 'Expected a JSON object.');
     let result;
-    if (runActions.includes(action)) result = await manageRun(db, token.project_key, action, data);
+    if (source) result = await source.call(db, token, data, source.name);
+    else if (runActions.includes(action)) result = await manageRun(db, token.project_key, action, data);
     else if (uploadActions.includes(action)) result = await upload(db, token.project_key, action, data, storage);
     else result = await ({claim, renew, report})[action](db, token, data);
     await db.query('COMMIT');

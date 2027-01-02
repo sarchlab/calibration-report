@@ -163,7 +163,9 @@ async function detail(db, project, {run, offset = 0, limit = 25, state}) {
   const {rows: tasks} = await db.query(`
     SELECT i.task, i.state, i.lab_only AS "labOnly", i.max_attempts AS "maxAttempts", i.tries,
       coalesce((SELECT json_agg(json_build_object(
-        'id',a.id,'state',a.state,'claimed_at',a.claimed_at,'lease_until',a.lease_until,
+        'id',a.id,'state',a.state,'claimed_at',a.claimed_at,'lease_until',
+        CASE WHEN a.state IN ${live} THEN greatest(a.lease_until, (SELECT l.lease_until
+          FROM cr.pool_leases l WHERE l.run=i.run AND l.token_id=a.token_id)) ELSE a.lease_until END,
         'startedAt',a.started_at,'finishedAt',a.finished_at,'peakMemoryMb',a.peak_memory_mb,
         'machine',a.machine,'exitCode',a.exit_code,'error',a.error,'url',a.url
       ) ORDER BY a.claimed_at) FROM cr.task_attempts a WHERE a.item_id=i.id), '[]') AS attempts
