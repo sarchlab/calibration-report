@@ -112,6 +112,19 @@ test('shows run progress, attempts, worker throughput, pages and task-state filt
     {key: project.key, run: run.run, state: 'failed', offset: 0, limit: 25});
 });
 
+test('shows what executors report of a run, if any renewed it as a whole', async () => {
+  const page = {...detail, executors: {running: 1965, waiting: 38_200}};
+  await setup((url) => reply(url === 'api/admin/pools' ? pools : page));
+  tab('Task pools');
+  await screen.findByText(run.title);
+  expect(screen.queryByText(/^Executors:/)).toBeNull();
+  click('Manage tasks');
+  await screen.findByText('Executors: 1,965 running, 38,200 waiting');
+  page.executors = null;
+  click('Next');
+  await waitFor(() => expect(screen.queryByText(/^Executors:/)).toBeNull());
+});
+
 test('run actions use project and run identity, including one-task and whole-run retries', async () => {
   const writes = [];
   const current = {...run};

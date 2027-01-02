@@ -35,6 +35,11 @@ The migration revokes every old token and retains its issuer, former scope and a
 history. Historical reports remain available. To repeat work with legacy files,
 create a new run using the digest format below.
 
+Migration `20270102190000_pool_leases.sql` only adds a table and needs no drain.
+Apply it before the functions that use it. Once executors renew whole jobs,
+keep those functions: older ones ignore that lease and would mark the
+attempts lost.
+
 1. Deploy the site, functions and database migrations together. Follow the
    [GitHub sign-in setup](../README.md#hosted-project-administration).
 2. In **Admin → API tokens** an administrator or project maintainer can issue
@@ -43,7 +48,7 @@ create a new run using the digest format below.
    retains only a digest. Removing an issuer does not revoke their tokens.
 3. Send `Authorization: Bearer <token>` to the final HTTPS address of the
    project API. Use JSON `POST /api/tasks/<action>` requests with
-   `Content-Type: application/json`, except for the artifact download GET.
+   `Content-Type: application/json`, except for the GET requests that read.
    The token identifies the project. Browser cookies confer no task API rights.
    The legacy `unassigned` project has no task pools.
 
@@ -232,35 +237,53 @@ and necessary system variables.
 ## Connect an executor
 
 Enter the final base URL `https://<site>/api/tasks` and a project token.
-A client can check connectivity by sending `{"leaseSeconds":2700,"runs":[]}`
-to `renew` and expecting `{"gone":[]}`. The report server never calls the
-executor. The four endpoints follow the
-[task source protocol](https://github.com/sarchlab/slaim/blob/9b2b533075e5ea3dd3c9b3cf3b2d7c9e82822228/docs/task-sources.md).
-The **run** in this protocol is a single **attempt** in Calibration Report.
-Use the same token that claimed the attempt to renew it and report its result.
+The report server never calls the executor. The endpoints below the base URL
+follow the [task source protocol](https://github.com/sarchlab/slaim/blob/main/docs/task-sources.md)
+of Slaim 0.2. A **job** in this protocol is a published pool, and a **run** is
+a single **attempt** in Calibration Report. Use the same token that claimed an
+attempt to renew it and report its result.
 
-1. `claim` with `{"max":10,"leaseSeconds":2700}`. The response contains
-   `runs` (at most `max`, from 1 to 100) and the `jobs` named by those runs.
-   A claim takes work from one eligible pool at a time. The service can return
-   fewer attempts to keep the response under 4 MB. An empty list means no work
-   is available to this token now. A generic worker can request a lease of
-   1–2,700 seconds and must renew within that interval.
-2. Fetch each required [artifact](#private-artifacts) by hash.
-3. For a standard 45-minute lease, `renew` every 15 minutes, including waiting attempts.
-   Send `{"leaseSeconds":2700,"runs":[{"id":"…","state":"running"}]}`.
-   `state` is `waiting` or `running`. Stop each ID returned in `gone`.
-   After downtime, renew all outstanding attempts before claiming new ones.
-   A lease past its deadline can still be renewed or reported until a claim
-   marks it lost. A new attempt always gets a fresh ID.
-4. `report` once per attempt. Base64-encode the bytes of `result.json`. Use
-   `missing` to explain missing files. Include every field.
+| Request | Effect |
+| --- | --- |
+| `GET jobs` | Names the jobs with their `state`, the number of runs `waiting` to be claimed and the metadata given on creation. Changes nothing, so it also serves as a connectivity check. |
+| `GET jobs/<job>/runs` | Names the attempts that this token has of the job, 1,000 per page. Ask for the next page with `?after=` and the ID in `next`, until that is null. |
+| `POST jobs/<job>/claim` | Leases up to `max` (1–100) tasks. |
+| `POST jobs/<job>/renew` | Renews everything that this token has of the job. |
+| `POST runs/<id>/report` | Delivers the outcome of an attempt. |
+| `GET artifacts/<sha256>` | Redirects to a [file](#private-artifacts). |
+
+1. Read `jobs`. Claim from any with `waiting` above zero. The number includes
+   attempts whose lease is over, which the next claim marks lost and gives out
+   again. A paused pool has nothing waiting. Finished pools are left out. If
+   the answer would exceed 4 MB, jobs with waiting work come first and the
+   rest follow in later answers.
+2. `claim` with `{"max":10,"leaseSeconds":2700}`. The response contains `runs`.
+   The service can return fewer attempts to keep the response under 4 MB. An
+   empty list means the job has nothing to give now. A generic worker can
+   request a lease of 1–2,700 seconds and must renew within that interval.
+3. Fetch each required [artifact](#private-artifacts) by hash.
+4. For a standard 45-minute lease, `renew` each job every 5 minutes while any
+   of its attempts is unreported. Send
+   `{"leaseSeconds":2700,"waiting":3,"running":7}` with your own counts.
+   The response `{"taken":10}` counts the attempts that this token has in the
+   service's records. If the numbers differ, read the whole list. Stop every
+   attempt it does not name. Report any that you never received as `lost`.
+   After downtime, renew all jobs before claiming new work. An attempt past
+   its deadline can still be renewed or reported until a claim marks it lost.
+   A new attempt always gets a fresh ID.
+5. Stop all attempts of a job with the state `cancelled` and do not report
+   them. It is named to each token for as long as the lease from its last
+   renewal lasts, up to 45 minutes. A client returning later learns of the
+   cancellation from its first renewal, which answers `{"taken":0}`.
+6. `report` once per attempt. Base64-encode the bytes of `result.json`. Use
+   `missing` to explain missing files. Include every field. For an attempt
+   that never arrived send only `{"outcome":"lost"}`.
    For instance, this report encodes `{"values":[{"sim":9}]}` for the first
-   test task. Substitute the actual ID, machine, measurements and timestamps
+   test task. Substitute the actual machine, measurements and timestamps
    (Unix milliseconds).
 
 ```json
 {
-  "id": "replace-with-claim-id",
   "outcome": "succeeded",
   "exitCode": 0,
   "error": null,
@@ -287,6 +310,23 @@ Revoking a token immediately blocks further calls with it. Any attempts still
 bound to the token lose the ability to renew or report. A subsequent claim
 after their leases expire can mark them lost.
 
+### Executors using the previous protocol
+
+Slaim before 0.2 and other existing executors keep using three other calls
+with the same tokens. Their attempts and job keys are the same, so an executor
+can change over while it has work.
+
+- `POST claim` with `max` and `leaseSeconds` takes work from one eligible
+  pool at a time. The response contains `runs` and the `jobs` they name.
+- `POST renew` with `{"leaseSeconds":2700,"runs":[{"id":"…","state":"running"}]}`
+  renews the listed attempts, `waiting` or `running`, every 15 minutes.
+  Stop each ID returned in `gone`.
+- `POST report` takes the report above with the attempt's `id` added. It does
+  not accept the outcome `lost`.
+
+An attempt can be renewed either way. It is marked lost only once both its own
+lease and the lease of its token on the whole job are over.
+
 ## Manage a pool
 
 Use **Admin → Task pools** to inspect counts and individual attempts.
@@ -308,7 +348,7 @@ under `/api/admin/`. All are JSON POSTs with the project `key`.
 | `delete-artifact` | `id` | Removes an unused verified artifact |
 | `revoke-token` | `id` | Revokes this project token |
 | `pools` | None | Token metadata (including the issuer’s GitHub ID, `issued_by`) and run summaries |
-| `pool-detail` | `run`, optional `state`, `offset`, `limit` | Run summary, matching task count, tasks with attempt history, execution statistics by machine |
+| `pool-detail` | `run`, optional `state`, `offset`, `limit` | Run summary, matching task count, tasks with attempt history, execution statistics by machine, counts from executors |
 | `pool-control` | `run`, `action`, optional `task` for retry | `pause`, `resume`, `cancel`, or `retry` (all failures if task omitted) |
 
 In `pool-detail`, the `state` filter accepts `queued`, `active`, `succeeded`,
@@ -321,7 +361,11 @@ Pool states are `draft`, `running`, `paused`, `completed`, `failed` and
 `cancelled`. Run summaries give `run`, `title`, `created_at`, `published`, `state` and
 configuration counts `total`, `submitted`, `queued`, `active`, `succeeded`,
 `failed` and `cancelled`. Attempt metadata includes lease and execution times,
-machine, peak memory, error and job URL when available. Only the report data
+machine, peak memory, error and job URL when available. An attempt renewed
+together with its whole job stays `claimed` until it is reported. Instead,
+`executors` in `pool-detail` gives how many are `running` and `waiting`, as the
+last renewals of the job counted them, added up over the tokens whose lease is
+not over. It is null without such a renewal or outstanding work. Only the report data
 and its public progress appear on the anonymous read API. A paused pool
 retains a running public report. Public progress counts cancellations in
 `unsuccessful`. Cancelling a published pool marks its public run failed and

@@ -27,11 +27,11 @@ export function taskPoolTests(database, signIn, memoryStore) {
     const admin = (action, data = {}, status = 200) => read(call(action, session, {key: project, ...data}), status);
     const token = async name => {
       const {id,token} = await admin('issue-token', {name});
-      const post = (path, data, status = 200) => read(handleTasks(new Request('https://reports.example/api/tasks/' + path, {
-        method: 'POST', body: JSON.stringify(data),
-        headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},
+      const send = (path, init, status) => read(handleTasks(new Request('https://reports.example/api/tasks/' + path, {
+        ...init, headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},
       }), {pool: database()}), status);
-      return Object.assign(post, {id});
+      const post = (path, data, status = 200) => send(path, {method: 'POST', body: JSON.stringify(data)}, status);
+      return Object.assign(post, {id, get: (path, status = 200) => send(path, {}, status)});
     };
     await admin('create', {name: project});
     const ci = await token('ci');
@@ -174,5 +174,155 @@ export function taskPoolTests(database, signIn, memoryStore) {
     await ci('cancel', {run});
     await control('retry', {}, 409);
     expect(await stats()).toMatchObject({failed: 2, queued: 0});
+  });
+
+  // The same work through an address for each job and attempt.
+  const renewal = {leaseSeconds: 2700, waiting: 0, running: 1};
+  const ids = ({runs}) => runs.map(r => r.id);
+  const lapse = (table, {id}) => database().query(
+    `UPDATE cr.${table} SET lease_until=now()-interval '1 second' WHERE token_id=$1`, [id]);
+
+  it('job addresses list, give out, renew and settle the same attempts as the older calls', async () => {
+    const {run, source, publish, ci, control} = await setup('job-calls', 3);
+    const other = await setup('job-other');
+    await publish(item(1), item(2), item(3));
+    const {jobs: [job, ...rest]} = await source.get('jobs');
+    expect(rest).toEqual([]);
+    expect(job).toEqual({id: expect.stringMatching(/^report-\d+$/), state: 'open', waiting: 3});
+    const at = 'jobs/' + job.id;
+    const {runs: [first]} = await source(at + '/claim', {...claim, max: 1});
+    expect(first).toEqual({id: expect.any(String), job: job.id, ...item(1).work, results: ['result.json']});
+    const {runs: [second]} = await source('claim', {...claim, max: 1});
+    expect(await source.get('jobs')).toEqual({jobs: [{...job, waiting: 1}]});
+    expect(await source(at + '/renew', renewal)).toEqual({taken: 2});
+    expect(await source.get(at + '/runs')).toEqual({runs: [{id: first.id}, {id: second.id}], next: null});
+    expect((await source('renew', lease(first.id))).gone).toEqual([]);
+    const {id, ...result} = success(first.id);
+    await source(`runs/${id}/report`, result);
+    await source(`runs/${id}/report`, {...result, files: {}, missing: {'result.json': 'offline'}});
+    await source('report', success(second.id));
+    expect(await source(at + '/renew', renewal)).toEqual({taken: 0});
+
+    // Another token has none of it, and another project not even the job.
+    const {runs: [last]} = await source(at + '/claim', claim);
+    expect(await source.get(at + '/runs')).toEqual({runs: [{id: last.id}], next: null});
+    expect(await ci.get(at + '/runs')).toEqual({runs: [], next: null});
+    expect(await ci(at + '/renew', renewal)).toEqual({taken: 0});
+    await ci(`runs/${last.id}/report`, result, 410);
+    expect(await other.source.get('jobs')).toEqual({jobs: []});
+    await other.source.get(at + '/runs', 404);
+    await other.source(at + '/claim', claim, 404);
+
+    await source.get(at + '/claim', 405);
+    await source('jobs', {}, 405);
+    for (const path of ['jobs/' + job.id, 'jobs/%E0/runs', 'runs']) await source.get(path, 404);
+    await source.get('jobs/report-0/runs', 404);
+    await source(at + '/renew', {leaseSeconds: 2700}, 400);
+    await source(at + '/claim', {...claim, max: 101}, 400);
+    await control('pause');
+    expect((await source.get('jobs')).jobs).toEqual([{...job, waiting: 0}]);
+    await source(`runs/${last.id}/report`, result);
+    expect(await ci('status', {run})).toMatchObject({state: 'completed', succeeded: 3});
+    expect(await source.get('jobs')).toEqual({jobs: []});
+  });
+
+  it('a job renewal keeps all attempts of its token with one lease, and work is lost once that is over too', async () => {
+    const {source, token, publish, admin, run} = await setup('job-lease', 2);
+    await publish(item(1), item(2));
+    const next = await token('next');
+    const {jobs: [{id: job}]} = await source.get('jobs');
+    const at = 'jobs/' + job;
+    const taken = await source(at + '/claim', claim);
+    const waiting = async () => (await next.get('jobs')).jobs[0].waiting;
+    await lapse('task_attempts', source);
+    expect(await source(at + '/renew', renewal)).toEqual({taken: 2});
+    const {rows} = await database().query('SELECT FROM cr.pool_leases WHERE token_id=$1', [source.id]);
+    expect(rows).toHaveLength(1);
+    for (const {attempts: [{lease_until}]} of (await admin('pool-detail', {run})).tasks)
+      expect(Date.parse(lease_until)).toBeGreaterThan(Date.now());
+    expect(await waiting()).toBe(0);
+    for (const path of [at + '/claim', 'claim']) expect((await next(path, claim)).runs).toEqual([]);
+
+    // The counts of all executors with a valid lease add up, each with its latest.
+    const counts = async () => (await admin('pool-detail', {run})).executors;
+    await source(at + '/renew', {...renewal, waiting: 38_200, running: 965});
+    await next(at + '/renew', {...renewal, waiting: 4, running: 5});
+    expect(await counts()).toEqual({waiting: 38_204, running: 970});
+    await lapse('pool_leases', source);
+    expect(await counts()).toEqual({waiting: 4, running: 5});
+    await lapse('pool_leases', next);
+    expect(await counts()).toBeNull();
+
+    // Looking does not take anything away: a late renewal still counts.
+    expect(await waiting()).toBe(2);
+    expect(await source(at + '/renew', renewal)).toEqual({taken: 2});
+    expect(await waiting()).toBe(0);
+    await lapse('pool_leases', source);
+    const again = await next(at + '/claim', claim);
+    expect(again.runs.map(r => r.command)).toEqual(['run 1', 'run 2']);
+    expect(await source(at + '/renew', renewal)).toEqual({taken: 0});
+    expect(ids(await source.get(at + '/runs'))).toEqual([]);
+    const {id, ...result} = success(ids(taken)[0]);
+    await source(`runs/${id}/report`, result, 409);
+    expect(await next(at + '/renew', renewal)).toEqual({taken: 2});
+  });
+
+  it('an attempt reported as lost is given out again until its attempts are used up', async () => {
+    const {source, publish, ci, run, admin} = await setup('job-lost');
+    await publish(item(1));
+    const {jobs: [job]} = await source.get('jobs');
+    const take = async () => ids(await source(`jobs/${job.id}/claim`, claim));
+    const [first] = await take();
+    await source('report', {id: first, outcome: 'lost'}, 400);
+    for (let i = 0; i < 2; i++) await source(`runs/${first}/report`, {outcome: 'lost'});
+    await source(`runs/${first}/report`, {outcome: 'succeeded'}, 409);
+    expect(await source.get('jobs')).toEqual({jobs: [job]});
+    const [second] = await take();
+    expect(second).not.toBe(first);
+    await source(`runs/${second}/report`, {outcome: 'lost'});
+    expect(await take()).toEqual([]);
+    expect(await ci('status', {run})).toMatchObject({state: 'failed', failed: 1});
+    const {tasks} = await admin('pool-detail', {run});
+    expect(tasks[0].attempts.map(a => a.state)).toEqual(['lost', 'lost']);
+  });
+
+  it('a cancelled job is named to the token that renewed it, for as long as that lease lasts', async () => {
+    const {source, ci, publish, control, admin, run} = await setup('job-cancel', 2);
+    await publish(item(1), item(2));
+    const {jobs: [{id: job}]} = await source.get('jobs');
+    const at = 'jobs/' + job;
+    const {runs: [{id}]} = await source(at + '/claim', {...claim, max: 1});
+    await source(at + '/renew', renewal);
+    expect((await admin('pool-detail', {run})).executors).toEqual({waiting: 0, running: 1});
+    await control('cancel');
+    expect((await admin('pool-detail', {run})).executors).toBeNull();
+    expect(await source.get('jobs')).toEqual({jobs: [{id: job, state: 'cancelled', waiting: 0}]});
+    expect(await ci.get('jobs')).toEqual({jobs: []});
+    expect((await source(at + '/claim', claim)).runs).toEqual([]);
+    await source(`runs/${id}/report`, {outcome: 'cancelled'}, 410);
+    await lapse('pool_leases', source);
+    expect(await source.get('jobs')).toEqual({jobs: []});
+    // Whoever comes back later than that learns it from a renewal.
+    expect(await source(at + '/renew', renewal)).toEqual({taken: 0});
+    expect(await source.get(at + '/runs')).toEqual({runs: [], next: null});
+  });
+
+  it('the list of a job with more attempts than a page holds goes on after one that has ended', async () => {
+    const {source, ci, run} = await setup('job-pages', 1001);
+    for (let i = 0; i < 1001; i += 1000)
+      await ci('submit', {run, tasks: Array.from({length: Math.min(1000, 1001 - i)}, (_, n) => item(i + n + 1))});
+    await ci('publish', {run});
+    const {jobs: [{id: job}]} = await source.get('jobs');
+    const at = 'jobs/' + job;
+    const taken = [];
+    for (let i = 0; i < 11; i++) taken.push(...ids(await source(at + '/claim', claim)));
+    expect(taken).toHaveLength(1001);
+    expect(await source(at + '/renew', renewal)).toEqual({taken: 1001});
+    const page = await source.get(at + '/runs');
+    expect(ids(page)).toEqual(taken.slice(0, 1000));
+    expect(page.next).toBe(taken[999]);
+    await source(`runs/${page.next}/report`, {outcome: 'cancelled'});
+    expect(await source.get(`${at}/runs?after=${page.next}`)).toEqual({runs: [{id: taken[1000]}], next: null});
+    for (const after of ['', 'x', crypto.randomUUID()]) await source.get(`${at}/runs?after=${after}`, 400);
   });
 }
